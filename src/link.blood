@@ -1,0 +1,294 @@
+namespace spoon
+
+/// The companion's settings, kept in the real home even in practice mode: its host, Spoon's
+/// public key for it, the host key it showed when it was paired, and the SSH config Spoon
+/// writes for each connection. The private key is in the Keychain (`Keychain`), never here.
+pub struct Companion {
+    pub dir: str,
+}
+
+pub fn companion_settings() -> Companion needs { std.sys.Env } {
+    Companion { dir: std.path.join(home_from_env().root, "companion") }
+}
+
+pub fn Companion.host_file(c: Companion) -> str { std.path.join(c.dir, "host") }
+pub fn Companion.public_key(c: Companion) -> str { std.path.join(c.dir, "id_ed25519.pub") }
+pub fn Companion.known_hosts(c: Companion) -> str { std.path.join(c.dir, "known_hosts") }
+pub fn Companion.ssh_config(c: Companion) -> str { std.path.join(c.dir, "ssh_config") }
+pub fn Companion.log(c: Companion) -> str { std.path.join(c.dir, "ssh.log") }
+
+/// The companion's host, such as `mini.local` or `mini.local:2222`, or empty before pairing.
+pub fn Companion.host(c: Companion) -> str needs { std.sys.Fs } {
+    ((try std.sys.Fs.read_text(c.host_file())).ok() ?? "").trim()
+}
+
+/// The Keychain item that holds Spoon's private key for its companion.
+pub const KEYCHAIN_ACCOUNT: str = "companion-ssh-key"
+
+/// Where Spoon keeps the companion's private key.
+pub service Keychain {
+    fn get(account: str) -> Option<str>;
+    fn put(account: str, secret: str) -> bool;
+    fn delete(account: str);
+}
+
+/// The login Keychain, through `mac/native_mac.m`: a generic password for service
+/// com.cmorrell.spoon, on this Mac only.
+pub extern service KeychainSys {
+    @target(os = "macos") pub fn get(account: [u8], mut out: [u8]) -> i32 = "spoon_keychain_get"
+    @target(os = "macos") pub fn put(account: [u8], secret: [u8]) -> i32 = "spoon_keychain_put"
+    @target(os = "macos") pub fn delete(account: [u8]) -> i32 = "spoon_keychain_delete"
+}
+
+pub layer Keychain.Mac: Keychain needs { KeychainSys } {
+    fn get(account: str) -> Option<str> {
+        let buf = std.bytes.Bytes.zeroed(16_384)
+        let n = KeychainSys.get(std.bytes.of_str(account).view_of(), mut buf.slice_mut(0u64, 16_384u64))
+        if n <= 0 { return .None }
+        (try buf.to_str_range(0, n.to_u64())).ok()
+    }
+    fn put(account: str, secret: str) -> bool {
+        KeychainSys.put(std.bytes.of_str(account).view_of(), std.bytes.of_str(secret).view_of()) == 1
+    }
+    fn delete(account: str) {
+        let _ = KeychainSys.delete(std.bytes.of_str(account).view_of())
+    }
+}
+
+/// A private key in a file, for tests on machines without a Keychain.
+pub layer Keychain.File(move path: str): Keychain needs { std.sys.Fs } {
+    fn get(account: str) -> Option<str> {
+        let _ = account
+        (try std.sys.Fs.read_text(path)).ok()
+    }
+    fn put(account: str, secret: str) -> bool {
+        let _ = account
+        (try std.sys.Fs.write(path, std.bytes.of_str(secret))).is_ok()
+    }
+    fn delete(account: str) {
+        let _ = account
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+/// Makes Spoon's key for the companion, keeps the private half in the Keychain and the public
+/// half beside the settings, and returns the public key. An existing key is kept.
+///
+/// `ssh-keygen` can only write files, so the pair is made in a fresh private folder and the
+/// private half deleted as soon as it is read.
+pub fn companion_key(c: Companion) -> str needs { Keychain, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(c.dir)?
+    if Keychain.get(KEYCHAIN_ACCOUNT) is .Some(_) {
+        if (try std.sys.Fs.read_text(c.public_key())).ok() is .Some(pk) { return pk.trim() }
+    }
+    let tmp = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "spoon-key-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    std.sys.Fs.create_dir_mode(tmp, 448)?
+    let key = std.path.join(tmp, "id")
+    let made = try run_ok("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "spoon", "-f", key.clone()])
+    let private = (try std.sys.Fs.read_text(key)).ok() ?? ""
+    let public = ((try std.sys.Fs.read_text("$key.pub")).ok() ?? "").trim()
+    let _ = try std.sys.Fs.remove_tree(tmp)
+    if made.is_err() || private.is_empty() || public.is_empty() { fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "ssh-keygen could not make a key") }
+    if !Keychain.put(KEYCHAIN_ACCOUNT, private) { fail std.sys.io(std.sys.IoKind.Denied, "the Keychain did not take Spoon's key") }
+    std.sys.Fs.write(c.public_key(), std.bytes.of_str("$public\n"))?
+    public
+}
+
+/// The command that sets up the companion, for the person to run there once.
+pub fn install_command(public_key: str) -> str {
+    "curl -fsSL https://github.com/inxilpro/spoon/releases/download/v$AGENT_VERSION/install-companion.sh | sudo sh -s -- '$public_key'"
+}
+
+/// The SSH config for one connection: Spoon's own key, through its own agent, to the paired
+/// host only. It never reads ~/.ssh, so another SSH agent (such as 1Password's) is never asked.
+pub fn ssh_config_text(c: Companion, host: str, sock: str) -> str {
+    let i = host.find(":") ?? std.u64.MAX
+    let (name, port) = if i == std.u64.MAX { (host.clone(), "22") } else { (host[..i].clone(), host[i + 1..].clone()) }
+    """
+Host spoon-companion
+  HostName $name
+  Port $port
+  User spoon
+  IdentityAgent $sock
+  IdentitiesOnly yes
+  IdentityFile ${c.public_key()}
+  UserKnownHostsFile ${c.known_hosts()}
+  StrictHostKeyChecking accept-new
+  BatchMode yes
+  ConnectTimeout 10
+  ServerAliveInterval 15
+  ServerAliveCountMax 4
+  Ciphers chacha20-poly1305@openssh.com,aes128-gcm@openssh.com
+  LogLevel ERROR
+"""
+}
+
+/// One connection to the companion: SSH running `spoon-agent --stdio` there, and the private
+/// ssh-agent holding Spoon's key for it.
+pub struct SshConn {
+    pub ssh: Option<std.sys.IoChild> = .None,
+    pub agent: Option<std.sys.IoChild> = .None,
+    pub sock: str = "",
+    pub inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The agent's version, from its hello.
+    pub version: str = "",
+}
+
+/// Puts a child in `slot`, ending whatever was there.
+priv fn put_child(mut slot: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .Some(c))
+    match move old { .Some(o) => o.abort(), .None => {} }
+}
+
+priv fn end_child(move slot: Option<std.sys.IoChild>, wait: bool) needs { std.sys.Process } {
+    match move slot {
+        .Some(c) => {
+            let child = c
+            if !wait { child.abort(); return }
+            child.close_stdin()
+            let exited = (try child.wait_within(2_000_000_000)).ok() ?? .None
+            if exited is .None { child.abort() } else { let _ = try child.close() }
+        },
+        .None => {},
+    }
+}
+
+priv fn child_env(sock: str) -> Vec<str> needs { std.sys.Env } {
+    ["SSH_AUTH_SOCK=$sock", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=${std.sys.Env.var("HOME") ?? "/"}"]
+}
+
+/// Connects to the paired companion and checks that its agent speaks this wire version.
+pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let host = c.host()
+    if host.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, "no companion is set up") }
+    let .Some(key) = Keychain.get(KEYCHAIN_ACCOUNT) else { fail std.sys.io(std.sys.IoKind.NotFound, "Spoon's key for the companion is not in the Keychain; set the companion up again") }
+    std.sys.Fs.make_dir_all(c.dir)?
+    // A Unix socket path must stay short, so it goes in the temporary folder.
+    let sock = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "spoon-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}.sock")
+    let _ = try std.sys.Fs.remove(sock)
+    std.sys.Fs.write(c.ssh_config(), std.bytes.of_str(ssh_config_text(c, host, sock)))?
+    let conn = SshConn { sock: sock.clone() }
+    let started = try {
+        let a = std.sys.command("/usr/bin/ssh-agent")
+        for x in ["-D", "-a", sock.clone()] { std.sys.arg(mut a, x) }
+        a.env = .Some(child_env(sock))
+        put_child(mut conn.agent, std.sys.spawn_io(a, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)
+        let waited: u64 = 0
+        while !(std.sys.Fs.exists(sock) ?? false) {
+            if waited >= 100 { fail std.sys.io(std.sys.IoKind.TimedOut, "ssh-agent did not start") }
+            std.sys.Clock.sleep(std.time.millis(30))
+            waited += 1
+        }
+        let add = std.sys.command("/usr/bin/ssh-add")
+        for x in ["-q", "-"] { std.sys.arg(mut add, x) }
+        add.env = .Some(child_env(sock))
+        let ac = std.sys.spawn_io(add, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        let wrote = try ac.write_all(std.bytes.of_str(key).view_of())
+        ac.close_stdin()
+        let out = ac.close()?
+        wrote?
+        if out.status != (std.sys.Exit.Code { code: 0 }) { fail std.sys.io(std.sys.IoKind.Invalid, "ssh-add refused Spoon's key: ${out.stderr.trim()}") }
+        let s = std.sys.command("/usr/bin/ssh")
+        for x in ["-F", c.ssh_config(), "-T", "spoon-companion"] { std.sys.arg(mut s, x) }
+        s.env = .Some(child_env(sock))
+        put_child(mut conn.ssh, std.sys.spawn_io(s, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: c.log(), append: false }, own_group: true, reset_sigpipe: true })?)
+        let data = std.bytes.Bytes.new()
+        let hello = ssh_call(mut conn, Request { op: "hello" }, mut data)?
+        if hello.i != WIRE_VERSION {
+            fail std.sys.io(std.sys.IoKind.Invalid, "the companion runs spoon-agent ${hello.text}, which speaks a different protocol; update it with the install command")
+        }
+        conn.version = hello.text.clone()
+    }
+    if started is .Err(e) {
+        // What ssh said, such as a refused key or an unknown host, says more than a closed pipe.
+        let said = ((try std.sys.Fs.read_text(c.log())).ok() ?? "").trim()
+        ssh_close(move conn)
+        fail if said.is_empty() { e } else { std.sys.io(e.kind, said) }
+    }
+    conn
+}
+
+/// Ends the connection and the private agent with it.
+pub fn ssh_close(move conn: SshConn) needs { std.sys.Process, std.sys.Fs } {
+    let SshConn { ssh, agent, sock, .. } = move conn
+    end_child(move ssh, true)
+    end_child(move agent, false)
+    let _ = try std.sys.Fs.remove(sock)
+}
+
+/// Sends one request and reads its reply, and for a read the bytes after it.
+pub fn ssh_call(mut conn: SshConn, req: Request, mut data: std.bytes.Bytes) -> Reply needs { std.sys.Process } fails { std.sys.IoError } {
+    data.clear()
+    let taken = std.mem.replace(mut conn.ssh, .None)
+    let ssh = match move taken {
+        .Some(s) => s,
+        .None => fail std.sys.io(std.sys.IoKind.BrokenPipe, "the companion is not connected"),
+    }
+    let r = try exchange(mut ssh, mut conn.inbox, req, mut data)
+    put_child(mut conn.ssh, move ssh)
+    match move r { .Ok(reply) => reply, .Err(e) => fail e }
+}
+
+priv fn exchange(mut s: std.sys.IoChild, mut inbox: std.bytes.Bytes, req: Request, mut data: std.bytes.Bytes) -> Reply fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, std.json.encode(req.clone()))
+    s.write_all(out.view_of())?
+    let chunk = std.bytes.Bytes.with_capacity(262_144)
+    let reply = loop {
+        if frame_ready(inbox)? is .Some(n) {
+            let text = take_frame(mut inbox, n)?
+            break try { std.json.decode<Reply>(text)? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "the companion sent a reply that is not JSON") }
+        }
+        chunk.clear()
+        if s.read_stdout_some(mut chunk)? == 0 { fail std.sys.io(std.sys.IoKind.BrokenPipe, "the connection to the companion closed") }
+        inbox.push_bytes(chunk.view_of())
+    }
+    if !reply.error.is_empty() { fail reply_error(reply) }
+    if req.op == "read" {
+        while inbox.len() < reply.n {
+            chunk.clear()
+            if s.read_stdout_some(mut chunk)? == 0 { fail std.sys.io(std.sys.IoKind.BrokenPipe, "the connection to the companion closed") }
+            inbox.push_bytes(chunk.view_of())
+        }
+        data.push_bytes(inbox.view_range(0, reply.n))
+        inbox.consume(reply.n)
+    }
+    reply
+}
+
+/// The agent over SSH.
+pub layer Link.Ssh(conn: std.sync.Shared<std.sync.Mutex<SshConn>>): Link needs { std.sys.Process } {
+    fn call(req: Request, mut data: std.bytes.Bytes) -> Reply fails { std.sys.IoError } {
+        let got = std.sync.Shared.with_mutex<SshConn, Result<(Reply, std.bytes.Bytes), std.sys.IoError>>(conn, |mut c: SshConn| -> Result<(Reply, std.bytes.Bytes), std.sys.IoError> {
+            let buf = std.bytes.Bytes.new()
+            match try ssh_call(mut c, req, mut buf) {
+                .Ok(r) => .Ok((r, buf)),
+                .Err(e) => .Err(e),
+            }
+        })
+        match move got {
+            .Ok(pair) => {
+                let (r, buf) = move pair
+                data.clear()
+                data.push_bytes(buf.view_of())
+                r
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "the SSH config uses Spoon's own agent, key and known hosts, and nothing else" {
+    let c = Companion { dir: "/Users/me/Spoon/companion" }
+    let t = ssh_config_text(c, "mini.local:2222", "/tmp/s.sock")
+    assert t.contains("HostName mini.local\n")
+    assert t.contains("Port 2222\n")
+    assert t.contains("User spoon\n")
+    assert t.contains("IdentityAgent /tmp/s.sock\n")
+    assert t.contains("IdentitiesOnly yes\n")
+    assert t.contains("IdentityFile /Users/me/Spoon/companion/id_ed25519.pub\n")
+    assert t.contains("UserKnownHostsFile /Users/me/Spoon/companion/known_hosts\n")
+    assert t.contains("BatchMode yes\n")
+    assert ssh_config_text(c, "mini.local", "/s").contains("Port 22\n")
+    assert install_command("ssh-ed25519 AAAA spoon").ends_with("| sudo sh -s -- 'ssh-ed25519 AAAA spoon'")
+}
