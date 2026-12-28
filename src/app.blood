@@ -1,5 +1,15 @@
 namespace spoon
 
+/// The Mac services in `mac/native_mac.m`: Spoon's own menu items and Sparkle.
+pub extern service Native {
+    /// Starts Sparkle; 0 when the app runs outside a bundle that embeds it.
+    pub fn start_updater() -> i32 = "spoon_updater_start"
+    /// Adds About Spoon and View > Show Ignored Items once pkg/ui builds the menu bar.
+    pub fn install_menus() -> i32 = "spoon_install_menus"
+    /// 1 while View > Show Ignored Items is checked.
+    pub fn show_ignored() -> i32 = "spoon_show_ignored"
+}
+
 /// Everything the window shows.
 pub struct App {
     /// Practice mode: a separate catalog and the fake burner (see `home_for`).
@@ -42,7 +52,7 @@ pub struct App {
     pub folder: str = ""
     pub listing: Listing = Listing {}
     /// List what skip rules and notes left out (links, empty folders, caches), not only what
-    /// could not be read.
+    /// could not be read: View > Show Ignored Items.
     pub show_ignored: bool = false
 }
 
@@ -81,7 +91,6 @@ pub enum Msg {
     Into(str),
     /// A folder of the open drive by its prefix, such as `Photos/2019/`.
     Goto(str),
-    ShowIgnored,
     /// Back to the folder `n` levels deep (0: the drive's root; -1: the list of drives).
     Crumb(i64),
     Reveal(str),
@@ -94,7 +103,7 @@ pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.every("volumes", std.time.seconds(3), .Volumes)
 }
 
-pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move m {
         .Poll => {
             let done = a.poll(board)
@@ -103,6 +112,11 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             if step != a.step {
                 a.step = step
                 a.step_ns = a.now_ns
+            }
+            let ignored = Native.show_ignored() == 1
+            if ignored != a.show_ignored {
+                a.show_ignored = ignored
+                a.relist()
             }
             // Counting a big catalog takes a moment, so a running job refreshes it every 10 s.
             if done || (!a.running.is_empty() && a.polls % 40 == 0) {
@@ -170,10 +184,6 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
         },
         .Goto(prefix) => {
             a.folder = prefix
-            a.relist()
-        },
-        .ShowIgnored => {
-            a.show_ignored = !a.show_ignored
             a.relist()
         },
         .Into(name) => {
@@ -310,7 +320,7 @@ priv fn App.search(mut a: App) needs { sql.Db } {
 
 /// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
 /// (true). The window keeps one connection open: opening one checks the whole file.
-pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let problem = ""
     let r1 = try {
         std.sys.Fs.make_dir_all(h.root)?
@@ -334,7 +344,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
     r2
 }
 
-priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let keep = app.problem.clone()
     app.reload()
     if !keep.is_empty() { app.problem = keep }

@@ -1,11 +1,13 @@
 # Release: triggered by pushing a tag like v1.2.3.
 #
-# Type-checks and tests the Blood source, then builds two things, both signed with the Developer
-# ID certificate imported from secrets (hardened runtime on) and notarized:
+# Skips the type-check and tests when CI already passed on the tagged commit, then builds two
+# things, both signed with the Developer ID certificate imported from secrets (hardened runtime
+# on) and notarized:
 #   - the spoon command-line binary (scripts/build.sh), as a zip. A bare binary cannot be
 #     stapled; Gatekeeper checks its notarization ticket online the first time it runs.
-#   - Spoon.app (scripts/build-app.sh), stapled, in a signed, notarized and stapled DMG.
-# Both go to the GitHub Release for the tag.
+#   - Spoon.app (scripts/build-app.sh, with Sparkle embedded), stapled, in a signed, notarized
+#     and stapled DMG, and as a zip that Sparkle serves through a signed appcast.xml.
+# All go to the GitHub Release for the tag.
 #
 # Required repository secrets (see Documentation/RELEASING.md):
 #   MACOS_CERTIFICATE_P12       base64-encoded Developer ID Application .p12
@@ -15,6 +17,7 @@
 #   ASC_KEY_ID                  App Store Connect API key ID (for notarytool)
 #   ASC_ISSUER_ID               App Store Connect API issuer ID
 #   ASC_PRIVATE_KEY             contents of the App Store Connect API .p8 key
+#   SPARKLE_PRIVATE_KEY         Sparkle EdDSA private key matching SUPublicEDKey in mac/Info.plist
 #
 # Runner image: see the note in ci.yml; keep the two identical.
 
@@ -27,6 +30,7 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 env:
   ASSET_BASENAME: spoon-macos-arm64
@@ -58,6 +62,17 @@ jobs:
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      # A wrong feed URL would publish an appcast the shipped app never reads, and that only
+      # shows up after users are stranded.
+      - name: Check feed URL
+        run: |
+          FEED=$(/usr/libexec/PlistBuddy -c "Print :SUFeedURL" mac/Info.plist)
+          EXPECTED="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+          if [[ "$FEED" != "$EXPECTED" ]]; then
+            echo "::error::SUFeedURL is $FEED but this repository serves $EXPECTED"
+            exit 1
+          fi
+
       - name: Install Blood
         run: |
           BLOOD_VERSION=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
@@ -69,13 +84,21 @@ jobs:
       - name: Fetch Blood packages
         run: blood pkg fetch
 
-      # The tag is the release trigger, so gate on the checks here rather than trusting that
-      # main was green when it was tagged.
-      - name: Type-check and test
+      # The tag is the release trigger, so gate on the checks: when CI already passed on this
+      # exact commit (it runs on every pull request), running them again only costs time.
+      - name: Type-check and test, unless CI passed this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          blood --version
-          blood check
-          blood test src/
+          PASSED=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
+            --jq '[.check_runs[] | select(.name == "Check, test and build (ad hoc signed)" and .conclusion == "success")] | length')
+          if [[ "$PASSED" -gt 0 ]]; then
+            echo "CI already passed on $GITHUB_SHA"
+          else
+            blood --version
+            blood check
+            blood test src/
+          fi
 
       - name: Import Developer ID certificate
         env:
@@ -110,8 +133,12 @@ jobs:
 
       - name: Build and sign spoon and Spoon.app
         run: |
-          scripts/build.sh --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
+          # Both builds at once: each spends most of its time compiling on its own cores.
+          scripts/build.sh --sign "Developer ID Application" --out "$RUNNER_TEMP/build" > "$RUNNER_TEMP/build-cli.log" 2>&1 &
+          CLI_PID=$!
           scripts/build-app.sh --version "$VERSION" --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
+          if ! wait "$CLI_PID"; then cat "$RUNNER_TEMP/build-cli.log"; exit 1; fi
+          cat "$RUNNER_TEMP/build-cli.log"
 
       - name: Verify code signatures
         env:
@@ -122,7 +149,15 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
           # The notary service rejects code that lacks our Developer ID, a secure timestamp, or
           # the hardened runtime; catch that before uploading.
-          for TARGET in "$BIN" "$APP/Contents/MacOS/$APP_NAME" "$APP"; do
+          SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+          for TARGET in "$BIN" \
+            "$SPARKLE/Versions/B/XPCServices/Downloader.xpc" \
+            "$SPARKLE/Versions/B/XPCServices/Installer.xpc" \
+            "$SPARKLE/Versions/B/Autoupdate" \
+            "$SPARKLE/Versions/B/Updater.app" \
+            "$SPARKLE" \
+            "$APP/Contents/MacOS/$APP_NAME" "$APP"
+          do
             codesign --verify --strict --verbose=2 "$TARGET"
             INFO=$(codesign --display --verbose=2 "$TARGET" 2>&1)
             grep -q "Authority=Developer ID Application" <<< "$INFO"
@@ -164,18 +199,25 @@ jobs:
           ART="$RUNNER_TEMP/artifacts"
           mkdir -p "$ART"
 
-          # The command-line binary, zipped.
+          # The command-line binary and the app go to the notary service at the same time.
           ZIP="$ART/$ASSET_BASENAME-$VERSION.zip"
           ditto -c -k "$RUNNER_TEMP/build/spoon" "$ZIP"
-          "$RUNNER_TEMP/notarize.sh" "$ZIP"
-
-          # The app: notarize, staple, then a signed DMG that is notarized and stapled too.
           APP="$RUNNER_TEMP/build/$APP_NAME.app"
           ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/app.zip"
+          "$RUNNER_TEMP/notarize.sh" "$ZIP" > "$RUNNER_TEMP/notarize-cli.log" 2>&1 &
+          CLI_PID=$!
           "$RUNNER_TEMP/notarize.sh" "$RUNNER_TEMP/app.zip"
+          if ! wait "$CLI_PID"; then cat "$RUNNER_TEMP/notarize-cli.log"; exit 1; fi
+          cat "$RUNNER_TEMP/notarize-cli.log"
           rm "$RUNNER_TEMP/app.zip"
           xcrun stapler staple "$APP"
           spctl -a -t exec -vv "$APP"
+
+          # The zip Sparkle serves, made from the stapled app so it installs without a
+          # Gatekeeper round-trip.
+          ditto -c -k --keepParent "$APP" "$ART/$APP_NAME-$VERSION.zip"
+
+          # A signed DMG for people, notarized and stapled too.
 
           DMG_ROOT="$RUNNER_TEMP/dmg-root"
           mkdir -p "$DMG_ROOT"
@@ -194,18 +236,39 @@ jobs:
           mv "$RUNNER_TEMP/SHA256SUMS.txt" "$ART/SHA256SUMS.txt"
           cat "$ART/SHA256SUMS.txt"
 
+      - name: Generate and sign appcast
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          # Without the key this release ships no appcast: copies already installed see no update
+          # until a release that has one. Set the secret; see Documentation/RELEASING.md.
+          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
+            echo "::warning::SPARKLE_PRIVATE_KEY is not set, so this release has no appcast.xml"
+            exit 0
+          fi
+          # build-app.sh downloaded the Sparkle release it embedded; use its generate_appcast.
+          GENERATE_APPCAST=$(echo "$RUNNER_TEMP"/build/sparkle-*/bin/generate_appcast)
+          # The feed URL (…/releases/latest/download/appcast.xml) always serves the newest
+          # release's appcast, so it only needs to describe this version.
+          UPDATES="$RUNNER_TEMP/updates"
+          mkdir -p "$UPDATES"
+          cp "$RUNNER_TEMP/artifacts/$APP_NAME-$VERSION.zip" "$UPDATES/"
+          printf '%s\n' "$SPARKLE_PRIVATE_KEY" | "$GENERATE_APPCAST" \
+            --ed-key-file - \
+            --download-url-prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/" \
+            "$UPDATES"
+          grep -q 'sparkle:edSignature=' "$UPDATES/appcast.xml"
+          cp "$UPDATES/appcast.xml" "$RUNNER_TEMP/artifacts/appcast.xml"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "spoon $VERSION" \
-            --generate-notes \
-            "$RUNNER_TEMP/artifacts/$APP_NAME-$VERSION.dmg" \
-            "$RUNNER_TEMP/artifacts/$APP_NAME.dmg" \
-            "$RUNNER_TEMP/artifacts/$ASSET_BASENAME-$VERSION.zip" \
-            "$RUNNER_TEMP/artifacts/$ASSET_BASENAME.zip" \
-            "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+          ART="$RUNNER_TEMP/artifacts"
+          ASSETS=("$ART/$APP_NAME-$VERSION.dmg" "$ART/$APP_NAME.dmg" "$ART/$APP_NAME-$VERSION.zip"
+            "$ART/$ASSET_BASENAME-$VERSION.zip" "$ART/$ASSET_BASENAME.zip" "$ART/SHA256SUMS.txt")
+          if [[ -f "$ART/appcast.xml" ]]; then ASSETS+=("$ART/appcast.xml"); fi
+          gh release create "$GITHUB_REF_NAME" --title "spoon $VERSION" --generate-notes "${ASSETS[@]}"
 
       - name: Remove temporary keychain and API key
         if: always()

@@ -34,5 +34,11 @@
 	<string>Spoon copies your old drives so it can archive them to discs.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>Spoon copies drives mounted over the network so it can archive them to discs.</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/inxilpro/spoon/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>bA1sl1HrvwpXicvAwazlXX2ntAhNY+EnDGZWLl26il4=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 </dict>
 </plist>

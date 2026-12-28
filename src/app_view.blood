@@ -325,9 +325,8 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
     }
     if l.ignored > 0 {
-        v.row("ignored", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            ui.kit.switch_compact(mut v, "show-ignored", "Show ${count(l.ignored, "ignored item")} (skip rules, links, empty folders)", a.show_ignored, Msg.ShowIgnored, .Dark)
-        }
+        let what = "${count(l.ignored, "ignored item")} (skip rules, links, empty folders)"
+        v.text("ignored", if a.show_ignored { "Showing $what. View › Show Ignored Items hides them." } else { "$what hidden. View › Show Ignored Items lists them." }, lk.muted)
     }
     v.col("list", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
         if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() { v.text("none", "This folder is empty.", lk.muted) }

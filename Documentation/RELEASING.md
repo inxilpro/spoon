@@ -1,16 +1,21 @@
 # Releasing spoon
 
 Releases are cut by pushing a `vX.Y.Z` tag that matches `version` in `package.blood` and in
-`src/main.blood`. `.github/workflows/release.yml` type-checks and tests the Blood source, builds
-`spoon` with `scripts/build.sh` and Spoon.app with `scripts/build-app.sh`, signs both with the
-Developer ID certificate (hardened runtime, secure timestamp), notarizes both, staples the app,
-and publishes them to the GitHub Release for that tag.
+`src/main.blood`. `.github/workflows/release.yml` type-checks and tests the Blood source (skipped when CI already
+passed on the tagged commit), builds `spoon` with `scripts/build.sh` and Spoon.app with
+`scripts/build-app.sh` side by side, signs both with the Developer ID certificate (hardened
+runtime, secure timestamp), notarizes both at once, staples the app, signs a Sparkle appcast,
+and publishes everything to the GitHub Release for that tag.
+
+The quickest release: put the version bump in the pull request, check and test on a Mac,
+let the pull request's CI pass, push main, and tag it. The release run then skips the tests.
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
 Each release carries `Spoon-X.Y.Z.dmg` (the app, in a signed, notarized and stapled DMG),
+`Spoon-X.Y.Z.zip` and `appcast.xml` (what Sparkle installs updates from),
 `spoon-macos-arm64-X.Y.Z.zip` (the command-line binary), unversioned copies of both (so
 `releases/latest/download/Spoon.dmg` and `.../spoon-macos-arm64.zip` always serve the newest),
 and `SHA256SUMS.txt`. A bare command-line binary cannot be stapled, so Gatekeeper checks its
@@ -37,4 +42,21 @@ gh secret set APPLE_TEAM_ID               # Apple Developer Team ID
 gh secret set ASC_KEY_ID                  # App Store Connect API key ID
 gh secret set ASC_ISSUER_ID               # App Store Connect API issuer ID
 gh secret set ASC_PRIVATE_KEY             # contents of the AuthKey_XXXX.p8 file
+gh secret set SPARKLE_PRIVATE_KEY         # Sparkle EdDSA private key (the shared key; see below)
 ```
+
+## Updates: Sparkle
+
+Spoon.app updates itself with Sparkle, the same way as napkin. `mac/native_mac.m` loads
+`Sparkle.framework` from the bundle at launch, starts `SPUStandardUpdaterController`, and adds
+**Check for Updates…** to the Spoon menu. `scripts/build-app.sh` downloads and embeds Sparkle
+(`SPARKLE_VERSION`); a bare `blood build` binary runs without an updater. `mac/Info.plist` sets
+`SUFeedURL` to `https://github.com/inxilpro/spoon/releases/latest/download/appcast.xml`, so the
+newest release's appcast is always the feed.
+
+`SUPublicEDKey` is the shared key napkin, Blink, Ant Farm and Security Groupie use
+(`bA1sl1HrvwpXicvAwazlXX2ntAhNY+EnDGZWLl26il4=`), so their `SPARKLE_PRIVATE_KEY` value works here.
+Without that secret a release still publishes, with a warning and no `appcast.xml`, and
+installed copies see no update until a release that has one. Installed copies only accept
+updates signed with the key they shipped with, so change the key only together with a release
+everyone installs by hand.
