@@ -6,6 +6,9 @@ pub service Operator {
     fn wait_for(prompt: str) fails { Stop };
     /// A notification that reaches the person even when the terminal is hidden.
     fn notify(title: str, message: str);
+    /// Fails `Stop` when the person asked the run to pause. Called only at points before a
+    /// burn where stopping loses nothing; the next run picks up from there.
+    fn check_pause() fails { Stop };
 }
 
 /// Prompts in the terminal, plus a macOS notification and sound when the run needs a hand.
@@ -23,6 +26,8 @@ pub layer Operator.Live: Operator needs { std.sys.Stdio, std.sys.Process } {
     fn notify(title: str, message: str) {
         mac_notify(title, message)
     }
+    // In the terminal, the prompts and Control-C stop a run.
+    fn check_pause() fails { Stop } {}
 }
 
 priv fn applescript_text(s: str) -> str {
@@ -42,6 +47,7 @@ pub layer Operator.Auto: Operator needs { std.sys.Stdio } {
     fn notify(title: str, message: str) {
         std.sys.Stdio.eprintln("[notify] $title: $message")
     }
+    fn check_pause() fails { Stop } {}
 }
 
 /// Reads every piece back from the mounted disc or image and compares it with the catalog,
@@ -138,6 +144,7 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
     if renamed > 0 { say_err("gave $renamed files disc-safe names (INVENTORY.tsv keeps their original paths)") }
     let unplanned: u64 = 0
     loop {
+        Operator.check_pause()?
         let .Some(d) = next_disc()? else {
             let planned = plan_discs(o.capacity, catalog_reserve(h), o.finish)?
             if planned == 0 { break }

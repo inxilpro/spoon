@@ -6,7 +6,7 @@ namespace spoon
 ///
 /// Returns the image size, or `.None` when the image came out bigger than the disc (the
 /// catalog copy grew); the disc is then unplanned so its files are planned again.
-pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let src = std.path.join(h.images(), d.label)
     if std.sys.Fs.exists(src)? { std.sys.Fs.remove_tree(src)? }
     std.sys.Fs.make_dir_all(src)?
@@ -16,6 +16,7 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     let now = std.sys.Clock.now()
     let meter = CopyMeter { done: 0, total, started_ns: now, drawn_ns: 0, moved_ns: now }
     for p in pieces {
+        Operator.check_pause()?
         if p.stage_path.is_empty() {
             fail Stop { reason: "${p.disc_path} has no staged copy; was its staging folder deleted?" }
         }
@@ -52,6 +53,7 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     }
     set_disc_meta(d.id, meta)?
     let image = std.path.join(h.images(), "${d.label}.iso")
+    Operator.check_pause()?
     let bytes = Burner.make_image(src, d.label, image, total)?
     std.sys.Fs.remove_tree(src)?
     if bytes > d.capacity.to_u64() {

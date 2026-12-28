@@ -33,6 +33,10 @@ pub struct App {
     pub step: str = ""
     pub step_ns: u64 = 0
     pub now_ns: u64 = 0
+    /// The phase (see `phase_name`) the running job has reached, or -1.
+    pub phase: i64 = -1
+    /// The person pressed Pause; the run stops at its next safe point before a burn.
+    pub pausing: bool = false
     pub prompt: str = ""
     pub outcome: str = ""
     pub failed: bool = false
@@ -81,6 +85,7 @@ pub enum Msg {
     Accept(str),
     Continue,
     StopRun,
+    Pause,
     Close,
     KeepRunning,
     QuitNow,
@@ -112,6 +117,13 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             if step != a.step {
                 a.step = step
                 a.step_ns = a.now_ns
+            }
+            if a.running.is_empty() {
+                a.phase = -1
+                a.pausing = false
+            } else {
+                let ph = phase_of(a.step, a.prompt)
+                if ph >= 0 { a.phase = ph }
             }
             let ignored = Native.show_ignored() == 1
             if ignored != a.show_ignored {
@@ -167,6 +179,10 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
         .Accept(label) => a.start(board, Job.Accept { label }),
         .Continue => answer(board, .Continue),
         .StopRun => answer(board, .Stop),
+        .Pause => {
+            a.pausing = true
+            std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.pause = true })
+        },
         .Close => {
             if a.running.is_empty() { cmds.quit() } else { a.confirm_quit = true }
         },
@@ -239,6 +255,8 @@ priv fn App.start(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, mov
     a.outcome = ""
     a.log = []
     a.line = ""
+    a.phase = -1
+    a.pausing = false
     std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.job = .Some(w.clone()) })
 }
 
@@ -263,6 +281,31 @@ priv fn App.poll(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>) -> b
     a.jobs_seen = done
     if a.running.is_empty() { a.confirm_quit = false }
     done != seen
+}
+
+/// The steps of archiving and burning, in order, as the window labels them.
+pub fn phase_name(i: i64) -> str {
+    match i {
+        0 => "Scan", 1 => "Copy", 2 => "Plan", 3 => "Image", 4 => "Check image",
+        5 => "Insert disc", 6 => "Burn", _ => "Verify",
+    }
+}
+pub const PHASE_COUNT: i64 = 8
+pub const PHASE_PLAN: i64 = 2
+pub const PHASE_BURN: i64 = 6
+
+/// Which phase (see `phase_name`) a job's current step belongs to, or -1 when the step does not say.
+/// A burn run repeats Plan to Verify for each disc.
+pub fn phase_of(step: str, prompt: str) -> i64 {
+    if prompt.contains("blank BD-R") { return 5 }
+    if step.starts_with("scan ") { return 0 }
+    if step.starts_with("copy ") { return 1 }
+    if step.starts_with("planned ") { return 2 }
+    if step.starts_with("lay out ") || step.starts_with("image ") || step.starts_with("check staged ") { return 3 }
+    if step.starts_with("check image ") { return 4 }
+    if step.starts_with("burn ") { return 6 }
+    if step.starts_with("verify ") { return 7 }
+    -1
 }
 
 /// The progress line's label, or the job's last log line between progress lines.

@@ -89,7 +89,11 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
         }
         if !a.problem.is_empty() { v.text("problem", a.problem, lk.bad) }
         ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
-        v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+        // A new key starts the Archive page at the top, so a job's progress (or its outcome)
+        // shows when the job starts or ends, even if the page was scrolled down to its button.
+        // `jobs_seen` counts finished jobs, so each job gets keys of its own.
+        let page = if a.tab != 0 { "page" } else if !a.running.is_empty() { "page-job-${a.jobs_seen}" } else if !a.outcome.is_empty() { "page-done-${a.jobs_seen}" } else { "page" }
+        v.scroll(page, ui.Box { h: .Fill }) { mut v =>
             v.col("inner", ui.Box { gap: 14.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
                 if a.tab == 0 { draw_archive(a, mut v, lk) } else { draw_catalog(a, mut v, lk) }
             }
@@ -128,6 +132,7 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 ui.kit.spinner(mut v, "spin", 16.0, rgb(BLUE))
                 v.text("jt", a.running, lk.heading)
             }
+            draw_phases(a, mut v, lk)
             let p = progress_parts(a.line)
             let took = if a.step_ns != 0 && a.now_ns > a.step_ns { " · ${fmt_duration(a.now_ns - a.step_ns)}" } else { "" }
             if p.fraction >= 0.0 {
@@ -139,6 +144,18 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
             } else if a.prompt.is_empty() {
                 // Between progress lines: how long since the last step finished (listed below).
                 v.text("pl", "Working$took", lk.body)
+            }
+            // Pausing is safe until the burn starts; a burn has to run to the end.
+            let burning = a.running.starts_with("Burning") || a.phase >= PHASE_PLAN
+            if burning && a.phase < PHASE_BURN && a.prompt.is_empty() {
+                if a.pausing {
+                    v.text("pause", "Pausing at the next safe point…", lk.muted)
+                } else {
+                    v.row("pause-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        ui.kit.button(mut v, "pause", "Pause", secondary(false), .Dark, Msg.Pause)
+                        v.text("pause-note", "Stops before the next disc is burned. Burn again to pick up where it stopped.", lk.muted)
+                    }
+                }
             }
             draw_log(a, mut v, lk, 8)
         }
@@ -153,6 +170,27 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     draw_drives(a, mut v, lk, busy)
     draw_queue(a, mut v, lk, busy)
     draw_discs(a, mut v, lk)
+}
+
+/// The job's phases as one labeled bar: done ones full, the current one as far as it has got,
+/// the rest empty. Archiving shows Scan and Copy, and the burn phases once a disc is planned.
+priv fn draw_phases(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let copying = a.running.starts_with("Copying")
+    if !copying && !a.running.starts_with("Burning") { return }
+    let first: i64 = if copying { 0 } else { PHASE_PLAN }
+    let last: i64 = if copying && a.phase < PHASE_PLAN { PHASE_PLAN - 1 } else { PHASE_COUNT - 1 }
+    let now = if a.phase < first { first } else { a.phase }
+    let p = progress_parts(a.line)
+    v.row("phases", ui.Box { gap: 6.0 }) { mut v =>
+        for i in first..last + 1 {
+            let fill: f32 = if i < now { 1.0 } else if i == now && p.fraction >= 0.0 { p.fraction } else { 0.0 }
+            let label = phase_name(i)
+            v.col("ph$i", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("t", if i < now { "✓ $label" } else { label.clone() }, if i == now { lk.body } else if i < now { lk.good } else { lk.muted })
+                ui.kit.progress_bar(mut v, "b", fill, 0.0, .Dark)
+            }
+        }
+    }
 }
 
 priv fn draw_log(a: App, mut v: ui.View<Msg>, lk: Looks, n: u64) {
