@@ -207,6 +207,7 @@ priv fn status_report(h: Home) needs { sql.Db, std.sys.Stdio, std.sys.Process } 
         say("  ${d.label}  ${d.state}  ${d.files} files  ${fmt_bytes(d.bytes.to_u64())}  from ${d.source}")?
         for s in skipped_of(d.id, 1000)? {
             if s.kind == "failed" || s.kind == "unreadable" { say("      NOT COPIED  ${s.path}  ${s.reason}")? }
+            if s.kind == "damaged" { say("      DAMAGED     ${s.path}  ${s.reason}")? }
         }
     }
     say("staging:  ${fmt_bytes(free_space(h.root)?)} free at ${h.root}")?

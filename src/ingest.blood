@@ -11,6 +11,9 @@ pub struct Entry {
     pub size: u64,
     pub mtime_ns: i64,
     pub mode: u16,
+    /// For a hard link to a file listed earlier in the scan: that file's `rel`. Its bytes are
+    /// read once.
+    pub link_of: str = "",
 }
 
 /// Something left out of the copy or recorded beside it, and why.
@@ -71,6 +74,8 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { s
     let rules = rules_for(all_rules, root)
     let out = Scan { files: [], skipped: [], bytes: 0 }
     let taken: Set<str> = Set.new()
+    // The first name seen for each file with more than one hard link, by "dev:inode".
+    let inodes: Map<str, str> = Map.new()
     // Each folder still to list: its path on the drive and its path in staging.
     let dirs: Vec<(str, str)> = [("", "")]
     while (try dirs.pop()).ok() is .Some(next) {
@@ -125,7 +130,17 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { s
                         .Err(err) => out.skipped.push(Skip { rel: child, kind: .Failed, reason: "cannot read its size: ${err.kind.message()}", files: 1, bytes: 0 }),
                         .Ok(s) => {
                             out.bytes += s.len
-                            out.files.push(Entry { rel: child.clone(), store: child_store.clone(), src: child_abs.clone(), size: s.len, mtime_ns: s.modified.ns, mode: s.mode })
+                            let link_of = if s.nlink > 1 && s.file_id() is .Some(id) {
+                                let key = "${id.dev}:${id.low}:${id.high}"
+                                match inodes.lookup(key) {
+                                    .Some(first) => first.clone(),
+                                    .None => {
+                                        inodes.insert(key, child.clone())
+                                        ""
+                                    },
+                                }
+                            } else { "" }
+                            out.files.push(Entry { rel: child.clone(), store: child_store.clone(), src: child_abs.clone(), size: s.len, mtime_ns: s.modified.ns, mode: s.mode, link_of })
                             if std.os.macos() { add_fork(mut out, mut taken, child, child_store, child_abs, s.modified.ns) }
                         },
                     }
@@ -204,7 +219,8 @@ priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> n
         provide { sql.InTx(id) } {
             for p in pending {
                 let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.info, p.digest, p.stage, disc_safe("$label/${p.store}"))?
-                if r == Recorded.Duplicate { dups.push(p.stage.clone()) }
+                // A hard link has no staged copy of its own.
+                if r == Recorded.Duplicate && !p.stage.is_empty() { dups.push(p.stage.clone()) }
             }
         }
     }
@@ -228,13 +244,20 @@ pub struct CopyMeter {
 
 const COPY_CHUNK: u64 = 4_194_304
 
+/// How much a salvaging copy reads at a time, and so the most a bad spot costs.
+const SALVAGE_BLOCK: u64 = 65_536
+
 /// Copies `src` to `dst` with one read of the source, feeding each chunk to the staged copy
 /// and both hashes, so the catalog's hashes are of exactly the staged bytes. The copy is
-/// flushed to disk before it returns. Returns the digest and the updated meter.
+/// flushed to disk before it returns. Returns the digest, the updated meter, and a note on
+/// what could not be read (empty when every byte was).
 ///
-/// A source error fails `IoError`: that file is recorded as failed and the copy goes on. A
-/// staging error fails `Stop`, because every later file would fail the same way.
-priv fn copy_and_hash(label: str, src: str, dst: str, m: CopyMeter, file_name: str) -> (Digest, CopyMeter) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+/// A read error partway through does not cost the whole file: the rest of its `size` bytes is
+/// read in `SALVAGE_BLOCK` pieces, and a piece that still fails is staged as zeros. The source
+/// vanishing, or no byte of it reading, fails `IoError`: that file is recorded as failed and
+/// the copy goes on. A staging error fails `Stop`, because every later file would fail the
+/// same way.
+priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, file_name: str) -> (Digest, CopyMeter, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
     let p = Progress {
         label: "copy $label", total: m.total, done: m.done, unit_bytes: true,
         started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
@@ -248,9 +271,38 @@ priv fn copy_and_hash(label: str, src: str, dst: str, m: CopyMeter, file_name: s
     let b3 = std.hash.Blake3.new()
     let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
     let copied: u64 = 0
+    let salvaging = false
+    let lost: u64 = 0
+    let holes: u64 = 0
     loop {
         buf.clear()
-        let n = std.sys.Fs.read_some(from, mut buf)?
+        let n = if !salvaging {
+            match try std.sys.Fs.read_some(from, mut buf) {
+                .Ok(n) => n,
+                .Err(err) => {
+                    if !(std.sys.Fs.exists(src) ?? false) { fail err }
+                    say_err("\n$label: read error in $file_name after ${fmt_bytes(copied)} (${err.kind.message()}); reading the rest in small pieces")
+                    salvaging = true
+                    continue
+                },
+            }
+        } else {
+            if copied >= size { break }
+            let want = std.num.min(SALVAGE_BLOCK, size - copied)
+            match try std.sys.Fs.read_at(from, copied, want, mut buf) {
+                .Ok(n) => n,
+                .Err(err) => {
+                    if !(std.sys.Fs.exists(src) ?? false) { fail err }
+                    // The drive already retried this spot; zeros keep every later byte where
+                    // it belongs.
+                    buf.clear()
+                    buf.resize(want, 0)
+                    lost += want
+                    holes += 1
+                    want
+                },
+            }
+        }
         if n == 0 { break }
         try { std.sys.Fs.write_all(to, buf.view_of())? } catch { e => fail staging_error(dst, e) }
         sha.update(buf.view_of())
@@ -258,10 +310,12 @@ priv fn copy_and_hash(label: str, src: str, dst: str, m: CopyMeter, file_name: s
         copied += n
         p.add(n)
     }
+    if lost > 0 && lost == copied { fail std.sys.io(std.sys.IoKind.Invalid, "no part of it could be read") }
     try { std.sys.Fs.sync(to, std.os.SyncMode.Ordered)? } catch { e => fail staging_error(dst, e) }
     p.tick()
     let d = Digest { sha256: std.enc.hex_32(sha.finish()), blake3: std.enc.hex_32(b3.finish()), len: copied }
-    (d, CopyMeter { done: p.done, total: p.total, started_ns: p.started_ns, drawn_ns: p.drawn_ns, moved_ns: p.moved_ns })
+    let note = if lost == 0 { "" } else { "partly unreadable: ${fmt_bytes(lost)} in $holes places could not be read and are zeros in the copy; the other ${fmt_bytes(copied - lost)} are archived" }
+    (d, CopyMeter { done: p.done, total: p.total, started_ns: p.started_ns, drawn_ns: p.drawn_ns, moved_ns: p.moved_ns }, note)
 }
 
 /// How many times a file that changes while it is copied is copied before it counts as unreadable.
@@ -271,7 +325,7 @@ const COPY_TRIES: u64 = 3
 /// copy, match what the drive listed before it. A file that changed (a document saved, a folder
 /// opened in Finder) is copied again with its new size and date. Returns the digest, the meter,
 /// and the date of the copy that held still.
-priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, CopyMeter, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, CopyMeter, i64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
     // A resource fork reports the date of its file, which ingest records for it anyway.
     let fork = e.src.ends_with(FORK_PATH)
     let size = e.size
@@ -279,9 +333,9 @@ priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, C
     let tries: u64 = 0
     loop {
         tries += 1
-        let r = copy_and_hash(label, e.src, dst, m, e.rel)?
+        let r = copy_and_hash(label, e.src, dst, size, m, e.rel)?
         let after = std.sys.Fs.stat(e.src)?
-        if r.0.len == size && after.len == size && (fork || after.modified.ns == mtime) { return (r.0, r.1, mtime) }
+        if r.0.len == size && after.len == size && (fork || after.modified.ns == mtime) { return (r.0, r.1, mtime, r.2) }
         if tries >= COPY_TRIES {
             fail std.sys.io(std.sys.IoKind.Invalid, "it kept changing while it was copied ($COPY_TRIES tries)")
         }
@@ -289,6 +343,10 @@ priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, C
         size = after.len
         mtime = if fork { mtime } else { after.modified.ns }
     }
+}
+
+priv fn clear_damage(drive_id: i64, path: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id AND path = $path AND kind = 'damaged'".exec()?
 }
 
 priv fn staging_error(dst: str, e: std.sys.IoError) -> Stop {
@@ -372,7 +430,9 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     let skipped = with_gone_failures(did, sc)?
     // Seeing a name again does not mean we copied it. Keep earlier failures until the
     // entire retry is durable, even if staging fills up or Spoon quits mid-copy.
-    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable')".exec()?
+    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable', 'damaged')".exec()?
+    let damaged_before: Set<str> = Set.new()
+    for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'damaged'".query_as<SkipRow>()? { damaged_before.insert(r.path.clone()) }
     let previous = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $did AND reason NOT LIKE 'not archived:%'".scalar<i64>()?
     for s in skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
     let stage_root = std.path.join(h.staging(), label)
@@ -382,17 +442,30 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     let meter = CopyMeter { done: 0, total: sc.bytes, started_ns: now, drawn_ns: 0, moved_ns: now }
     let pending: Vec<Pending> = []
     let flushed_ns = now
+    // Digests of files copied this pass that other names hard-link to.
+    let linked: Map<str, Digest> = Map.new()
+    let link_targets: Set<str> = Set.new()
+    for e in sc.files { if !e.link_of.is_empty() { link_targets.insert(e.link_of.clone()) } }
     for e in sc.files {
         if known.lookup(e.rel) is .Some(k) {
             report.already += 1
             meter = recheck_staged(label, e, k, meter)?
             continue
         }
+        // Another name for a file this pass already read: the same bytes, recorded without
+        // reading them again or staging a second copy.
+        if !e.link_of.is_empty() && linked.lookup(e.link_of) is .Some(dg) {
+            meter.done += e.size
+            let info = FileInfo { mode: e.mode, birth_ns: FileMeta.birth_ns(e.src), xattrs: FileMeta.xattrs(e.src) }
+            pending.push(Pending { rel: e.rel.clone(), store: e.store.clone(), size: dg.len, mtime_ns: e.mtime_ns, info, digest: dg.clone(), stage: "" })
+            report.copied += 1
+            continue
+        }
         let dst = std.path.join(stage_root, e.store)
         let parent = std.path.parent(dst) ?? stage_root.clone()
         try { std.sys.Fs.make_dir_all(parent)? } catch { err => fail staging_error(parent, err) }
         let m = meter
-        let tried: Option<(Digest, CopyMeter, i64)> = try {
+        let tried: Option<(Digest, CopyMeter, i64, str)> = try {
             .Some(copy_settled(label, e, dst, m)?)
         } catch {
             Stop { reason } => fail Stop { reason },
@@ -411,8 +484,18 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
             },
         }
         if tried is .Some(r) {
-            let (digest, m2, mtime_ns) = r
+            let (digest, m2, mtime_ns, damage) = r
             meter = m2
+            // A file copied with holes is archived, and stays a problem until the person
+            // accepts it; a clean copy clears an earlier pass's note.
+            if damage.is_empty() {
+                if damaged_before.contains(e.rel) { clear_damage(did, e.rel)? }
+            } else {
+                clear_damage(did, e.rel)?
+                record_skip(did, e.rel, .Damaged, damage, 1, e.size)?
+                say_err("\n$label: ${e.rel} is $damage")
+            }
+            if damage.is_empty() && link_targets.contains(e.rel) { linked.insert(e.rel.clone(), digest.clone()) }
             let _ = try std.sys.Fs.set_times(dst, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: mtime_ns } })
             report.bytes += digest.len
             let info = if e.src.ends_with(FORK_PATH) {
@@ -431,7 +514,8 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     }
     report.duplicates += flush(drive.id, label, mut pending)?
     // Only record_file, when it rescues the bytes, clears a loss reported by lose_piece.
-    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND id <= $previous AND reason NOT LIKE 'not archived:%'".exec()?
+    // A damaged file's note stays with the archived copy; only a clean copy clears it.
+    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND id <= $previous AND kind <> 'damaged' AND reason NOT LIKE 'not archived:%'".exec()?
     report.failed = problem_count(did)?.to_u64()
     finish_pass(drive.id, report.failed)?
     let fin = Progress { label: "copy $label", total: meter.total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
@@ -499,7 +583,7 @@ priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMete
     if !dir.is_empty() {
         try { std.sys.Fs.make_dir_all(dir)? } catch { err => fail staging_error(dir, err) }
     }
-    let got = try { copy_and_hash(label, e.src, k.stage_path, m, e.rel)? } catch {
+    let got = try { copy_and_hash(label, e.src, k.stage_path, e.size, m, e.rel)? } catch {
         Stop { reason } => fail Stop { reason },
         std.sys.IoError { kind, path } => fail Stop { reason: "the staged copy of ${e.rel} is gone and the drive copy cannot be read (${kind.message()}: $path)" },
     }
@@ -512,12 +596,13 @@ priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMete
 priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, Stop } {
     if pending.is_empty() { return 0 }
     // One full flush of the staging disk's cache before the catalog says the files are there.
-    let last = pending[pending.len() - 1].stage.clone()
-    let synced = try {
+    let last = ""
+    for p in pending { if !p.stage.is_empty() { last = p.stage.clone() } }
+    let synced = if last.is_empty() { Result<(), std.sys.IoError>.Ok(()) } else { try {
         let fd = std.sys.Fs.open(last, std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    }
+    } }
     if synced is .Err(e) { fail staging_error(last, e) }
     let dups = write_batch(drive_id, label, pending)?
     for d in dups { let _ = try std.sys.Fs.remove(d) }
@@ -661,5 +746,62 @@ test "ingest again with the same label refuses once the drive is staged" {
             _ => ?,
         }
         assert refused
+    }
+}
+
+test "a read error partway through a file is read again in pieces and the whole file is kept" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(200_000, 0)
+        for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        // The fifth read lands partway through the file.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 5 })
+        let r = ingest(Home { root: "/home" }, "/src", "HDD-001")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("reading the rest in small pieces")
+        assert r.failed == 0
+        assert r.copied == 1
+        assert std.sys.Fs.read("/home/staging/HDD-001/Video/tape.dv")? == big
+        assert sql"SELECT count(*) FROM skipped".scalar<i64>()? == 0
+    }
+}
+
+test "a damaged file stays a problem through a retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        sample_drive("/src")?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        record_skip(d.id, "retry", .Failed, "read error", 1, 4)?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        // A copy with holes is archived but noted; the retry skips the file it already has.
+        record_skip(d.id, "Photos/2009/a.jpg", .Damaged, "partly unreadable", 1, 7)?
+        assert ingest(h, "/src", d.label)?.failed == 2
+        assert problem_count(d.id)? == 2
+        assert find_drive(d.label)?.get()?.state == "ingesting"
+    }
+}
+
+test "a hard-linked file is recorded under every name and staged once" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/A")?
+        std.sys.Fs.make_dir_all("/src/B")?
+        std.sys.Fs.write("/src/A/one.mov", b"linked bytes")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/src/A/one.mov"), std.path.OsPath.from_str("/src/B/two.mov"))?
+        let r = ingest(Home { root: "/home" }, "/src", "HDD-001")?
+        assert r.failed == 0
+        assert r.copied == 2
+        assert sql"SELECT count(*) FROM files".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM contents".scalar<i64>()? == 1
+        // The bytes are read and staged once, under the first name the scan meets.
+        assert r.bytes == 12
+        let one = std.sys.Fs.exists("/home/staging/HDD-001/A/one.mov")?
+        let two = std.sys.Fs.exists("/home/staging/HDD-001/B/two.mov")?
+        assert one != two
+        let staged = sql"SELECT stage_path FROM contents".scalar<str>()?
+        assert std.sys.Fs.read_text(staged)? == "linked bytes"
+        assert search("two", 5)?.len() == 1
     }
 }

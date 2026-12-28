@@ -188,6 +188,8 @@ pub fn begin_drive(label: str, source: str, id: VolumeId, rules: str) -> DriveRo
 /// Removes a drive that has no files recorded, as when its first pass found nothing to copy.
 pub fn forget_drive(drive_id: i64) needs { sql.Db } fails { sql.Error } {
     if sql"SELECT count(*) FROM files WHERE drive_id = $drive_id".scalar<i64>()? > 0 { return }
+    // Earlier read failures are the only record of files that are still on the drive.
+    if sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable')".scalar<i64>()? > 0 { return }
     let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id".exec()?
     let _ = sql"DELETE FROM drives WHERE id = $drive_id".exec()?
 }
@@ -269,7 +271,8 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
             // Bytes the archive lost (their staged copy went bad before a burn) are rescued by
             // a good copy from this drive: it is queued again, and the drives that held the
             // lost copy wait for it instead of counting it as settled.
-            if sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? == "lost" {
+            // A hard link brings no staged copy of its own, so it cannot rescue them.
+            if !stage_path.is_empty() && sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? == "lost" {
                 let _ = sql"UPDATE contents SET stage_path = $stage_path, disc_path = $disc_path, state = 'queued' WHERE id = $cid".exec()?
                 for f in sql"SELECT drive_id, path, size FROM files WHERE content_id = $cid".query_as<FileOf>()? {
                     let did = f.drive_id
@@ -303,7 +306,7 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
     result
 }
 
-/// What a `skipped` row records. `Failed` and `Unreadable` are data spoon could not copy; the
+/// What a `skipped` row records. `Failed`, `Unreadable` and `Damaged` are data spoon could not copy; the
 /// rest were left out on purpose or are recorded so the catalog knows they existed.
 @derive(Eq, Show, Copy)
 pub enum SkipKind {
@@ -313,6 +316,8 @@ pub enum SkipKind {
     Failed,
     /// A folder that could not be listed.
     Unreadable,
+    /// A file copied with parts that could not be read, staged as zeros.
+    Damaged,
     /// A symbolic link; the reason holds its target.
     Link,
     /// A folder with nothing in it.
@@ -328,6 +333,7 @@ pub fn SkipKind.text(k: SkipKind) -> str {
         .Rule => "rule",
         .Failed => "failed",
         .Unreadable => "unreadable",
+        .Damaged => "damaged",
         .Link => "link",
         .EmptyFolder => "empty folder",
         .Special => "special",
@@ -376,7 +382,7 @@ pub fn accept_failures(label: str) -> u64 needs { sql.Db, std.sys.Clock } fails 
 
 /// Files and folders on a drive that spoon could not read.
 pub fn problem_count(drive_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable')".scalar<i64>()?
+    sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged')".scalar<i64>()?
 }
 
 /// Everything left out of a drive's copy or recorded beside it, biggest first.

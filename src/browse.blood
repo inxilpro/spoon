@@ -79,7 +79,7 @@ pub struct Listing {
 }
 
 /// Skipped kinds that mean the drive had something spoon could not read.
-pub fn unread_kind(kind: str) -> bool { kind == "failed" || kind == "unreadable" }
+pub fn unread_kind(kind: str) -> bool { kind == "failed" || kind == "unreadable" || kind == "damaged" }
 
 /// The most rows a listing shows of each kind.
 pub const LIST_MAX: i64 = 2000
@@ -91,10 +91,10 @@ pub fn overview() -> Overview needs { sql.Db } fails { sql.Error } {
     let waiting = sql"""
 SELECT d.id AS id, d.label AS label, d.source AS source, count(*) AS problems
 FROM drives d JOIN skipped s ON s.drive_id = d.id
-WHERE d.state = 'ingesting' AND d.pass_done = 1 AND s.kind IN ('failed', 'unreadable')
+WHERE d.state = 'ingesting' AND d.pass_done = 1 AND s.kind IN ('failed', 'unreadable', 'damaged')
 GROUP BY d.id ORDER BY d.label
 """.query_as<Unread>()?
-    let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable') GROUP BY drive_id".query_as<DriveUnread>()?
+    let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable', 'damaged') GROUP BY drive_id".query_as<DriveUnread>()?
     Overview { totals: totals()?, drives, discs, pending, waiting, unread }
 }
 
@@ -146,14 +146,14 @@ GROUP BY f.id ORDER BY f.path
     let skipped = sql"""
 SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
-  AND (kind IN ('failed', 'unreadable') OR $all = 1)
+  AND (kind IN ('failed', 'unreadable', 'damaged') OR $all = 1)
 ORDER BY path LIMIT $max
 """.query_as<SkippedRow>()?
     let unread = sql"""
 SELECT path, kind, reason, files, bytes FROM skipped
-WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable') ORDER BY path LIMIT $max
+WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged') ORDER BY path LIMIT $max
 """.query_as<SkippedRow>()?
-    let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable')".scalar<i64>()?
+    let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged')".scalar<i64>()?
     Listing { folders, files, skipped, unread, ignored }
 }
 
