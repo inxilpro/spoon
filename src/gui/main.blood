@@ -8,9 +8,9 @@ pub fn main() -> u8 {
         let board = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
         scope {
             let w = fork { spoon.worker(board) }
-            let app = spoon.App.open()
+            let app = spoon.App {}
             let r = ui.app.Runner.open<ui.app.Main, spoon.Msg>()
-            while r.next(mut app, spoon.shell, spoon.draw, { mut s, move m, mut cmds => spoon.update(mut s, move m, mut cmds, board) }) {}
+            while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, board) {}
             r.close()
             // A copy or burn in progress cannot stop on request; the catalog records every step,
             // so the next run picks up where this one ended.

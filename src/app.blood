@@ -27,6 +27,8 @@ pub struct App {
     pub polls: u64 = 0
     /// The window was asked to close while a job runs.
     pub confirm_quit: bool = false
+    /// Practice mode changed: the window opens the other catalog.
+    pub reopen: bool = false
     // Catalog: search, or browse one drive's folders.
     pub query: str = ""
     pub hits: Vec<Hit> = []
@@ -78,11 +80,12 @@ pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.every("volumes", std.time.seconds(3), .Volumes)
 }
 
-pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move m {
         .Poll => {
             let done = a.poll(board)
-            if done || (!a.running.is_empty() && a.polls % 12 == 0) {
+            // Counting a big catalog takes a moment, so a running job refreshes it every 10 s.
+            if done || (!a.running.is_empty() && a.polls % 40 == 0) {
                 a.reload()
                 a.scan_volumes()
             }
@@ -98,8 +101,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.picked = ""
             a.outcome = ""
             a.log = []
-            a.reload()
-            a.scan_volumes()
+            a.reopen = true
         },
         .Pick(path) => {
             a.label = a.label_for(path)
@@ -143,11 +145,11 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.drive_id = id
             a.folder = ""
             for d in a.ov.drives { if d.id == id { a.drive_label = d.label.clone() } }
-            a.reload()
+            a.relist()
         },
         .Into(name) => {
             a.folder.push("$name/")
-            a.reload()
+            a.relist()
         },
         .Crumb(n) => {
             if n < 0 {
@@ -155,7 +157,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             } else {
                 a.folder = folder_prefix(a.folder, n.to_u64())
             }
-            a.reload()
+            a.relist()
         },
         .Reveal(path) => { let _ = try run_tool("/usr/bin/open", ["-R", path]) },
     }
@@ -211,38 +213,83 @@ priv fn App.poll(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>) -> b
     done != seen
 }
 
-/// Reads the catalog: the overview, and the folder being browsed.
-pub fn App.reload(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let h = home_for(a.practice)
+/// Reads the catalog: the overview, and the folder being browsed. Keeps what it had if the
+/// catalog is busy.
+pub fn App.reload(mut a: App) needs { sql.Db, std.sys.Env, std.sys.Fs } {
     let id = a.drive_id
     let folder = a.folder.clone()
     let r = try {
-        std.sys.Fs.make_dir_all(h.root)?
-        provide { sql.sqlite.Open(h.catalog(), .{}) } {
-            prepare_catalog()?
-            let ov = overview()?
-            let listing = if id != 0 { list_folder(id, folder)? } else { Listing {} }
-            ("", ov, listing)
-        }
-    } catch {
-        std.sys.IoError { kind, path } => ("Cannot open the catalog: ${kind.message()}: $path", Overview {}, Listing {}),
-        e => ("Cannot read the catalog: $e", Overview {}, Listing {}),
+        let ov = overview()?
+        let listing = if id != 0 { list_folder(id, folder)? } else { Listing {} }
+        (ov, listing)
     }
-    let (problem, ov, listing) = r
-    a.problem = problem
-    if a.problem.is_empty() {
-        a.ov = ov
-        a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - (match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 })
-        a.listing = listing
+    match move r {
+        .Ok(got) => {
+            let (ov, listing) = got
+            a.ov = ov
+            let h = home_for(a.practice)
+            let catalog: u64 = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
+            a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - catalog
+            a.listing = listing
+            a.problem = ""
+        },
+        .Err(e) => a.problem = "Cannot read the catalog: $e",
     }
 }
 
-priv fn App.search(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let h = home_for(a.practice)
+/// Reads only the folder being browsed.
+priv fn App.relist(mut a: App) needs { sql.Db } {
+    if a.drive_id == 0 { return }
+    let r = try list_folder(a.drive_id, a.folder)
+    match move r {
+        .Ok(l) => a.listing = l,
+        .Err(e) => a.problem = "Cannot read the catalog: $e",
+    }
+}
+
+priv fn App.search(mut a: App) needs { sql.Db } {
     let q = a.query.clone()
-    a.hits = try {
-        provide { sql.sqlite.Open(h.catalog(), .{}) } { search(q, 300)? }
-    } catch { _ => [] }
+    a.hits = search(q, 300) ?? []
+}
+
+/// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
+/// (true). The window keeps one connection open: opening one checks the whole file.
+pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let problem = ""
+    let r1 = try {
+        std.sys.Fs.make_dir_all(h.root)?
+        provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            prepare_catalog()?
+            turns(mut app, mut r, board)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => { problem = "Cannot open the catalog: ${kind.message()}: $path"; false },
+        e => { problem = "Cannot open the catalog: $e"; false },
+    }
+    if problem.is_empty() { return r1 }
+    // Still show the window, with what went wrong, over an empty catalog.
+    app.problem = problem
+    let r2 = try {
+        provide { sql.sqlite.Memory } {
+            prepare_catalog()?
+            turns(mut app, mut r, board)
+        }
+    } catch { _ => false }
+    r2
+}
+
+priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let keep = app.problem.clone()
+    app.reload()
+    if !keep.is_empty() { app.problem = keep }
+    app.scan_volumes()
+    while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, board) }) {
+        if app.reopen {
+            app.reopen = false
+            return true
+        }
+    }
+    false
 }
 
 /// Lists mounted volumes, leaving out the startup disk, hidden ones and Spoon's own discs.
@@ -285,14 +332,6 @@ test "folder crumbs" {
     assert folder_prefix("Photos/2019/Trip/", 0) == ""
     assert folder_prefix("Photos/2019/Trip/", 2) == "Photos/2019/"
     assert folder_prefix("Photos/", 5) == "Photos/"
-}
-
-/// The window's first state: the catalog and the mounted drives.
-pub fn App.open() -> App needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let a = App {}
-    a.reload()
-    a.scan_volumes()
-    a
 }
 
 /// Tells the worker to stop; returns whether a job is still running.

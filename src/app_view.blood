@@ -200,8 +200,7 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
         if !a.ov.pending.is_empty() {
             v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", lk.body)
             ui.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), .Dark, Msg.Burn(false))
-        }
-        if queued == 0 {
+        } else if queued == 0 {
             v.text("empty", "Nothing is waiting for a disc.", lk.muted)
         } else {
             v.text("q", "${count(tt.queued, "file")} (${fmt_bytes(queued)}) are waiting for a disc. One disc holds ${fmt_bytes(budget)}.", lk.body)
@@ -315,8 +314,18 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
 }
 
-/// `n` and the noun, plural unless `n` is 1.
-pub fn count(n: i64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+/// `n` with thousands separators and the noun, plural unless `n` is 1.
+pub fn count(n: i64, noun: str) -> str {
+    if n == 1 { return "1 $noun" }
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 && digits.byte(i - 1) != '-' { out.push(",") }
+        let d: str = digits[i..i + 1].clone()
+        out.push(d)
+    }
+    "$out ${noun}s"
+}
 
 /// `2026-12-28T03:14:07.98Z` as `2026-12-28 03:14`.
 pub fn short_time(at: str) -> str {
@@ -337,6 +346,9 @@ priv fn drive_state_text(state: str) -> str {
 test "counts and times read naturally" {
     assert count(1, "file") == "1 file"
     assert count(0, "verified disc") == "0 verified discs"
+    assert count(1000006, "file") == "1,000,006 files"
+    assert count(999, "file") == "999 files"
+    assert count(12345, "file") == "12,345 files"
     assert short_time("2026-12-28T03:14:07.985641Z") == "2026-12-28 03:14"
 }
 

@@ -81,6 +81,8 @@ priv fn char_len(s: str) -> i64 {
     n
 }
 
+/// The files query picks the folder's files through the (drive_id, path) index first and joins
+/// only those; joining first makes the engine scan every content row.
 pub fn list_folder(drive_id: i64, prefix: str) -> Listing needs { sql.Db } fails { sql.Error } {
     let (lo, hi) = prefix_range(prefix)
     let from = char_len(prefix) + 1
@@ -96,11 +98,13 @@ SELECT name, count(*) AS files, sum(size) AS bytes FROM (
     let files = sql"""
 SELECT substr(f.path, $from) AS name, f.size AS size, c.state AS state,
   COALESCE(group_concat(DISTINCT dc.label), '') AS discs
-FROM files f JOIN contents c ON c.id = f.content_id
+FROM (SELECT id, path, size, content_id FROM files
+  WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
+  ORDER BY path LIMIT $max) f
+JOIN contents c ON c.id = f.content_id
 LEFT JOIN pieces p ON p.content_id = c.id
 LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
-WHERE f.drive_id = $drive_id AND f.path >= $lo AND f.path < $hi AND instr(substr(f.path, $from), '/') = 0
-GROUP BY f.id ORDER BY f.path LIMIT $max
+GROUP BY f.id ORDER BY f.path
 """.query_as<FileRow>()?
     let skipped = sql"""
 SELECT path, reason, files, bytes FROM skipped
