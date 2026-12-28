@@ -145,10 +145,12 @@ pub struct DriveRow {
     pub state: str,
     pub files: i64,
     pub bytes: i64,
+    /// The UUID of the volume the drive was copied from, or empty when diskutil did not say.
+    pub volume_uuid: str,
 }
 
 pub fn find_drive(label: str) -> Option<DriveRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, label, source, state, files, bytes FROM drives WHERE label = $label".query_opt<DriveRow>()?
+    sql"SELECT id, label, source, state, files, bytes, volume_uuid FROM drives WHERE label = $label".query_opt<DriveRow>()?
 }
 
 /// What `diskutil info` says about the volume a drive was copied from. Empty fields mean the
@@ -169,7 +171,7 @@ pub fn begin_drive(label: str, source: str, id: VolumeId, rules: str) -> DriveRo
     let model = id.model.clone()
     let _ = sql"INSERT INTO drives(label, source, model, capacity, volume_uuid, state, skip_rules, added_at) VALUES($label, $source, $model, $cap, $uuid, 'ingesting', $rules, $at)".exec()?
     log_event("drive", "began $label from $source")?
-    find_drive(label)?.unwrap_or(DriveRow { id: 0, label: "", source: "", state: "", files: 0, bytes: 0 })
+    find_drive(label)?.unwrap_or(DriveRow { id: 0, label: "", source: "", state: "", files: 0, bytes: 0, volume_uuid: "" })
 }
 
 pub fn no_volume_id() -> VolumeId { VolumeId { volume_uuid: "", model: "", capacity: 0 } }

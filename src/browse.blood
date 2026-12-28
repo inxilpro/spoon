@@ -85,7 +85,7 @@ pub fn unread_kind(kind: str) -> bool { kind == "failed" || kind == "unreadable"
 pub const LIST_MAX: i64 = 2000
 
 pub fn overview() -> Overview needs { sql.Db } fails { sql.Error } {
-    let drives = sql"SELECT id, label, source, state, files, bytes FROM drives ORDER BY label".query_as<DriveRow>()?
+    let drives = sql"SELECT id, label, source, state, files, bytes, volume_uuid FROM drives ORDER BY label".query_as<DriveRow>()?
     let discs = sql"SELECT label, state, used, COALESCE(verified_at, burned_at, created_at) AS at, note FROM discs ORDER BY id DESC".query_as<DiscInfo>()?
     let pending = match next_disc()? { .Some(d) => d.label, .None => "" }
     let waiting = sql"""

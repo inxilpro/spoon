@@ -69,6 +69,10 @@ pub struct Volume {
     pub label: str,
     /// That drive's state: ingesting (partly copied), staged, burning or backed_up.
     pub state: str,
+    /// The device mounted there, such as /dev/disk4s1.
+    pub device: str,
+    /// The volume's UUID from diskutil, or empty when it did not say.
+    pub uuid: str,
 }
 
 pub enum Msg {
@@ -165,9 +169,11 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
                 a.label_note = "Use letters, digits, - _ or . (up to 32), such as HDD-017."
                 return
             }
+            let mine = ""
+            for v in a.volumes { if v.path == a.picked { mine = v.label.clone() } }
             for d in a.ov.drives {
-                if d.label == label && d.source != a.picked {
-                    a.label_note = "$label is already used for ${d.source}."
+                if d.label == label && d.label != mine {
+                    a.label_note = "$label is already used for another drive, copied from ${d.source}."
                     return
                 }
             }
@@ -401,20 +407,35 @@ priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.s
     false
 }
 
-/// Lists mounted volumes, leaving out the startup disk, hidden ones and Spoon's own discs.
-pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs } {
+/// Lists volumes mounted under /Volumes, leaving out hidden ones and Spoon's own discs. A folder
+/// there with nothing mounted on it (left by an unclean eject) is not listed. A volume belongs to
+/// a catalog drive only when its path and, where both are known, its volume UUID match, so a
+/// different drive that mounts under the same name gets a new label.
+pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let table = try run_ok("/sbin/mount", [])
+    let mounts = match table { .Ok(t) => volume_mounts(t), .Err(_) => [] }
     let entries = try std.sys.Fs.list("/Volumes")
     let found: Vec<Volume> = []
     if entries is .Ok(list) {
         for e in list {
             if e.hidden || e.kind != .Dir || e.name.starts_with("DISC-") || e.name.starts_with(".") { continue }
             let path = "/Volumes/${e.name}"
+            let device = ""
+            for (dev, at) in mounts { if at == path { device = dev.clone() } }
+            if device.is_empty() { continue }
+            // diskutil takes a moment, so a volume keeps its UUID while the same device stays mounted.
+            let uuid = ""
+            let known = false
+            for v in a.volumes {
+                if v.path == path && v.device == device { uuid = v.uuid.clone(); known = true }
+            }
+            if !known { uuid = volume_id(path).volume_uuid }
             let label = ""
             let state = ""
             for d in a.ov.drives {
-                if d.source == path { label = d.label.clone(); state = d.state.clone() }
+                if same_drive(d, path, uuid) { label = d.label.clone(); state = d.state.clone() }
             }
-            found.push(Volume { name: e.name.clone(), path, label, state })
+            found.push(Volume { name: e.name.clone(), path, label, state, device, uuid })
         }
     }
     a.volumes = found
@@ -423,9 +444,38 @@ pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs } {
     if !still { a.picked = "" }
 }
 
+/// Whether the catalog drive `d` was copied from the volume at `path` with UUID `uuid`. Drives or
+/// volumes without a UUID (diskutil did not say) match on the path alone.
+pub fn same_drive(d: DriveRow, path: str, uuid: str) -> bool {
+    d.source == path && (d.volume_uuid.is_empty() || uuid.is_empty() || d.volume_uuid == uuid)
+}
+
+/// The (device, mount point) pairs under /Volumes in `mount` output, whose lines read
+/// `/dev/disk4s1 on /Volumes/Old Drive (hfs, local, nodev)`.
+pub fn volume_mounts(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        let at = line.find(" on /Volumes/") ?? std.u64.MAX
+        if at == std.u64.MAX { continue }
+        let rest = line[at + 4..]
+        // A volume name may hold " (", so the options start at the last one.
+        let end = std.u64.MAX
+        let from: u64 = 0
+        loop {
+            let i = rest[from..].find(" (") ?? std.u64.MAX
+            if i == std.u64.MAX { break }
+            end = from + i
+            from = end + 2
+        }
+        if end == std.u64.MAX { continue }
+        out.push((line[..at].clone(), rest[..end].clone()))
+    }
+    out
+}
+
 /// The label a drive gets: the one it had if it was copied before, else the next free HDD-NNN.
 priv fn App.label_for(a: App, path: str) -> str {
-    for d in a.ov.drives { if d.source == path { return d.label.clone() } }
+    for v in a.volumes { if v.path == path && !v.label.is_empty() { return v.label.clone() } }
     let n = a.ov.drives.len() + 1
     loop {
         let pad = if n < 10 { "00" } else if n < 100 { "0" } else { "" }
@@ -435,6 +485,37 @@ priv fn App.label_for(a: App, path: str) -> str {
         if !used { return l }
         n += 1
     }
+}
+
+test "a volume belongs to a catalog drive only when its UUID matches" {
+    let d = DriveRow { id: 1, label: "HDD-001", source: "/Volumes/Untitled", state: "backed_up", files: 3, bytes: 9, volume_uuid: "AAAA" }
+    assert same_drive(d, "/Volumes/Untitled", "AAAA")
+    assert !same_drive(d, "/Volumes/Untitled", "BBBB")
+    assert !same_drive(d, "/Volumes/Other", "AAAA")
+    assert same_drive(d, "/Volumes/Untitled", "")
+    let old = DriveRow { id: 2, label: "HDD-002", source: "/Volumes/Untitled", state: "staged", files: 0, bytes: 0, volume_uuid: "" }
+    assert same_drive(old, "/Volumes/Untitled", "BBBB")
+}
+
+test "only volumes something is mounted on are listed" {
+    let text = "/dev/disk3s1s1 on / (apfs, sealed, local)\n/dev/disk6 on /Volumes/Backup (old) (hfs, local, nodev)\n//me@nas/share on /Volumes/share (smbfs, nodev)\nmap auto_home on /System/Volumes/Data/home (autofs)\n"
+    let m = volume_mounts(text)
+    assert m.len() == 2
+    assert m[0] == ("/dev/disk6", "/Volumes/Backup (old)")
+    assert m[1] == ("//me@nas/share", "/Volumes/share")
+}
+
+test "progress labels map to the phases the window shows" {
+    assert phase_of("scan HDD-001", "") == 0
+    assert phase_of("copy HDD-001", "") == 1
+    assert phase_of("planned 1 disc(s)", "") == 2
+    assert phase_of("lay out DISC-0001", "") == 3
+    assert phase_of("image DISC-0001", "") == 3
+    assert phase_of("check image DISC-0001", "") == 4
+    assert phase_of("", "Insert a blank BD-R for DISC-0001 (93.0 GB).") == 5
+    assert phase_of("burn DISC-0001", "") == 6
+    assert phase_of("verify DISC-0001", "") == 7
+    assert phase_of("  left out: .Trashes", "") == -1
 }
 
 test "folder crumbs" {

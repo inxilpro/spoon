@@ -187,7 +187,7 @@ priv fn status_report(h: Home) needs { sql.Db, std.sys.Stdio, std.sys.Process } 
     say("drives:   ${t.drives}   files: ${t.files}   unique contents: ${t.contents}")?
     say("queued:   ${t.queued} contents, ${fmt_bytes(t.queued_bytes.to_u64())} waiting for a disc")?
     say("archived: ${t.verified} contents on ${t.discs_verified} verified discs; ${t.coasters} coasters")?
-    for d in sql"SELECT id, label, source, state, files, bytes FROM drives ORDER BY label".query_as<DriveRow>()? {
+    for d in sql"SELECT id, label, source, state, files, bytes, volume_uuid FROM drives ORDER BY label".query_as<DriveRow>()? {
         say("  ${d.label}  ${d.state}  ${d.files} files  ${fmt_bytes(d.bytes.to_u64())}  from ${d.source}")?
         for s in skipped_of(d.id, 1000)? {
             if s.kind == "failed" || s.kind == "unreadable" { say("      NOT COPIED  ${s.path}  ${s.reason}")? }
