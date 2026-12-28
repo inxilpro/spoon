@@ -153,13 +153,26 @@ priv fn unmount_quietly(uuid: str) needs { Link } {
     let _ = try Link.call(Request { op: "unmount", uuid: uuid.clone() }, mut data)
 }
 
+/// Unmounts the drive after a finished copy, and says so when it could not, so nobody unplugs
+/// a drive the companion still has mounted. Empty when the unmount worked.
+priv fn unmount_note(host: str, root: str, uuid: str) -> str needs { Link } {
+    let data = std.bytes.Bytes.new()
+    match try Link.call(Request { op: "unmount", uuid: uuid.clone() }, mut data) {
+        .Ok(_) => "",
+        .Err(e) => {
+            let why = if e.path.is_empty() { e.kind.message() } else { e.path.clone() }
+            " $host could not unmount the drive ($why), so it is still mounted, read-only, at $root. Run `sudo umount $root` there before you unplug it."
+        },
+    }
+}
+
 priv fn close_shared(move s: std.sync.Shared<std.sync.Mutex<SshConn>>) needs { std.sys.Process, std.sys.Fs } {
     std.sync.Shared.release_mutex_with(move s, |move c: SshConn| { ssh_close(move c) })
 }
 
 /// Archives a drive on the companion: mounts it there read-only, runs the same ingest over
-/// SSH, and unmounts it, so it can be unplugged.
-pub fn ingest_from_companion(h: Home, c: Companion, source: str, label: str) -> IngestReport needs { Operator, Keychain, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
+/// SSH, and unmounts it, so it can be unplugged. The text is empty, or says the unmount failed.
+pub fn ingest_from_companion(h: Home, c: Companion, source: str, label: str) -> (IngestReport, str) needs { Operator, Keychain, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
     let root = remote_path(source)
     let uuid = root[std.num.min(AGENT_ROOT.len() + 1, root.len())..].clone()
     let host = companion_host(source) ?? ""
@@ -173,8 +186,10 @@ pub fn ingest_from_companion(h: Home, c: Companion, source: str, label: str) -> 
         let data = std.bytes.Bytes.new()
         let got = Link.call(Request { op: "mount", uuid: uuid.clone() }, mut data)?.text
         if got != root { fail Stop { reason: "$host mounted the drive at $got, not $root" } }
+        // After a failure the drive is unmounted quietly; after a copy, `unmount_note` reports.
         defer unmount_quietly(uuid)
-        ingest(h, source, label)?
+        let rep = ingest(h, source, label)?
+        (rep, unmount_note(host, root, uuid))
     }
 }
 

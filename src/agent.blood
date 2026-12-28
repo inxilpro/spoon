@@ -215,7 +215,31 @@ priv fn devices() -> Vec<Device> needs { std.sys.Process } fails { std.sys.IoErr
             if (try run_ok("blkid", ["-p", "-o", "export", ds[i].path.clone()])).ok() is .Some(out) { apply_blkid(mut ds[i], out) }
         }
     }
+    mark_twins(mut ds)
     ds
+}
+
+/// A cloned drive has its original's file system UUID, and Spoon finds drives by that UUID.
+/// While both are plugged in neither is offered, so Spoon never reads the wrong one.
+pub fn mark_twins(mut ds: Vec<Device>) {
+    for i in 0..ds.len() {
+        if ds[i].uuid.is_empty() { continue }
+        let twins: u64 = 0
+        for d in ds { if d.uuid == ds[i].uuid { twins += 1 } }
+        if twins > 1 { ds[i].problem = "another drive plugged in has the same file system UUID (a clone?); unplug one of them" }
+    }
+}
+
+/// Whether `/proc/self/mounts` shows `dir` mounted read-only.
+pub fn mounted_read_only(mounts: str, dir: str) -> bool {
+    for line in mounts.lines() {
+        let f = line.split(" ")
+        if f.len() >= 4 && f[1] == dir {
+            for o in f[3].split(",") { if o == "ro" { return true } }
+            return false
+        }
+    }
+    false
 }
 
 /// Fills in what `blkid -p -o export` says about a device lsblk could not identify.
@@ -261,8 +285,13 @@ priv fn mount_drive(uuid: str) -> str needs { std.sys.Fs, std.sys.Process } fail
     let dir = "$AGENT_ROOT/$uuid"
     for d in devices()? {
         if d.uuid != uuid { continue }
-        if d.root == dir { return dir }
         if !d.problem.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, d.problem) }
+        if d.root == dir {
+            // Left from an earlier run; reused only if it is still read-only.
+            let mounts = try { std.sys.Fs.read_text("/proc/self/mounts")? } catch { std.Malformed { .. } => "", _ => ? }
+            if mounted_read_only(mounts, dir) { return dir }
+            fail std.sys.io(std.sys.IoKind.Invalid, "${d.path} is mounted read-write at $dir; run `sudo umount $dir` and try again")
+        }
         std.sys.Fs.make_dir_all(dir)?
         try { let _ = run_ok("blockdev", ["--setro", d.path.clone()])? } catch { e => fail tool_io(e) }
         let (t, o) = mount_options(d.fstype)
@@ -435,6 +464,26 @@ test "journaled file systems are mounted without replaying their journal" {
     assert mount_options("hfs") == ("hfs", "ro")
     assert !uuid_ok("../../etc")
     assert uuid_ok("5a1e-77AB")
+    let mounts = "/dev/sdb1 /run/spoon/5a1e-77 ext4 rw,relatime 0 0\n/dev/sdc1 /run/spoon/b7c2 xfs ro,relatime,norecovery 0 0\n/dev/sdd1 /run/spoon/b7c2-9e ext4 rw 0 0\n"
+    assert !mounted_read_only(mounts, "/run/spoon/5a1e-77")
+    assert mounted_read_only(mounts, "/run/spoon/b7c2")
+    assert !mounted_read_only(mounts, "/run/spoon/b7c2-9e")
+    assert !mounted_read_only(mounts, "/run/spoon/none")
+}
+
+test "a cloned drive and its original are both held back while both are plugged in" {
+    let ds: Vec<Device> = [
+        Device { path: "/dev/sdb1", fstype: "ext4", uuid: "5a1e" },
+        Device { path: "/dev/sdc1", fstype: "ext4", uuid: "77ab" },
+        Device { path: "/dev/sdd1", fstype: "ext4", uuid: "5a1e" },
+        Device { path: "/dev/sde1", problem: "the companion cannot tell what file system this is" },
+        Device { path: "/dev/sdf1", problem: "the companion cannot tell what file system this is" },
+    ]
+    mark_twins(mut ds)
+    assert !ds[0].problem.is_empty()
+    assert ds[1].problem.is_empty()
+    assert !ds[2].problem.is_empty()
+    assert ds[3].problem == "the companion cannot tell what file system this is"
 }
 
 test "the agent lists, stats and reads a drive, hashing what it read" {
