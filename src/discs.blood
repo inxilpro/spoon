@@ -1,0 +1,246 @@
+namespace spoon
+
+/// A disc and where it is in its life: planned → built → burning → burned → verified, or coaster.
+@derive(sql.Row, Eq, Show)
+pub struct DiscRow {
+    pub id: i64,
+    pub label: str,
+    pub state: str,
+    pub capacity: i64,
+    pub used: i64,
+    pub image_path: str,
+    pub image_bytes: i64,
+}
+
+/// One piece of content placed on a disc, with what is needed to lay it out and check it.
+@derive(sql.Row, Eq, Show)
+pub struct PieceRow {
+    pub id: i64,
+    pub content_id: i64,
+    pub part: i64,
+    pub parts: i64,
+    pub offset: i64,
+    pub length: i64,
+    pub disc_path: str,
+    pub sha256: str,
+    pub content_sha256: str,
+    pub content_blake3: str,
+    pub content_size: i64,
+    pub stage_path: str,
+}
+
+pub fn disc_label(id: i64) -> str {
+    let n = "$id"
+    let pad = ""
+    while pad.len() + n.len() < 4 { pad.push("0") }
+    "DISC-$pad$n"
+}
+
+pub fn queued_items() -> Vec<Item> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id AS content_id, size, disc_path FROM contents WHERE state = 'queued' ORDER BY disc_path".query_as<Item>()?
+}
+
+/// Plans discs for everything queued. Returns how many discs it planned. A last disc filled
+/// below 90% waits for more files unless `finish` is set.
+pub fn plan_discs(capacity: u64, reserve: u64, finish: bool) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let budget = capacity - FIXED_RESERVE - reserve
+    let plan = pack(expand(queued_items()?, budget), budget, finish, 90)
+    if plan.is_empty() { return 0 }
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let wrote = try {
+        provide { sql.InTx(tx) } {
+            for disc in plan { write_disc(disc, capacity)? }
+        }
+    }
+    if wrote is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    plan.len()
+}
+
+priv fn write_disc(pieces: [Placed], capacity: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_text()
+    let cap = capacity.to_i64()
+    let used: u64 = 0
+    for p in pieces { used += cost(p.length) }
+    let u = used.to_i64()
+    let row = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES('', 'planned', $cap, $u, $at) RETURNING id".returning_one<IdOnly>()?
+    let id = row.id
+    let label = disc_label(id)
+    let _ = sql"UPDATE discs SET label = $label WHERE id = $id".exec()?
+    for p in pieces {
+        let cid = p.content_id
+        let part = p.part.to_i64()
+        let parts = p.parts.to_i64()
+        let off = p.offset.to_i64()
+        let len = p.length.to_i64()
+        let path = p.disc_path.clone()
+        let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path) VALUES($id, $cid, $part, $parts, $off, $len, $path)".exec()?
+        let _ = sql"UPDATE contents SET state = 'packed' WHERE id = $cid".exec()?
+    }
+    log_event("plan", "$label: ${pieces.len()} pieces, ${fmt_bytes(used)}")?
+}
+
+@derive(sql.Row)
+priv struct IdOnly { id: i64 }
+
+/// The disc to work on next: one already burned and waiting for its check, then built, then
+/// planned, oldest first.
+pub fn next_disc() -> Option<DiscRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs
+WHERE state IN ('burning', 'burned', 'built', 'planned')
+ORDER BY CASE state WHEN 'burning' THEN 0 WHEN 'burned' THEN 1 WHEN 'built' THEN 2 ELSE 3 END, id
+LIMIT 1
+""".query_opt<DiscRow>()?
+}
+
+pub fn get_disc(id: i64) -> DiscRow needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE id = $id".query_one<DiscRow>()?
+}
+
+pub fn pieces_of(disc_id: i64) -> Vec<PieceRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+SELECT p.id, p.content_id, p.part, p.parts, p.offset, p.length, p.disc_path, p.sha256,
+  c.sha256 AS content_sha256, c.blake3 AS content_blake3, c.size AS content_size,
+  COALESCE(c.stage_path, '') AS stage_path
+FROM pieces p JOIN contents c ON c.id = p.content_id
+WHERE p.disc_id = $disc_id ORDER BY p.disc_path
+""".query_as<PieceRow>()?
+}
+
+pub fn set_disc_state(id: i64, state: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"UPDATE discs SET state = $state WHERE id = $id".exec()?
+    let label = get_disc(id)?.label
+    log_event("disc", "$label $state")?
+}
+
+pub fn set_image(id: i64, path: str, bytes: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let b = bytes.to_i64()
+    let _ = sql"UPDATE discs SET image_path = $path, image_bytes = $b, state = 'built' WHERE id = $id".exec()?
+    let label = get_disc(id)?.label
+    log_event("disc", "$label built, ${fmt_bytes(bytes)}")?
+}
+
+pub fn set_piece_sha(piece_id: i64, sha: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE pieces SET sha256 = $sha WHERE id = $piece_id".exec()?
+}
+
+pub fn mark_burned(id: i64, media_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_text()
+    let _ = sql"UPDATE discs SET state = 'burned', burned_at = $at, media_id = $media_id WHERE id = $id".exec()?
+    log_event("disc", "${get_disc(id)?.label} burned")?
+}
+
+/// What settling a verified disc freed up.
+@derive(Eq, Show)
+pub struct Settled {
+    /// Staged copies whose bytes are now safe on verified discs.
+    pub stage_files: Vec<str>,
+    /// Drives whose every file is now on verified discs.
+    pub drives_done: Vec<str>,
+}
+
+@derive(sql.Row)
+priv struct StageRow { id: i64, stage_path: str }
+
+@derive(sql.Row)
+priv struct LabelRow { id: i64, label: str }
+
+/// Records a disc as verified: its pieces, then every content whose parts are all on verified
+/// discs, then every drive whose files are all verified.
+pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_text()
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            let _ = sql"UPDATE discs SET state = 'verified', verified_at = $at WHERE id = $disc_id".exec()?
+            let _ = sql"UPDATE pieces SET verified = 1 WHERE disc_id = $disc_id".exec()?
+            let candidates = sql"""
+SELECT c.id AS id, COALESCE(c.stage_path, '') AS stage_path FROM contents c
+WHERE c.state = 'packed' AND c.id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
+""".query_as<StageRow>()?
+            let files: Vec<str> = []
+            for r in candidates {
+                let cid = r.id
+                let have = sql"SELECT count(DISTINCT p.part) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified'".scalar<i64>()?
+                let need = sql"SELECT max(parts) FROM pieces WHERE content_id = $cid".scalar<i64>()?
+                if have < need { continue }
+                let _ = sql"UPDATE contents SET state = 'verified', stage_path = NULL WHERE id = $cid".exec()?
+                if !r.stage_path.is_empty() { files.push(r.stage_path.clone()) }
+            }
+            let drives: Vec<LabelRow> = []
+            for d in sql"SELECT id, label FROM drives WHERE state = 'staged'".query_as<LabelRow>()? {
+                let did = d.id
+                let open = sql"SELECT count(*) FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $did AND c.state <> 'verified'".scalar<i64>()?
+                if open == 0 { drives.push(d.clone()) }
+            }
+            let labels: Vec<str> = []
+            for d in drives {
+                let did = d.id
+                let _ = sql"UPDATE drives SET state = 'backed_up', done_at = $at WHERE id = $did".exec()?
+                labels.push(d.label.clone())
+            }
+            Settled { stage_files: files, drives_done: labels }
+        }
+    }
+    match move done {
+        .Err(e) => {
+            let _ = try sql.Db.rollback(tx)
+            fail e
+        },
+        .Ok(s) => {
+            sql.Db.commit(tx)?
+            log_event("disc", "${get_disc(disc_id)?.label} verified")?
+            s
+        },
+    }
+}
+
+/// Marks a disc as a coaster and puts its contents back in the queue. Pieces of those contents
+/// on discs not yet burned are dropped too, and those discs are planned again, so a split file
+/// is always re-planned as a whole.
+pub fn coaster(disc_id: i64, note: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            let _ = sql"UPDATE discs SET state = 'coaster', note = $note WHERE id = $disc_id".exec()?
+            let _ = sql"""
+UPDATE discs SET state = 'planned', image_path = '', image_bytes = 0
+WHERE state IN ('planned', 'built') AND id IN (
+  SELECT p.disc_id FROM pieces p WHERE p.content_id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id))
+""".exec()?
+            let _ = sql"""
+DELETE FROM pieces WHERE disc_id <> $disc_id
+AND disc_id IN (SELECT id FROM discs WHERE state = 'planned')
+AND content_id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
+""".exec()?
+            let _ = sql"""
+UPDATE contents SET state = 'queued'
+WHERE state = 'packed' AND id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
+""".exec()?
+            // A planned disc left with nothing on it is dropped.
+            let _ = sql"DELETE FROM discs WHERE state = 'planned' AND id NOT IN (SELECT disc_id FROM pieces)".exec()?
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    log_event("disc", "${get_disc(disc_id)?.label} coaster: $note")?
+}
+
+/// Every place a content came from, for the disc's inventory.
+@derive(sql.Row, Eq, Show)
+pub struct Occurrence {
+    pub drive: str,
+    pub path: str,
+    pub mtime_ns: i64,
+}
+
+pub fn occurrences(content_id: i64) -> Vec<Occurrence> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT d.label AS drive, f.path AS path, f.mtime_ns AS mtime_ns FROM files f JOIN drives d ON d.id = f.drive_id WHERE f.content_id = $content_id ORDER BY d.label, f.path".query_as<Occurrence>()?
+}

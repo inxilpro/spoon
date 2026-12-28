@@ -1,0 +1,187 @@
+namespace spoon
+
+/// Bytes on a 100 GB BD-R (48,878,592 blocks of 2048 bytes), as `drutil status` reports a blank
+/// Verbatim M-Disc. A 25 GB BD-R holds 12,219,392 blocks.
+pub const BD100_BYTES: u64 = 100_103_356_416
+pub const BD25_BYTES: u64 = 25_025_314_816
+
+/// Room kept on every disc for the file system, README, inventory and catalog copy.
+pub const FIXED_RESERVE: u64 = 268_435_456
+/// UDF needs a file entry block per file, and files start on block boundaries.
+pub const PER_FILE_COST: u64 = 2048
+/// Space reserved per file for its line in INVENTORY.tsv.
+pub const PER_FILE_INVENTORY: u64 = 400
+
+/// One queued content to place on a disc.
+@derive(Eq, Show, sql.Row)
+pub struct Item {
+    pub content_id: i64,
+    pub size: i64,
+    pub disc_path: str,
+}
+
+/// Where one piece of a content goes. `part` is 0 for a whole file, else 1..=parts.
+@derive(Eq, Show)
+pub struct Placed {
+    pub content_id: i64,
+    pub part: u64,
+    pub parts: u64,
+    pub offset: u64,
+    pub length: u64,
+    pub disc_path: str,
+}
+
+/// Bytes a piece of `len` bytes takes on a disc.
+pub fn cost(len: u64) -> u64 {
+    (len + BLOCK - 1) / BLOCK * BLOCK + PER_FILE_COST + PER_FILE_INVENTORY
+}
+
+/// The largest part a split file is cut into for a disc of `budget` bytes.
+pub fn part_max(budget: u64) -> u64 {
+    (budget - PER_FILE_COST - PER_FILE_INVENTORY - BLOCK) / BLOCK * BLOCK
+}
+
+/// The name of part `part` of `parts`: `name.part001`, wide enough to sort for any count.
+pub fn part_name(path: str, part: u64, parts: u64) -> str {
+    let width = "$parts".len()
+    let digits = "$part"
+    let pad = ""
+    let w = std.num.max(width, 3)
+    while pad.len() + digits.len() < w { pad.push("0") }
+    "$path.part$pad$digits"
+}
+
+/// Cuts any item bigger than a disc into numbered parts, keeping path order.
+pub fn expand(items: [Item], budget: u64) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    let pm = part_max(budget)
+    for it in items {
+        let size = it.size.to_u64()
+        if cost(size) <= budget {
+            out.push(Placed { content_id: it.content_id, part: 0, parts: 1, offset: 0, length: size, disc_path: it.disc_path.clone() })
+            continue
+        }
+        let parts = (size + pm - 1) / pm
+        for i in 0..parts {
+            let offset = i * pm
+            let length = std.num.min(pm, size - offset)
+            out.push(Placed {
+                content_id: it.content_id, part: i + 1, parts, offset, length,
+                disc_path: part_name(it.disc_path, i + 1, parts),
+            })
+        }
+    }
+    out
+}
+
+/// Fills discs in path order. Each disc takes every remaining piece that still fits, so small
+/// files fill the gaps a large one leaves while folders mostly stay together. With
+/// `keep_partial` false, a last disc filled below `min_fill_pct` percent is left unplanned so
+/// it can fill up with the next drive's files.
+pub fn pack(pieces: Vec<Placed>, budget: u64, keep_partial: bool, min_fill_pct: u64) -> Vec<Vec<Placed>> {
+    let discs: Vec<Vec<Placed>> = []
+    let used: Vec<bool> = Vec.filled(pieces.len(), false)
+    let left = pieces.len()
+    let start: u64 = 0
+    while left > 0 {
+        while used[start] { start += 1 }
+        let disc: Vec<Placed> = []
+        let free = budget
+        let smallest = std.u64.MAX
+        for i in start..pieces.len() {
+            if used[i] { continue }
+            let c = cost(pieces[i].length)
+            if c <= free {
+                free -= c
+                used[i] = true
+                left -= 1
+                disc.push(pieces[i].clone())
+            } else if c < smallest {
+                smallest = c
+            }
+            if free < cost(0) { break }
+        }
+        let fill_pct = (budget - free) * 100 / budget
+        if left == 0 && !keep_partial && fill_pct < min_fill_pct {
+            break
+        }
+        discs.push(disc)
+    }
+    discs
+}
+
+priv fn items(n: u64, size: u64) -> Vec<Item> {
+    let v: Vec<Item> = []
+    for i in 0..n {
+        v.push(Item { content_id: i.to_i64() + 1, size: size.to_i64(), disc_path: "D/f$i" })
+    }
+    v
+}
+
+test "a file bigger than a disc is split into parts that each fit" {
+    let budget: u64 = 10_000_000
+    let big = Item { content_id: 7, size: 25_000_000, disc_path: "HDD-001/movie.mkv" }
+    let ps = expand([big], budget)
+    assert ps.len() == 3
+    assert ps[0].disc_path == "HDD-001/movie.mkv.part001"
+    assert ps[2].disc_path == "HDD-001/movie.mkv.part003"
+    let total: u64 = 0
+    for p in ps {
+        assert cost(p.length) <= budget
+        assert p.offset == total
+        total += p.length
+    }
+    assert total == 25_000_000
+    let discs = pack(ps, budget, true, 0)
+    assert discs.len() == 3
+}
+
+test "small files fill the gap a large file leaves, and order is kept within a disc" {
+    // A 6 MB file, a 6 MB file, then 1 MB files: the second big file cannot join the first
+    // disc, but the small ones fill its gap.
+    let budget: u64 = 10_000_000
+    let its: Vec<Item> = [
+        Item { content_id: 1, size: 6_000_000, disc_path: "a" },
+        Item { content_id: 2, size: 6_000_000, disc_path: "b" },
+        Item { content_id: 3, size: 1_000_000, disc_path: "c" },
+        Item { content_id: 4, size: 1_000_000, disc_path: "d" },
+        Item { content_id: 5, size: 1_000_000, disc_path: "e" },
+    ]
+    let discs = pack(expand(its, budget), budget, true, 0)
+    assert discs.len() == 2
+    assert discs[0].len() == 4
+    assert discs[0][1].disc_path == "c"
+    assert discs[1].len() == 1
+    assert discs[1][0].disc_path == "b"
+}
+
+test "every piece lands on exactly one disc and no disc overflows" {
+    let budget: u64 = 50_000_000
+    let its = items(200, 1_234_567)
+    let discs = pack(expand(its, budget), budget, true, 0)
+    let seen: Set<i64> = Set.new()
+    for d in discs {
+        let used: u64 = 0
+        for p in d {
+            used += cost(p.length)
+            assert seen.insert(p.content_id)
+        }
+        assert used <= budget
+    }
+    assert seen.len() == 200
+}
+
+test "a mostly empty last disc waits for more files unless told to finish" {
+    let budget: u64 = 10_000_000
+    let its = items(12, 1_000_000)
+    let waiting = pack(expand(its, budget), budget, false, 90)
+    assert waiting.len() == 1
+    let all = pack(expand(its, budget), budget, true, 90)
+    assert all.len() == 2
+    assert all[1].len() == 3
+}
+
+test "part names sort" {
+    assert part_name("x", 2, 9) == "x.part002"
+    assert part_name("x", 12, 1500) == "x.part0012"
+}

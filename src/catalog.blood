@@ -1,0 +1,288 @@
+namespace spoon
+
+/// The master catalog. Every step of a run is recorded here before the next one starts, so a
+/// crash resumes from the last recorded state.
+pub const SCHEMA_V1: str = """
+CREATE TABLE drives(
+  id INTEGER PRIMARY KEY,
+  label TEXT NOT NULL UNIQUE,
+  source TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  serial TEXT NOT NULL DEFAULT '',
+  capacity INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL,
+  files INTEGER NOT NULL DEFAULT 0,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  skip_rules TEXT NOT NULL DEFAULT '',
+  added_at TEXT NOT NULL,
+  done_at TEXT
+);
+CREATE TABLE contents(
+  id INTEGER PRIMARY KEY,
+  sha256 TEXT NOT NULL UNIQUE,
+  blake3 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  stage_path TEXT,
+  disc_path TEXT NOT NULL,
+  state TEXT NOT NULL
+);
+CREATE INDEX contents_state ON contents(state);
+CREATE TABLE files(
+  id INTEGER PRIMARY KEY,
+  drive_id INTEGER NOT NULL REFERENCES drives(id),
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  content_id INTEGER NOT NULL REFERENCES contents(id),
+  UNIQUE(drive_id, path)
+);
+CREATE INDEX files_content ON files(content_id);
+CREATE TABLE skipped(
+  id INTEGER PRIMARY KEY,
+  drive_id INTEGER NOT NULL REFERENCES drives(id),
+  path TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  files INTEGER NOT NULL,
+  bytes INTEGER NOT NULL
+);
+CREATE TABLE discs(
+  id INTEGER PRIMARY KEY,
+  label TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL,
+  capacity INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  image_path TEXT NOT NULL DEFAULT '',
+  image_bytes INTEGER NOT NULL DEFAULT 0,
+  media_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  burned_at TEXT,
+  verified_at TEXT,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE pieces(
+  id INTEGER PRIMARY KEY,
+  disc_id INTEGER NOT NULL REFERENCES discs(id),
+  content_id INTEGER NOT NULL REFERENCES contents(id),
+  part INTEGER NOT NULL,
+  parts INTEGER NOT NULL,
+  offset INTEGER NOT NULL,
+  length INTEGER NOT NULL,
+  disc_path TEXT NOT NULL,
+  sha256 TEXT NOT NULL DEFAULT '',
+  verified INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX pieces_disc ON pieces(disc_id);
+CREATE INDEX pieces_content ON pieces(content_id);
+CREATE VIRTUAL TABLE files_fts USING fts5(path);
+CREATE TABLE events(
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  detail TEXT NOT NULL
+)
+"""
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 }]
+}
+
+/// Brings the catalog's schema up to date. Safe to call on every start.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(migrations())?
+}
+
+pub fn now_text() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Appends a line to the catalog's event log.
+pub fn log_event(kind: str, detail: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_text()
+    let _ = sql"INSERT INTO events(at, kind, detail) VALUES($at, $kind, $detail)".exec()?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct DriveRow {
+    pub id: i64,
+    pub label: str,
+    pub source: str,
+    pub state: str,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+pub fn find_drive(label: str) -> Option<DriveRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, label, source, state, files, bytes FROM drives WHERE label = $label".query_opt<DriveRow>()?
+}
+
+/// Starts recording a drive, or returns the one already being recorded under `label`.
+pub fn begin_drive(label: str, source: str, model: str, serial: str, capacity: u64, rules: str) -> DriveRow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if find_drive(label)? is .Some(d) { return d }
+    let at = now_text()
+    let cap = capacity.to_i64()
+    let _ = sql"INSERT INTO drives(label, source, model, serial, capacity, state, skip_rules, added_at) VALUES($label, $source, $model, $serial, $cap, 'ingesting', $rules, $at)".exec()?
+    log_event("drive", "began $label from $source")?
+    find_drive(label)?.unwrap_or(DriveRow { id: 0, label: "", source: "", state: "", files: 0, bytes: 0 })
+}
+
+/// Paths already recorded for a drive, so a resumed copy skips them.
+pub fn recorded_paths(drive_id: i64) -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT path FROM files WHERE drive_id = $drive_id".query_as<PathRow>()?
+    let s: Set<str> = Set.new()
+    for r in move rows { let _ = s.insert(move r.path) }
+    s
+}
+
+@derive(sql.Row)
+priv struct PathRow { path: str }
+
+@derive(sql.Row, Show)
+priv struct IdRow { id: i64 }
+
+/// How one file's bytes relate to what the catalog already holds.
+@derive(Eq, Show, Copy)
+pub enum Recorded {
+    /// New content: keep the staged copy, it will be burned.
+    New,
+    /// The same bytes are already archived or queued: the staged copy can go.
+    Duplicate,
+}
+
+/// Records one file of a drive. `disc_path` is where its bytes go on a disc if they are new.
+pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, d: Digest, stage_path: str, disc_path: str) -> Recorded needs { sql.Db } fails { sql.Error } {
+    let sha = d.sha256.clone()
+    let found = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
+    let result = if found is .Some(_) { Recorded.Duplicate } else { Recorded.New }
+    let content_id = match found {
+        .Some(r) => r.id,
+        .None => {
+            let b3 = d.blake3.clone()
+            let n = size.to_i64()
+            let r = sql"INSERT INTO contents(sha256, blake3, size, stage_path, disc_path, state) VALUES($sha, $b3, $n, $stage_path, $disc_path, 'queued') RETURNING id".returning_one<IdRow>()?
+            r.id
+        },
+    }
+    let n = size.to_i64()
+    let f = sql"INSERT INTO files(drive_id, path, size, mtime_ns, content_id) VALUES($drive_id, $path, $n, $mtime_ns, $content_id) RETURNING id".returning_one<IdRow>()?
+    let fid = f.id
+    let _ = sql"INSERT INTO files_fts(rowid, path) VALUES($fid, $path)".exec()?
+    let _ = sql"UPDATE drives SET files = files + 1, bytes = bytes + $n WHERE id = $drive_id".exec()?
+    result
+}
+
+pub fn record_skip(drive_id: i64, path: str, reason: str, files: u64, bytes: u64) needs { sql.Db } fails { sql.Error } {
+    let f = files.to_i64()
+    let b = bytes.to_i64()
+    let _ = sql"INSERT INTO skipped(drive_id, path, reason, files, bytes) VALUES($drive_id, $path, $reason, $f, $b)".exec()?
+}
+
+pub fn finish_ingest(drive_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $drive_id AND state = 'ingesting'".exec()?
+    log_event("drive", "staged drive $drive_id")?
+}
+
+/// One search hit: where a file came from and where its bytes live.
+@derive(sql.Row, Eq, Show)
+pub struct Hit {
+    pub drive: str,
+    pub path: str,
+    pub size: i64,
+    pub state: str,
+    pub discs: str,
+}
+
+/// The full-text query for what a person typed: every word must start a word of the path.
+/// (Blood's SQLite engine refuses FTS5 `OR`, so words are only AND-ed.)
+pub fn fts_query(text: str) -> str {
+    let q = ""
+    for w in text.split(" ") {
+        let word = w.trim().replace("\"", "")
+        if word.is_empty() { continue }
+        if !q.is_empty() { q.push(" ") }
+        q.push("\"$word\"*")
+    }
+    q
+}
+
+/// Finds files whose path contains words starting with each word of `text`.
+pub fn search(text: str, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    let term = fts_query(text)
+    if term.is_empty() { return [] }
+    sql"""
+SELECT d.label AS drive, f.path AS path, f.size AS size, c.state AS state,
+  COALESCE(group_concat(DISTINCT dc.label), '') AS discs
+FROM files_fts JOIN files f ON f.id = files_fts.rowid
+JOIN drives d ON d.id = f.drive_id JOIN contents c ON c.id = f.content_id
+LEFT JOIN pieces p ON p.content_id = c.id
+LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
+WHERE files_fts MATCH $term
+GROUP BY f.id ORDER BY d.label, f.path LIMIT $limit
+""".query_as<Hit>()?
+}
+
+/// Totals for `status`.
+@derive(sql.Row, Eq, Show)
+pub struct Totals {
+    pub drives: i64,
+    pub files: i64,
+    pub contents: i64,
+    pub queued: i64,
+    pub queued_bytes: i64,
+    pub verified: i64,
+    pub discs_verified: i64,
+    pub coasters: i64,
+}
+
+pub fn totals() -> Totals needs { sql.Db } fails { sql.Error } {
+    sql"""
+SELECT (SELECT count(*) FROM drives) AS drives,
+  (SELECT count(*) FROM files) AS files,
+  (SELECT count(*) FROM contents) AS contents,
+  (SELECT count(*) FROM contents WHERE state = 'queued') AS queued,
+  (SELECT COALESCE(sum(size), 0) FROM contents WHERE state = 'queued') AS queued_bytes,
+  (SELECT count(*) FROM contents WHERE state = 'verified') AS verified,
+  (SELECT count(*) FROM discs WHERE state = 'verified') AS discs_verified,
+  (SELECT count(*) FROM discs WHERE state = 'coaster') AS coasters
+""".query_one<Totals>()?
+}
+
+test "a duplicate file points at the first copy's content" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
+        let b = begin_drive("HDD-002", "/Volumes/B", "", "", 0, "")?
+        let photo = hash_bytes(b"same photo bytes")
+        assert record_file(a.id, "Photos/x.jpg", 16, 5, photo, "/s/HDD-001/Photos/x.jpg", "HDD-001/Photos/x.jpg")? == Recorded.New
+        let b_id = b.id
+        assert record_file(b_id, "Backup/x copy.jpg", 16, 9, photo, "/s/HDD-002/Backup/x copy.jpg", "HDD-002/Backup/x copy.jpg")? == Recorded.Duplicate
+        assert record_file(b_id, "notes.txt", 5, 9, hash_bytes(b"notes"), "/s/HDD-002/notes.txt", "HDD-002/notes.txt")? == Recorded.New
+        let t = totals()?
+        assert t.files == 3
+        assert t.contents == 2
+        assert t.queued == 2
+        let hits = search("x jp", 10)?
+        assert hits.len() == 2
+        assert hits[0].drive == "HDD-001"
+        assert hits[1].path == "Backup/x copy.jpg"
+        assert search("photo", 10)?.len() == 1
+        assert search("note", 10)?[0].path == "notes.txt"
+        assert recorded_paths(b_id)?.contains("notes.txt")
+        assert !recorded_paths(b_id)?.contains("Photos/x.jpg")
+    }
+}
+
+test "begin_drive resumes a drive with the same label" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let first = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
+        let again = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
+        assert first.id == again.id
+        assert totals()?.drives == 1
+    }
+}
+
+test "typed words become quoted prefix terms" {
+    assert fts_query("  tax  2019 ") == "\"tax\"* \"2019\"*"
+    assert fts_query("say \"hi\"") == "\"say\"* \"hi\"*"
+    assert fts_query("   ") == ""
+}

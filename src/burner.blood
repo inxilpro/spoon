@@ -1,0 +1,329 @@
+namespace spoon
+
+/// The optical drive, behind an effect so runs can be tested without one.
+///
+/// - `Burner.Live` drives a real burner with drutil, hdiutil and diskutil.
+/// - `Burner.Fake(dir)` builds real UDF images and mounts them with hdiutil, but "burns" by
+///   converting the image into a read-only disk image in `dir` and "mounts the disc" by
+///   attaching that. It needs no drive and exercises everything except the laser.
+/// - `Burner.Sim(faults)` works on any `std.sys.Fs`, including the in-memory one, and can fail
+///   burns or corrupt discs on purpose, so a whole run can be tested in seconds.
+pub service Burner {
+    /// What the drive reports about itself and the disc in it.
+    fn status() -> DriveStatus fails { ToolError };
+    /// Builds a UDF 1.50 image of `dir` named `volume` at `image`; returns its size in bytes.
+    fn make_image(dir: str, volume: str, image: str, expect_bytes: u64) -> u64 fails { ToolError };
+    /// Burns `image` to the blank disc in the drive and leaves the disc in the tray.
+    fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError };
+    /// Mounts the disc named `volume` that is in the drive, read-only.
+    fn mount_disc(volume: str) -> Mounted fails { ToolError };
+    /// Unmounts the disc and opens the tray.
+    fn eject(m: Mounted) fails { ToolError };
+}
+
+priv fn tool(what: str, e: std.sys.IoError) -> ToolError {
+    ToolError { tool: what.clone(), detail: "${e.kind.message()}: ${e.path}" }
+}
+
+/// Builds the image with `hdiutil makehybrid`, showing progress from the image file's size.
+pub fn hdiutil_make_image(dir: str, volume: str, image: str, expect_bytes: u64) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ToolError } {
+    if std.sys.Fs.exists(image) ?? false {
+        try { std.sys.Fs.remove(image)? } catch { e => fail tool("remove old image", e) }
+    }
+    let c = std.sys.command("/usr/bin/hdiutil")
+    for a in ["makehybrid", "-udf", "-udf-version", "1.50", "-udf-volume-name", volume.clone(), "-o", image.clone(), dir.clone()] {
+        std.sys.arg(mut c, a)
+    }
+    let child = try { std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? } catch { e => fail tool("hdiutil makehybrid", e) }
+    let p = Progress.start("image $volume", expect_bytes, true)
+    loop {
+        let r = try child.wait_within(1_000_000_000)
+        match r {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => {
+                let size = match try std.sys.Fs.stat(image) { .Ok(s) => s.len, .Err(_) => 0 }
+                p.set(size)
+            },
+            .Err(_) => break,
+        }
+    }
+    let out = try { child.close()? } catch { e => fail tool("hdiutil makehybrid", e) }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail ToolError { tool: "hdiutil makehybrid", detail: "${out.status}: ${out.stderr.trim()}" }
+    }
+    let size = try { std.sys.Fs.stat(image)?.len } catch { e => fail tool("hdiutil makehybrid wrote no image", e) }
+    p.set(size)
+    p.finish("${fmt_bytes(size)} image")
+    size
+}
+
+/// Parses `hdiutil -puppetstrings` output: the last `PERCENT:` value (in thousandths) and the
+/// last `MESSAGE:`. `-1` percent means "working, length unknown".
+pub fn parse_puppet(text: str) -> (Option<u64>, str) {
+    let pct: Option<u64> = .None
+    let msg = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("PERCENT:") {
+            let v = t["PERCENT:".len()..].trim()
+            if !v.starts_with("-") {
+                let f = std.num.parse_f64(v) ?? 0.0
+                pct = .Some((f * 1000.0).to_u64())
+            }
+        } else if t.starts_with("MESSAGE:") {
+            let m = t["MESSAGE:".len()..].trim()
+            if !m.is_empty() { msg = m }
+        }
+    }
+    (pct, msg)
+}
+
+/// Runs an hdiutil command with `-puppetstrings`, showing its percent and messages, and calling
+/// out silence: a burn that stops reporting for minutes is worth a look.
+pub fn hdiutil_with_progress(label: str, args: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ToolError } {
+    let c = std.sys.command("/usr/bin/hdiutil")
+    for a in args { std.sys.arg(mut c, a) }
+    let child = try { std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? } catch { e => fail tool("hdiutil ${args[0]}", e) }
+    let p = Progress.start(label, 100_000, false)
+    let pending = ""
+    let all_out = ""
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let r = try child.read_stdout_within(mut chunk, 1_000_000_000)
+        match r {
+            .Ok(0) => break,
+            .Ok(_) => {
+                let text = std.text.from_utf8_lossy(chunk.view_of())
+                all_out.push(text)
+                pending.push(text)
+                // Only whole lines are parsed; keep a partial last line for the next read.
+                let cut = last_newline(pending)
+                if cut > 0 {
+                    let whole: str = pending[..cut]
+                    let (pct, msg) = parse_puppet(whole)
+                    if !msg.is_empty() { p.detail = msg }
+                    if pct is .Some(v) { p.set(v) } else { p.tick() }
+                    let rest: str = pending[cut..].clone()
+                    pending = rest
+                }
+            },
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.TimedOut { p.tick() } else { break }
+            },
+        }
+    }
+    let out = try { child.close()? } catch { e => fail tool("hdiutil ${args[0]}", e) }
+    let ok = out.status == (std.sys.Exit.Code { code: 0 })
+    p.finish(if ok { "done" } else { "FAILED (${out.status})" })
+    std.sys.Output { status: out.status, stdout: all_out, stderr: out.stderr.clone() }
+}
+
+priv fn last_newline(s: str) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        if s.byte(i - 1) == '\n' { return i }
+        i -= 1
+    }
+    0
+}
+
+priv fn checked(what: str, out: std.sys.Output) fails { ToolError } {
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail ToolError { tool: what.clone(), detail: "${out.status}: ${out.stderr.trim()} ${out.stdout.trim()}" }
+    }
+}
+
+/// Attaches an image read-only without showing it in Finder.
+pub fn hdiutil_attach(image: str) -> Mounted needs { std.sys.Process } fails { ToolError } {
+    let xml = run_ok("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-plist", image.clone()])?
+    let m = parse_attach_plist(xml)
+    if m.mount_point.is_empty() {
+        fail ToolError { tool: "hdiutil attach", detail: "no mounted volume in $image" }
+    }
+    m
+}
+
+pub fn hdiutil_detach(m: Mounted) needs { std.sys.Process } fails { ToolError } {
+    let target = if m.device.is_empty() { m.mount_point.clone() } else { m.device.clone() }
+    let out = run_tool("/usr/bin/hdiutil", ["detach", target.clone()])?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let _ = run_ok("/usr/bin/hdiutil", ["detach", "-force", target])?
+    }
+}
+
+/// The real drive. Burn flags: `-noverifyburn` because spoon reads back and hashes every file
+/// itself, `-noeject` so it can mount the disc for that check, `-forceclose` so the disc is
+/// finalized and cannot be appended to.
+pub layer Burner.Live: Burner needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn status() -> DriveStatus fails { ToolError } {
+        parse_drutil_status(run_tool("/usr/bin/drutil", ["status"])?.stdout)
+    }
+    fn make_image(dir: str, volume: str, image: str, expect_bytes: u64) -> u64 fails { ToolError } {
+        hdiutil_make_image(dir, volume, image, expect_bytes)?
+    }
+    fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } {
+        let _ = image_bytes
+        let out = hdiutil_with_progress("burn $volume", ["burn", "-noverifyburn", "-noeject", "-forceclose", "-puppetstrings", image.clone()])?
+        checked("hdiutil burn", out)?
+    }
+    fn mount_disc(volume: str) -> Mounted fails { ToolError } {
+        live_mount(volume)?
+    }
+    fn eject(m: Mounted) fails { ToolError } {
+        if !m.device.is_empty() {
+            let _ = run_tool("/usr/sbin/diskutil", ["unmountDisk", m.device.clone()])?
+        }
+        let _ = run_ok("/usr/bin/drutil", ["tray", "eject"])?
+    }
+}
+
+/// Finds the burned disc's mount point, mounting it read-only if macOS has not. Waits up to two
+/// minutes, since a freshly burned BD-R can take a while to spin up and mount.
+priv fn live_mount(volume: str) -> Mounted needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ToolError } {
+    let p = Progress.start("waiting for $volume to mount", 0, false)
+    for attempt in 0..120 {
+        let st = parse_drutil_status(run_tool("/usr/bin/drutil", ["status"])?.stdout)
+        if !st.device.is_empty() {
+            let info = run_tool("/usr/sbin/diskutil", ["info", "-plist", st.device.clone()])?
+            let mp = plist_string(info.stdout, "MountPoint")
+            if !mp.is_empty() {
+                p.finish("mounted at $mp")
+                return Mounted { device: st.device, mount_point: mp }
+            }
+            if attempt % 10 == 5 {
+                let _ = run_tool("/usr/sbin/diskutil", ["mount", "readOnly", st.device.clone()])?
+            }
+        }
+        p.tick()
+        std.sys.Clock.sleep(std.time.nanos(1_000_000_000))
+    }
+    fail ToolError { tool: "mount $volume", detail: "the disc did not mount within 2 minutes" }
+}
+
+/// No drive: real images, a "burn" that converts the image to a read-only disk image in `dir`
+/// (with hdiutil's own progress output), and a "disc" that is that image attached.
+pub layer Burner.Fake(move dir: str): Burner needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn status() -> DriveStatus fails { ToolError } {
+        DriveStatus {
+            present: true, vendor: "FAKE", product: "spoon fake burner", media: "BD-R",
+            device: "", free_blocks: BD100_BYTES / BLOCK, used_blocks: 0,
+            writability: "appendable, blank, overwritable", media_id: "FAKE",
+        }
+    }
+    fn make_image(d: str, volume: str, image: str, expect_bytes: u64) -> u64 fails { ToolError } {
+        hdiutil_make_image(d, volume, image, expect_bytes)?
+    }
+    fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } {
+        let _ = image_bytes
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail tool("make fake disc folder", e) }
+        let disc = std.path.join(dir, "$volume.dmg")
+        if std.sys.Fs.exists(disc) ?? false {
+            try { std.sys.Fs.remove(disc)? } catch { e => fail tool("remove old fake disc", e) }
+        }
+        let out = hdiutil_with_progress("burn $volume (fake)", ["convert", image.clone(), "-format", "UDRO", "-puppetstrings", "-o", disc])?
+        checked("hdiutil convert", out)?
+    }
+    fn mount_disc(volume: str) -> Mounted fails { ToolError } {
+        hdiutil_attach(std.path.join(dir, "$volume.dmg"))?
+    }
+    fn eject(m: Mounted) fails { ToolError } {
+        hdiutil_detach(m)?
+    }
+}
+
+/// Failures to inject into a simulated run, by disc label.
+@derive(Eq, Show)
+pub struct SimFaults {
+    /// Discs whose burn fails partway.
+    pub fail_burn: Vec<str>,
+    /// Discs that burn fine but read back with one flipped byte.
+    pub corrupt: Vec<str>,
+    /// Disc capacity in 2048-byte blocks.
+    pub blocks: u64,
+}
+
+/// A drive simulated on any file system: an "image" is a folder copy, a "disc" is another.
+pub layer Burner.Sim(move faults: SimFaults): Burner needs { std.sys.Fs } {
+    fn status() -> DriveStatus fails { ToolError } {
+        DriveStatus {
+            present: true, vendor: "SIM", product: "simulated burner", media: "BD-R",
+            device: "/dev/sim", free_blocks: faults.blocks, used_blocks: 0,
+            writability: "appendable, blank, overwritable", media_id: "SIM",
+        }
+    }
+    fn make_image(dir: str, volume: str, image: str, expect_bytes: u64) -> u64 fails { ToolError } {
+        try { copy_tree(dir, image)? } catch { e => fail tool("sim image", e) }
+    }
+    fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } {
+        let _ = image_bytes
+        if faults.fail_burn.contains(volume) {
+            fail ToolError { tool: "hdiutil burn", detail: "simulated write error on $volume" }
+        }
+        let disc = "/sim-drive/$volume"
+        try {
+            let _ = copy_tree(image, disc)?
+            if faults.corrupt.contains(volume) { flip_first_data_byte(disc)? }
+        } catch { e => fail tool("sim burn", e) }
+    }
+    fn mount_disc(volume: str) -> Mounted fails { ToolError } {
+        Mounted { device: "/dev/sim", mount_point: "/sim-drive/$volume" }
+    }
+    fn eject(m: Mounted) fails { ToolError } {
+        let _ = m
+    }
+}
+
+/// Copies a folder tree; returns the bytes copied.
+pub fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    let dirs: Vec<str> = [""]
+    while (try dirs.pop()).ok() is .Some(rel) {
+        let src = if rel.is_empty() { from.clone() } else { std.path.join(from, rel) }
+        let dst = if rel.is_empty() { to.clone() } else { std.path.join(to, rel) }
+        std.sys.Fs.make_dir_all(dst)?
+        for e in std.sys.Fs.list(src)? {
+            let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            match e.kind {
+                .Dir => dirs.push(child),
+                .File => {
+                    let bytes = std.sys.Fs.read(std.path.join(from, child))?
+                    total += bytes.len()
+                    std.sys.Fs.write(std.path.join(to, child), bytes)?
+                },
+                _ => {},
+            }
+        }
+    }
+    total
+}
+
+/// Damages the first file under a drive folder (not the disc's own README or inventory).
+priv fn flip_first_data_byte(disc: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = [disc.clone()]
+    while (try dirs.pop()).ok() is .Some(dir) {
+        let entries = std.sys.Fs.list(dir)?
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for e in entries {
+            let p = std.path.join(dir, e.name)
+            if e.kind == std.sys.FileKind.Dir {
+                dirs.push(p)
+            } else if dir != disc {
+                let bytes = std.sys.Fs.read(p)?
+                if bytes.len() > 0 {
+                    bytes[0] = bytes[0] ^ 0xff
+                    std.sys.Fs.write(p, bytes)?
+                    return
+                }
+            }
+        }
+    }
+}
+
+test "puppetstrings progress from real hdiutil output" {
+    let text = "MESSAGE:Preparing imaging engine…\nMESSAGE:Reading whole disk (UDF : 0)…\nPERCENT:16.690687\nPERCENT:36.846401\n"
+    let (pct, msg) = parse_puppet(text)
+    assert pct == .Some(36846)
+    assert msg == "Reading whole disk (UDF : 0)…"
+    let (none, _) = parse_puppet("PERCENT:-1.000000\nMESSAGE:Opening session\n")
+    assert none is .None
+}

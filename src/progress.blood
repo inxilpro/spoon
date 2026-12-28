@@ -1,0 +1,163 @@
+namespace spoon
+
+/// One progress line on stderr. On a terminal it redraws in place a few times a second; when
+/// stderr is a log file it writes a full line every 30 seconds. It always shows how long since
+/// the work last moved, so a stall never looks like slow progress.
+pub struct Progress {
+    pub label: str,
+    /// Total units (bytes, or percent times 1000); 0 when unknown.
+    pub total: u64,
+    pub done: u64,
+    pub unit_bytes: bool,
+    pub started_ns: u64,
+    pub drawn_ns: u64,
+    pub moved_ns: u64,
+    pub tty: bool,
+    pub detail: str,
+}
+
+const TTY_EVERY_NS: u64 = 250_000_000
+const LOG_EVERY_NS: u64 = 30_000_000_000
+/// After this long without movement the line says how long it has been stuck.
+pub const STALL_NS: u64 = 60_000_000_000
+
+pub fn Progress.start(label: str, total: u64, unit_bytes: bool) -> Progress needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    Progress {
+        label: label.clone(), total, done: 0, unit_bytes,
+        started_ns: now, drawn_ns: 0, moved_ns: now,
+        tty: std.sys.Stdio.is_tty(2), detail: "",
+    }
+}
+
+/// Moves the counter to `done` (it never goes backwards) and redraws when it is time.
+pub fn Progress.set(mut p: Progress, done: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if done > p.done {
+        p.done = done
+        p.moved_ns = now
+    }
+    p.tick_at(now)
+}
+
+pub fn Progress.add(mut p: Progress, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let d = p.done + n
+    p.set(d)
+}
+
+/// Redraws if enough time has passed, even when nothing moved (so the stall timer shows).
+pub fn Progress.tick(mut p: Progress) needs { std.sys.Clock, std.sys.Stdio } {
+    p.tick_at(std.sys.Clock.now())
+}
+
+priv fn Progress.tick_at(mut p: Progress, now: u64) needs { std.sys.Stdio } {
+    let every = if p.tty { TTY_EVERY_NS } else { LOG_EVERY_NS }
+    if p.drawn_ns != 0 && now - p.drawn_ns < every { return }
+    p.drawn_ns = now
+    let line = p.render(now)
+    if p.tty {
+        let _ = try std.sys.Stdio.write_err_bytes("\r\x1b[K$line")
+    } else {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// Ends the line with a summary that stays on screen.
+pub fn Progress.finish(mut p: Progress, summary: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let took = fmt_duration(std.sys.Clock.now() - p.started_ns)
+    if p.tty { let _ = try std.sys.Stdio.write_err_bytes("\r\x1b[K") }
+    std.sys.Stdio.eprintln("${p.label}: $summary ($took)")
+}
+
+pub fn Progress.render(p: Progress, now: u64) -> str {
+    let s = p.label.clone()
+    let elapsed = now - p.started_ns
+    if p.total > 0 {
+        let pct_tenths = std.num.min(p.done, p.total) * 1000 / p.total
+        s.push("  ${bar(pct_tenths, 20)} ${pct_tenths / 10}.${pct_tenths % 10}%")
+    }
+    if p.unit_bytes {
+        if p.total > 0 { s.push("  ${fmt_bytes(p.done)} / ${fmt_bytes(p.total)}") } else { s.push("  ${fmt_bytes(p.done)}") }
+        if elapsed > 2_000_000_000 { s.push("  ${fmt_rate(p.done, elapsed)}") }
+    }
+    if p.total > 0 && p.done > 0 && p.done < p.total && elapsed > 5_000_000_000 {
+        let left_ns = rate_eta(p.done, p.total, elapsed)
+        s.push("  ~${fmt_duration(left_ns)} left")
+    }
+    let still = now - p.moved_ns
+    if still >= STALL_NS {
+        s.push("  (no progress for ${fmt_duration(still)})")
+    }
+    if !p.detail.is_empty() {
+        s.push("  ${clip(p.detail, 60)}")
+    }
+    s
+}
+
+/// Time left at the average rate so far, in nanoseconds.
+pub fn rate_eta(done: u64, total: u64, elapsed_ns: u64) -> u64 {
+    if done == 0 { return 0 }
+    // (total - done) * elapsed / done, kept in range by working in milliseconds.
+    let ms = elapsed_ns / 1_000_000
+    (total - done) / 1024 * ms / std.num.max(done / 1024, 1) * 1_000_000
+}
+
+pub fn bar(tenths: u64, width: u64) -> str {
+    let full = tenths * width / 1000
+    let s = "["
+    for i in 0..width { s.push(if i < full { "#" } else { "." }) }
+    s.push("]")
+    s
+}
+
+pub fn fmt_bytes(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    if n < 1_000_000 { return "${n / 1000} KB" }
+    if n < 1_000_000_000 { return "${n / 1_000_000}.${n / 100_000 % 10} MB" }
+    "${n / 1_000_000_000}.${n / 100_000_000 % 10} GB"
+}
+
+pub fn fmt_rate(bytes: u64, ns: u64) -> str {
+    let ms = std.num.max(ns / 1_000_000, 1)
+    let per_s = bytes / ms * 1000
+    "${fmt_bytes(per_s)}/s"
+}
+
+pub fn fmt_duration(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m ${s % 60}s" }
+    "${s / 3600}h ${s / 60 % 60}m"
+}
+
+/// The last `max` bytes of `s`, cut at a character boundary, with an ellipsis when shortened.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let from = s.len() - max
+    let at = from
+    while !s.is_char_boundary(at) { at += 1 }
+    let tail: str = s[at..]
+    "…$tail"
+}
+
+test "progress line shows bar, sizes, rate, time left and stalls" {
+    let p = Progress {
+        label: "copy HDD-001", total: 1_000_000_000, done: 250_000_000, unit_bytes: true,
+        started_ns: 0, drawn_ns: 0, moved_ns: 0, tty: true, detail: "Photos/a.jpg",
+    }
+    let line = p.render(10_000_000_000)
+    assert line == "copy HDD-001  [#####...............] 25.0%  250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg"
+    let stuck = p.render(90_000_000_000)
+    assert stuck.contains("(no progress for 1m 30s)")
+}
+
+test "durations, sizes and clipping" {
+    assert fmt_duration(59_000_000_000) == "59s"
+    assert fmt_duration(3_725_000_000_000) == "1h 2m"
+    assert fmt_bytes(93_230_000_000) == "93.2 GB"
+    assert fmt_bytes(512) == "512 B"
+    assert fmt_bytes(4_100) == "4 KB"
+    assert clip("abcdef", 3) == "…def"
+    assert clip("ab", 3) == "ab"
+    assert clip("aé", 1) == "…"
+}

@@ -1,0 +1,333 @@
+namespace spoon
+
+/// One file to copy, relative to the drive root.
+@derive(Eq, Show)
+pub struct Entry {
+    pub rel: str,
+    pub size: u64,
+}
+
+/// Something left out of the copy, and why.
+@derive(Eq, Show)
+pub struct Skip {
+    pub rel: str,
+    pub reason: str,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+pub struct Scan {
+    pub files: Vec<Entry>,
+    pub skipped: Vec<Skip>,
+    pub bytes: u64,
+}
+
+priv fn join_rel(rel: str, name: str) -> str {
+    if rel.is_empty() { name.clone() } else { "$rel/$name" }
+}
+
+/// Lists every file under `root` that the rules keep. Folders the rules skip, links, and
+/// anything unreadable are returned as skips with their sizes, so the catalog can show them.
+pub fn scan(root: str, rules: [Rule]) -> Scan needs { std.sys.Fs } {
+    let out = Scan { files: [], skipped: [], bytes: 0 }
+    let dirs: Vec<str> = [""]
+    while (try dirs.pop()).ok() is .Some(rel) {
+        let abs = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+        let listed = try std.sys.Fs.list(abs)
+        let entries = match move listed {
+            .Ok(es) => es,
+            .Err(e) => {
+                out.skipped.push(Skip { rel: rel.clone(), reason: "unreadable folder: ${e.kind.message()}", files: 0, bytes: 0 })
+                continue
+            },
+        }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for e in entries {
+            let child = join_rel(rel, e.name)
+            let child_abs = std.path.join(root, child)
+            if e.kind == std.sys.FileKind.Symlink {
+                out.skipped.push(Skip { rel: child, reason: "symbolic link", files: 0, bytes: 0 })
+                continue
+            }
+            if skip_rule(rules, child) is .Some(rule) {
+                let (files, bytes) = if e.kind == std.sys.FileKind.Dir { measure(child_abs) } else { (1u64, size_of(try std.sys.Fs.stat(child_abs))) }
+                out.skipped.push(Skip { rel: child, reason: "rule $rule", files, bytes })
+                continue
+            }
+            match e.kind {
+                .Dir => dirs.push(child),
+                .File => {
+                    let size = size_of(try std.sys.Fs.stat(child_abs))
+                    out.bytes += size
+                    out.files.push(Entry { rel: child, size })
+                },
+                _ => out.skipped.push(Skip { rel: child, reason: "not a regular file", files: 0, bytes: 0 }),
+            }
+        }
+    }
+    out
+}
+
+priv fn size_of(st: Result<std.sys.Stat, std.sys.IoError>) -> u64 {
+    match st { .Ok(s) => s.len, .Err(_) => 0 }
+}
+
+/// File count and bytes under a folder the rules skip.
+priv fn measure(root: str) -> (u64, u64) needs { std.sys.Fs } {
+    let files: u64 = 0
+    let bytes: u64 = 0
+    let dirs: Vec<str> = [root.clone()]
+    while (try dirs.pop()).ok() is .Some(dir) {
+        let listed = try std.sys.Fs.list(dir)
+        let .Ok(entries) = listed else { continue }
+        for e in entries {
+            let p = std.path.join(dir, e.name)
+            match e.kind {
+                .Dir => dirs.push(p),
+                .File => {
+                    files += 1
+                    bytes += size_of(try std.sys.Fs.stat(p))
+                },
+                _ => {},
+            }
+        }
+    }
+    (files, bytes)
+}
+
+/// A copied, hashed file waiting to be written to the catalog.
+priv struct Pending {
+    rel: str,
+    size: u64,
+    mtime_ns: i64,
+    digest: Digest,
+    stage: str,
+}
+
+/// Writes a batch of files in one transaction. Returns staged copies that turned out to be
+/// duplicates, which the caller deletes after the commit.
+priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(sql.TxMode.Immediate)?
+    let dups: Vec<str> = []
+    let wrote = try {
+        provide { sql.InTx(id) } {
+            for p in pending {
+                let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.digest, p.stage, "$label/${p.rel}")?
+                if r == Recorded.Duplicate { dups.push(p.stage.clone()) }
+            }
+        }
+    }
+    if wrote is .Err(e) {
+        let _ = try sql.Db.rollback(id)
+        fail e
+    }
+    sql.Db.commit(id)?
+    dups
+}
+
+/// Progress state the copy task carries across files.
+@derive(Copy)
+pub struct CopyMeter {
+    pub done: u64,
+    pub total: u64,
+    pub started_ns: u64,
+    pub drawn_ns: u64,
+    pub moved_ns: u64,
+}
+
+const COPY_CHUNK: u64 = 4_194_304
+
+/// Copies `src` to `dst`, drawing the drive's overall progress as it goes. Returns the bytes
+/// copied and the updated meter.
+priv fn copy_file(label: str, src: str, dst: str, m: CopyMeter, file_name: str) -> (u64, CopyMeter) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = Progress {
+        label: "copy $label", total: m.total, done: m.done, unit_bytes: true,
+        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
+        tty: std.sys.Stdio.is_tty(2), detail: file_name.clone(),
+    }
+    let from = std.sys.Fs.open(src, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move from)
+    let to = std.sys.Fs.open(dst, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move to)
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let copied: u64 = 0
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(from, mut buf)?
+        if n == 0 { break }
+        std.sys.Fs.write_all(to, buf.view_of())?
+        copied += n
+        p.add(n)
+    }
+    p.tick()
+    (copied, CopyMeter { done: p.done, total: p.total, started_ns: p.started_ns, drawn_ns: p.drawn_ns, moved_ns: p.moved_ns })
+}
+
+/// What one ingest did.
+@derive(Eq, Show)
+pub struct IngestReport {
+    pub copied: u64,
+    pub bytes: u64,
+    pub duplicates: u64,
+    pub already: u64,
+    pub skipped: u64,
+    pub failed: u64,
+}
+
+const BATCH_FILES: u64 = 256
+const BATCH_NS: u64 = 2_000_000_000
+
+/// Copies drive `source` into staging as `label`, hashing every file into the catalog. Resumes
+/// where it stopped if run again with the same label.
+pub fn ingest(h: Home, source: str, label: str) -> IngestReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
+    if !valid_label(label) {
+        fail Stop { reason: "label '$label' must be letters, digits, '-', '_' or '.', such as HDD-017" }
+    }
+    if !std.sys.Fs.exists(source)? { fail Stop { reason: "source $source does not exist" } }
+    let rules_text = load_rules(h)?
+    let rules = parse_rules(rules_text)
+    let drive = begin_drive(label, source, "", "", 0, rules_text)?
+    if drive.state != "ingesting" {
+        fail Stop { reason: "$label is already copied (state ${drive.state}); use a new label for a different drive" }
+    }
+    if drive.source != source {
+        fail Stop { reason: "$label was started from ${drive.source}, not $source" }
+    }
+    say_err("scanning $source …")
+    let sc = scan(source, rules)
+    let skipped_bytes: u64 = 0
+    for s in sc.skipped { skipped_bytes += s.bytes }
+    say_err("$label: ${sc.files.len()} files, ${fmt_bytes(sc.bytes)} to copy; ${sc.skipped.len()} items skipped (${fmt_bytes(skipped_bytes)})")
+    replace_skips(drive.id, sc.skipped)?
+
+    let known = recorded_paths(drive.id)?
+    let stage_root = std.path.join(h.staging(), label)
+    std.sys.Fs.make_dir_all(stage_root)?
+    let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: sc.skipped.len(), failed: 0 }
+    let now = std.sys.Clock.now()
+    let meter = CopyMeter { done: 0, total: sc.bytes, started_ns: now, drawn_ns: 0, moved_ns: now }
+    let pending: Vec<Pending> = []
+    let flushed_ns = now
+    for e in sc.files {
+        if known.contains(e.rel) {
+            report.already += 1
+            meter.done += e.size
+            continue
+        }
+        let src = std.path.join(source, e.rel)
+        let dst = std.path.join(stage_root, e.rel)
+        let parent = std.path.parent(dst) ?? stage_root.clone()
+        std.sys.Fs.make_dir_all(parent)?
+        let m = meter
+        let tried = try {
+            let (copied, sha, b3) = all { copy_file(label, src, dst, m, e.rel)?, sha256_file(src)?, blake3_file(src)? }
+            (copied, sha, b3)
+        }
+        match move tried {
+            .Err(err) => {
+                // A bad sector or a vanished file must not stop a multi-hour copy.
+                report.failed += 1
+                meter.done += e.size
+                let _ = try std.sys.Fs.remove(dst)
+                record_skip(drive.id, e.rel, "copy failed: ${err.kind.message()}", 1, e.size)?
+                say_err("\n$label: could not copy ${e.rel}: ${err.kind.message()} (recorded as skipped)")
+            },
+            .Ok(r) => {
+                let (copied, sha, b3) = r
+                meter = copied.1
+                let mtime = (try std.sys.Fs.stat(src)).ok()
+                let mtime_ns: i64 = match mtime { .Some(s) => s.modified.ns, .None => 0 }
+                let _ = try std.sys.Fs.set_times(dst, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: mtime_ns } })
+                pending.push(Pending {
+                    rel: e.rel.clone(), size: copied.0, mtime_ns,
+                    digest: Digest { sha256: sha.0, blake3: b3.0, len: sha.1 },
+                    stage: dst,
+                })
+                report.copied += 1
+                report.bytes += copied.0
+            },
+        }
+        let t = std.sys.Clock.now()
+        if pending.len() >= BATCH_FILES || t - flushed_ns >= BATCH_NS {
+            report.duplicates += flush(drive.id, label, mut pending)?
+            flushed_ns = t
+        }
+    }
+    report.duplicates += flush(drive.id, label, mut pending)?
+    finish_ingest(drive.id)?
+    let fin = Progress { label: "copy $label", total: meter.total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
+    fin.finish("${report.copied} files, ${fmt_bytes(report.bytes)} copied; ${report.duplicates} duplicates; ${report.failed} failed")
+    report
+}
+
+priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if pending.is_empty() { return 0 }
+    let dups = write_batch(drive_id, label, pending)?
+    for d in dups { let _ = try std.sys.Fs.remove(d) }
+    pending.clear()
+    dups.len()
+}
+
+priv fn replace_skips(drive_id: i64, skipped: [Skip]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id".exec()?
+    for s in skipped { record_skip(drive_id, s.rel, s.reason, s.files, s.bytes)? }
+}
+
+pub fn say_err(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn sample_drive(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/Photos/2009")?
+    std.sys.Fs.make_dir_all("$root/Backup")?
+    std.sys.Fs.make_dir_all("$root/.Spotlight-V100/Store")?
+    std.sys.Fs.write("$root/Photos/2009/a.jpg", b"photo a")?
+    std.sys.Fs.write("$root/Photos/2009/b.jpg", b"photo b!")?
+    std.sys.Fs.write("$root/Backup/a copy.jpg", b"photo a")?
+    std.sys.Fs.write("$root/.Spotlight-V100/Store/index", b"0123456789")?
+}
+
+test "ingest copies, hashes, dedups and records skipped folders" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        sample_drive("/src")?
+        let h = Home { root: "/home" }
+        let r = ingest(h, "/src", "HDD-001")?
+        assert r.copied == 3
+        assert r.duplicates == 1
+        assert r.failed == 0
+        assert r.skipped == 1
+        // The duplicate's staged copy is gone; the first copy stays for burning.
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/Photos/2009/a.jpg")? == "photo a"
+        assert !std.sys.Fs.exists("/home/staging/HDD-001/Backup/a copy.jpg")?
+        assert !std.sys.Fs.exists("/home/staging/HDD-001/.Spotlight-V100")?
+        let t = totals()?
+        assert t.files == 3
+        assert t.contents == 2
+        let sk = sql"SELECT path, files, bytes FROM skipped".query_one<SkipRow>()?
+        assert sk.path == ".Spotlight-V100"
+        assert sk.files == 1
+        assert sk.bytes == 10
+        assert std.sys.Fs.exists("/home/skip-rules.txt")?
+    }
+}
+
+test "ingest again with the same label refuses once the drive is staged" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        sample_drive("/src")?
+        let h = Home { root: "/home" }
+        let _ = ingest(h, "/src", "HDD-001")?
+        let refused = try {
+            let _ = ingest(h, "/src", "HDD-001")?
+            false
+        } catch {
+            Stop { .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+@derive(sql.Row)
+priv struct SkipRow { path: str, files: i64, bytes: i64 }

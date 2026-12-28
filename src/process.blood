@@ -1,0 +1,58 @@
+namespace spoon
+
+/// A macOS tool (drutil, hdiutil, diskutil, df) failed or said something we did not expect.
+@derive(Eq, Show)
+pub struct ToolError {
+    pub tool: str,
+    pub detail: str,
+}
+
+/// Runs `program args...`, capturing its output. A nonzero exit is returned, not raised.
+pub fn run_tool(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { ToolError } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    try { std.sys.Process.run_status(c)? } catch {
+        std.sys.IoError { kind, .. } => fail ToolError { tool: program.clone(), detail: "could not start: ${kind.message()}" },
+    }
+}
+
+/// Runs a tool that must succeed, returning its standard output.
+pub fn run_ok(program: str, args: [str]) -> str needs { std.sys.Process } fails { ToolError } {
+    let out = run_tool(program, args)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let words = std.text.join(args.to_vec(), " ")
+        fail ToolError { tool: "$program $words", detail: "${out.status}: ${out.stderr.trim()}${out.stdout.trim()}" }
+    }
+    out.stdout
+}
+
+/// Free bytes on the volume holding `path`.
+pub fn free_space(path: str) -> u64 needs { std.sys.Process } fails { ToolError } {
+    parse_df_avail(run_ok("/bin/df", ["-k", path.clone()])?)
+}
+
+/// Prints what the archiver can see: tools, burner, disc, and free space at `home`.
+pub fn doctor_report(home: str) needs { std.sys.Process, std.sys.Stdio } fails { ToolError, std.sys.IoError } {
+    let drut = run_tool("/usr/bin/drutil", ["status"])?
+    let st = parse_drutil_status(drut.stdout)
+    if !st.present {
+        say("burner:   none found (drutil status printed nothing). Connect the drive and run doctor again.")?
+    } else {
+        say("burner:   ${st.vendor} ${st.product}")?
+        if st.media.is_empty() {
+            say("disc:     none in the tray")?
+        } else {
+            let gib = st.free_bytes() / 1_073_741_824
+            let state = if st.blank() { "blank" } else { "NOT blank (${st.writability})" }
+            say("disc:     ${st.media} ${st.media_id} at ${st.device}, $state, ${st.free_blocks} free blocks (~$gib GiB)")?
+        }
+    }
+    let burn = run_tool("/usr/bin/hdiutil", ["burn", "-list"])?
+    let devices = parse_burn_list("${burn.stdout}${burn.stderr}")
+    if devices.is_empty() {
+        say("hdiutil:  no burning devices")?
+    } else {
+        for d in devices { say("hdiutil:  can burn with $d")? }
+    }
+    say("staging:  $home has ${free_space(home)? / 1_073_741_824} GiB free")?
+}

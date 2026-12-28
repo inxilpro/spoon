@@ -1,0 +1,202 @@
+namespace spoon
+
+/// The person at the Mac. Spoon asks for something only when it needs a hand.
+pub service Operator {
+    /// Shows `prompt` and waits until the person is ready. Fails `Stop` if they stop the run.
+    fn wait_for(prompt: str) fails { Stop };
+    /// A notification that reaches the person even when the terminal is hidden.
+    fn notify(title: str, message: str);
+}
+
+/// Prompts in the terminal, plus a macOS notification and sound when the run needs a hand.
+pub layer Operator.Live: Operator needs { std.sys.Stdio, std.sys.Process } {
+    fn wait_for(prompt: str) fails { Stop } {
+        mac_notify("spoon needs you", prompt)
+        std.sys.Stdio.eprintln("\n>>> $prompt")
+        std.sys.Stdio.eprintln(">>> Press Return when ready, or type q and Return to stop.")
+        let line = std.bytes.Bytes.new()
+        let n = try { std.sys.Stdio.read_in(mut line)? } catch { _ => 0 }
+        if n == 0 { fail Stop { reason: "input closed; stopped at: $prompt" } }
+        let text = std.text.from_utf8_lossy(line.view_of()).trim()
+        if text == "q" || text == "quit" { fail Stop { reason: "stopped by request. Run the same command again to resume." } }
+    }
+    fn notify(title: str, message: str) {
+        mac_notify(title, message)
+    }
+}
+
+priv fn applescript_text(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn mac_notify(title: str, message: str) needs { std.sys.Process } {
+    let script = "display notification \"${applescript_text(message)}\" with title \"${applescript_text(title)}\" sound name \"Glass\""
+    let _ = try run_tool("/usr/bin/osascript", ["-e", script])
+}
+
+/// For tests and unattended fake runs: never waits; records every prompt.
+pub layer Operator.Auto: Operator needs { std.sys.Stdio } {
+    fn wait_for(prompt: str) fails { Stop } {
+        std.sys.Stdio.eprintln("[auto] $prompt")
+    }
+    fn notify(title: str, message: str) {
+        std.sys.Stdio.eprintln("[notify] $title: $message")
+    }
+}
+
+/// Reads every piece back from the mounted disc and compares it with the catalog. Returns one
+/// line per problem; an empty list means the disc is good.
+pub fn verify_disc(label: str, mount: str, pieces: [PieceRow]) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let problems: Vec<str> = []
+    for name in ["README.txt", "INVENTORY.tsv"] {
+        if !(std.sys.Fs.exists(std.path.join(mount, name)) ?? false) { problems.push("$name is missing") }
+    }
+    let total: u64 = 0
+    for p in pieces { total += p.length.to_u64() }
+    let now = std.sys.Clock.now()
+    let meter = CopyMeter { done: 0, total, started_ns: now, drawn_ns: 0, moved_ns: now }
+    for p in pieces {
+        let path = std.path.join(mount, p.disc_path)
+        let m = meter
+        let read = try {
+            let (sha, b3) = all { sha256_metered("verify $label", path, m)?, blake3_file(path)? }
+            (sha, b3)
+        }
+        meter.done = m.done + p.length.to_u64()
+        match move read {
+            .Err(e) => problems.push("${p.disc_path}: unreadable (${e.kind.message()})"),
+            .Ok(r) => {
+                let (sha, b3) = r
+                meter.drawn_ns = sha.2.drawn_ns
+                meter.moved_ns = sha.2.moved_ns
+                let want_sha = if p.part == 0 { p.content_sha256.clone() } else { p.sha256.clone() }
+                if sha.1 != p.length.to_u64() {
+                    problems.push("${p.disc_path}: ${sha.1} bytes, expected ${p.length}")
+                } else if sha.0 != want_sha {
+                    problems.push("${p.disc_path}: SHA-256 differs")
+                } else if p.part == 0 && b3.0 != p.content_blake3 {
+                    problems.push("${p.disc_path}: BLAKE3 differs")
+                }
+            },
+        }
+    }
+    let fin = Progress { label: "verify $label", total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
+    fin.finish(if problems.is_empty() { "all ${pieces.len()} files match the catalog" } else { "${problems.len()} PROBLEMS" })
+    problems
+}
+
+/// How a burn run goes.
+@derive(Eq, Show)
+pub struct BurnOptions {
+    /// Bytes on one blank disc.
+    pub capacity: u64,
+    /// Also burn a last disc that is not yet full.
+    pub finish: bool,
+    /// Stop after this many discs are verified (0 for no limit).
+    pub max_discs: u64,
+}
+
+@derive(Eq, Show)
+pub struct BurnReport {
+    pub verified: Vec<str>,
+    pub coasters: Vec<str>,
+    pub drives_done: Vec<str>,
+}
+
+/// Plans, builds, burns and verifies discs until the queue is empty. Every step is recorded
+/// before the next one starts, so running it again after a crash continues where it stopped.
+pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+    let report = BurnReport { verified: [], coasters: [], drives_done: [] }
+    loop {
+        let .Some(d) = next_disc()? else {
+            let planned = plan_discs(o.capacity, catalog_reserve(h), o.finish)?
+            if planned == 0 { break }
+            say_err("planned $planned disc(s)")
+            continue
+        }
+        if d.state == "burning" {
+            // A burn that was cut off leaves a disc that cannot be trusted or reused.
+            coaster(d.id, "the run stopped while this disc was burning")?
+            report.coasters.push(d.label.clone())
+            Operator.notify("spoon", "${d.label} was interrupted while burning; its files go back in the queue. Set that disc aside.")
+            continue
+        }
+        if d.state == "planned" {
+            let _ = build_disc(h, d)?
+            continue
+        }
+        if d.state == "built" {
+            if o.max_discs > 0 && report.verified.len() + report.coasters.len() >= o.max_discs { break }
+            let media = wait_for_blank(d)?
+            set_disc_state(d.id, "burning")?
+            let burned = try Burner.burn(d.image_path, d.label, d.image_bytes.to_u64())
+            if burned is .Err(e) {
+                coaster(d.id, "burn failed: ${e.detail}")?
+                report.coasters.push(d.label.clone())
+                let _ = try Burner.eject(Mounted { device: "", mount_point: "" })
+                Operator.notify("spoon: burn failed", "${d.label}: ${e.detail}. Its files go back in the queue.")
+                continue
+            }
+            mark_burned(d.id, media)?
+            continue
+        }
+        // Burned: read it back.
+        let m = mount_for_check(d)?
+        let problems = verify_disc(d.label, m.mount_point, pieces_of(d.id)?)
+        let ejected = try Burner.eject(m)
+        if ejected is .Err(e) { say_err("could not eject ${d.label}: ${e.detail}") }
+        if problems.is_empty() {
+            let s = settle(d.id)?
+            for f in s.stage_files { let _ = try std.sys.Fs.remove(f) }
+            for label in s.drives_done {
+                let dir = std.path.join(h.staging(), label)
+                let _ = try std.sys.Fs.remove_tree(dir)
+                say_err("$label is fully archived on verified discs; its staging copy is deleted")
+                report.drives_done.push(label.clone())
+            }
+            let _ = try std.sys.Fs.remove(d.image_path)
+            report.verified.push(d.label.clone())
+            Operator.notify("spoon", "${d.label} is burned and verified. Label it and set it aside.")
+        } else {
+            for p in problems { say_err("  ${d.label}: $p") }
+            coaster(d.id, "verify failed: ${problems.len()} problems, first: ${problems[0]}")?
+            let _ = try std.sys.Fs.remove(d.image_path)
+            report.coasters.push(d.label.clone())
+            Operator.notify("spoon: verify failed", "${d.label} did not read back correctly. Set it aside; its files go back in the queue.")
+        }
+    }
+    report
+}
+
+/// The catalog copy each disc carries needs room; its current size is a safe estimate.
+priv fn catalog_reserve(h: Home) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
+}
+
+/// Waits until a blank disc big enough for `d` is in the drive; returns its media ID.
+priv fn wait_for_blank(d: DiscRow) -> str needs { Burner, Operator } fails { ToolError, Stop } {
+    loop {
+        let st = Burner.status()?
+        if !st.present {
+            Operator.wait_for("Connect the Blu-ray burner (spoon cannot see one), then continue to burn ${d.label}.")?
+        } else if st.media.is_empty() {
+            Operator.wait_for("Insert a blank BD-R for ${d.label} (${fmt_bytes(d.image_bytes.to_u64())}).")?
+        } else if !st.blank() {
+            Operator.wait_for("The disc in the drive is not blank (${st.writability}). Swap in a blank BD-R for ${d.label}.")?
+        } else if st.free_bytes() < d.image_bytes.to_u64() {
+            Operator.wait_for("The blank ${st.media} holds ${fmt_bytes(st.free_bytes())}, but ${d.label} needs ${fmt_bytes(d.image_bytes.to_u64())}. Insert a bigger disc.")?
+        } else {
+            return st.media_id
+        }
+    }
+}
+
+priv fn mount_for_check(d: DiscRow) -> Mounted needs { Burner, Operator } fails { ToolError, Stop } {
+    loop {
+        let m = try Burner.mount_disc(d.label)
+        match move m {
+            .Ok(mounted) => return mounted,
+            .Err(e) => Operator.wait_for("Spoon needs to read ${d.label} back to check it (${e.detail}). Put that disc in the drive.")?,
+        }
+    }
+}

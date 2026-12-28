@@ -1,0 +1,228 @@
+namespace spoon
+
+/// What `drutil status` says about the optical drive and the disc in it.
+@derive(Eq, Show)
+pub struct DriveStatus {
+    /// A drive answered at all.
+    pub present: bool,
+    pub vendor: str,
+    pub product: str,
+    /// `BD-R`, `DVD+R` and so on; empty when no disc is in the tray.
+    pub media: str,
+    /// The disc's device node, such as `/dev/disk10`; empty when no disc is in the tray.
+    pub device: str,
+    /// Free 2048-byte blocks on the disc.
+    pub free_blocks: u64,
+    /// Used 2048-byte blocks on the disc.
+    pub used_blocks: u64,
+    /// The `Writability` line, such as `appendable, blank, overwritable`.
+    pub writability: str,
+    pub media_id: str,
+}
+
+pub const BLOCK: u64 = 2048
+
+pub fn DriveStatus.blank(s: DriveStatus) -> bool {
+    s.writability.contains("blank") && s.used_blocks == 0
+}
+
+pub fn DriveStatus.free_bytes(s: DriveStatus) -> u64 {
+    s.free_blocks * BLOCK
+}
+
+/// The text after `key:` on `line`, up to the next run of two spaces, trimmed.
+priv fn field_after(line: str, key: str) -> str {
+    let at = line.find(key) ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    let rest: view str = line[at + key.len()..]
+    let value = rest.trim()
+    let cut = value.find("  ") ?? value.len()
+    let out: str = value[..cut]
+    out.trim()
+}
+
+/// The first number after `blocks:` on a drutil space line.
+priv fn blocks_on(line: str) -> u64 {
+    let v = field_after(line, "blocks:")
+    let end = v.find(" ") ?? v.len()
+    std.num.parse_u64(v[..end].trim()) ?? 0
+}
+
+/// Parses `drutil status`. Empty output means no drive is attached.
+pub fn parse_drutil_status(out: str) -> DriveStatus {
+    let s = DriveStatus {
+        present: false, vendor: "", product: "", media: "", device: "",
+        free_blocks: 0, used_blocks: 0, writability: "", media_id: "",
+    }
+    let lines = out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let t = line.trim()
+        if t.starts_with("Vendor") && i + 1 < lines.len() {
+            let words: Vec<str> = []
+            for w in lines[i + 1].trim().split(" ") {
+                if !w.is_empty() { words.push(w.clone()) }
+            }
+            s.present = words.len() > 0
+            if words.len() > 0 { s.vendor = words[0].clone() }
+            if words.len() > 1 { s.product = words[1].clone() }
+        } else if t.starts_with("Type:") {
+            let media = field_after(line, "Type:")
+            if !media.contains("No Media") { s.media = media }
+            s.device = field_after(line, "Name:")
+        } else if t.starts_with("Space Free:") {
+            s.free_blocks = blocks_on(line)
+        } else if t.starts_with("Space Used:") {
+            s.used_blocks = blocks_on(line)
+        } else if t.starts_with("Writability:") {
+            s.writability = t["Writability:".len()..].trim()
+        } else if t.starts_with("Media ID:") {
+            s.media_id = t["Media ID:".len()..].trim()
+        }
+    }
+    s
+}
+
+/// The `<string>` value that follows `<key>name</key>` in plist XML, or empty.
+pub fn plist_string(xml: str, name: str) -> str {
+    let key = "<key>$name</key>"
+    let at = xml.find(key) ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    let rest: view str = xml[at + key.len()..]
+    let open = rest.find("<string>") ?? std.u64.MAX
+    if open == std.u64.MAX { return "" }
+    let body: view str = rest[open + 8..]
+    let close = body.find("</string>") ?? body.len()
+    let raw: str = body[..close].clone()
+    xml_unescape(raw)
+}
+
+priv fn xml_unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// A mounted volume: its device node and where it is mounted.
+@derive(Eq, Show)
+pub struct Mounted {
+    pub device: str,
+    pub mount_point: str,
+}
+
+/// Parses `hdiutil attach -plist`: the entity that has a mount point.
+pub fn parse_attach_plist(xml: str) -> Mounted {
+    // Each entity is a <dict>; the mounted one carries both keys.
+    for part in xml.split("<dict>") {
+        let mp = plist_string(part, "mount-point")
+        if !mp.is_empty() {
+            return Mounted { device: plist_string(part, "dev-entry"), mount_point: mp }
+        }
+    }
+    Mounted { device: "", mount_point: "" }
+}
+
+/// Available bytes on the volume, from `df -k PATH` (the 4th column of the last line).
+pub fn parse_df_avail(out: str) -> u64 {
+    let lines = out.trim().lines()
+    if lines.len() < 2 { return 0 }
+    let cols: Vec<str> = []
+    for w in lines[lines.len() - 1].split(" ") {
+        if !w.is_empty() { cols.push(w.clone()) }
+    }
+    if cols.len() < 4 { return 0 }
+    (std.num.parse_u64(cols[3]) ?? 0) * 1024
+}
+
+/// Parses `hdiutil burn -list` into one device line per drive. "no CD/DVD drives present" is none.
+pub fn parse_burn_list(out: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in out.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.contains("no CD/DVD drives") && !t.starts_with("hdiutil:") {
+            found.push(t.clone())
+        }
+    }
+    found
+}
+
+const ARTICLE_DRUTIL: str = """
+ Vendor   Product           Rev 
+ ASUS     BW-16D1X-U        A105
+
+           Type: BD-R                 Name: /dev/disk10
+   Write Speeds: 2x, 4x
+   Overwritable: 10861:54:42         blocks: 48878592 / 100.10GB /  93.23GiB
+     Space Free: 10861:54:42         blocks: 48878592 / 100.10GB /  93.23GiB
+     Space Used:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB
+    Writability: appendable, blank, overwritable
+       Media ID: VERBAT IMk
+"""
+
+test "drutil status with a blank 100 GB M-Disc" {
+    let s = parse_drutil_status(ARTICLE_DRUTIL)
+    assert s.present
+    assert s.vendor == "ASUS"
+    assert s.product == "BW-16D1X-U"
+    assert s.media == "BD-R"
+    assert s.device == "/dev/disk10"
+    assert s.free_blocks == 48878592
+    assert s.used_blocks == 0
+    assert s.free_bytes() == 100_103_356_416
+    assert s.blank()
+    assert s.media_id == "VERBAT IMk"
+}
+
+test "drutil status with no drive and with an empty tray" {
+    let none = parse_drutil_status("")
+    assert !none.present
+    assert none.media == ""
+    let empty = parse_drutil_status(" Vendor   Product           Rev \n ASUS     BW-16D1X-U        A105\n\n           Type: No Media Inserted\n")
+    assert empty.present
+    assert empty.media == ""
+    assert !empty.blank()
+}
+
+test "a used disc is not blank" {
+    let used = parse_drutil_status(ARTICLE_DRUTIL.replace("blocks:        0 /", "blocks:     4096 /").replace("appendable, blank, overwritable", "appendable"))
+    assert used.used_blocks == 4096
+    assert !used.blank()
+}
+
+const ATTACH_PLIST: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>system-entities</key>
+	<array>
+		<dict>
+			<key>content-hint</key>
+			<string>GUID_partition_scheme</string>
+			<key>dev-entry</key>
+			<string>/dev/disk5</string>
+		</dict>
+		<dict>
+			<key>dev-entry</key>
+			<string>/dev/disk6</string>
+			<key>mount-point</key>
+			<string>/Volumes/DISC-0001 1</string>
+			<key>volume-kind</key>
+			<string>udf</string>
+		</dict>
+	</array>
+</dict>
+</plist>
+"""
+
+test "attach plist gives the mounted entity, not the first one" {
+    let m = parse_attach_plist(ATTACH_PLIST)
+    assert m.device == "/dev/disk6"
+    assert m.mount_point == "/Volumes/DISC-0001 1"
+}
+
+test "df avail and burn list" {
+    let df = "Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n/dev/disk3s5   416000000 221000000 170917208    57% 1.8M 1.7G    0%   /System/Volumes/Data\n"
+    assert parse_df_avail(df) == 170917208 * 1024
+    assert parse_burn_list("hdiutil: burn: no CD/DVD drives present\n").len() == 0
+    let one = parse_burn_list("ASUS BW-16D1X-U via USB (DRDeviceSupportLevelUnsupported)\n")
+    assert one.len() == 1
+    assert one[0] == "ASUS BW-16D1X-U via USB (DRDeviceSupportLevelUnsupported)"
+}

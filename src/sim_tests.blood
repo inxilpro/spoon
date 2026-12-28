@@ -1,0 +1,140 @@
+namespace spoon
+
+// Whole runs in memory: the in-memory file system, an in-memory catalog, the simulated burner
+// and an operator who never has to press Return. Each takes milliseconds.
+
+priv fn sim_home() -> Home { Home { root: "/home" } }
+
+/// Room for `files` small files per disc.
+priv fn small_disc(files: u64) -> u64 { FIXED_RESERVE + files * cost(16) }
+
+priv fn faults(move fail_burn: Vec<str>, move corrupt: Vec<str>) -> SimFaults {
+    SimFaults { fail_burn, corrupt, blocks: BD100_BYTES / BLOCK }
+}
+
+priv fn two_photos(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/Photos")?
+    std.sys.Fs.make_dir_all("$root/Backup")?
+    std.sys.Fs.write("$root/Photos/a.jpg", b"photo a")?
+    std.sys.Fs.write("$root/Photos/b.jpg", b"photo b!")?
+    std.sys.Fs.write("$root/Backup/a copy.jpg", b"photo a")?
+}
+
+priv fn disc_states() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for d in sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs ORDER BY id".query_as<DiscRow>()? {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${d.label}=${d.state}")
+    }
+    out
+}
+
+test "a clean run burns one disc, verifies it, and frees the drive's staging copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        assert std.sys.Fs.exists("/home/staging/HDD-001/Photos/a.jpg")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.verified == ["DISC-0001"]
+        assert r.coasters.is_empty()
+        assert r.drives_done == ["HDD-001"]
+        assert !std.sys.Fs.exists("/home/staging/HDD-001")?
+        // The disc carries the files under the drive's name, plus its own explanation.
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/a.jpg")? == "photo a"
+        let inv = std.sys.Fs.read_text("/sim-drive/DISC-0001/INVENTORY.tsv")?
+        assert inv.starts_with(INVENTORY_HEADER)
+        // Both places the duplicate photo appeared point at the one stored copy.
+        assert inv.contains("HDD-001/Photos/a.jpg\t-\t7\t")
+        assert inv.contains("\tHDD-001\tBackup/a copy.jpg\t")
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/README.txt")?.contains("cat NAME.part* > NAME")
+        let t = totals()?
+        assert t.verified == 2
+        assert t.queued == 0
+        assert search("copy", 5)?[0].discs == "DISC-0001"
+    }
+}
+
+test "a disc that reads back wrong becomes a coaster and its files go on the next disc" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0001"])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.coasters == ["DISC-0001"]
+        assert r.verified == ["DISC-0002"]
+        assert disc_states()? == "DISC-0001=coaster DISC-0002=verified"
+        assert totals()?.verified == 2
+        assert !std.sys.Fs.exists("/home/staging/HDD-001")?
+        // Search never points at the coaster.
+        assert search("photos", 5)?[0].discs == "DISC-0002"
+    }
+}
+
+test "a failed burn is a coaster and the run carries on" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0002"], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.coasters == ["DISC-0001", "DISC-0002"]
+        assert r.verified == ["DISC-0003"]
+        assert totals()?.coasters == 2
+    }
+}
+
+test "a file bigger than a disc is split, checked part by part, and rejoins byte for byte" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(20_000, 0)
+        for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-002")?
+        // 8 KiB parts: 20,000 bytes is three parts, one per disc. Disc 2 reads back wrong.
+        let r = burn_loop(h, BurnOptions { capacity: FIXED_RESERVE + 8192 + PER_FILE_COST + PER_FILE_INVENTORY + BLOCK, finish: true, max_discs: 0 })?
+        assert r.coasters == ["DISC-0002"]
+        assert totals()?.verified == 1
+        assert r.drives_done == ["HDD-002"]
+        // Rejoin the verified parts: the first verified disc holding each part number.
+        let parts = sql"SELECT p.part AS part, d.label AS label, p.disc_path AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE d.state = 'verified' ORDER BY p.part, d.id".query_as<PartRow>()?
+        let joined: Vec<u8> = []
+        let last: i64 = 0
+        for p in parts {
+            if p.part == last { continue }
+            last = p.part
+            let bytes = std.sys.Fs.read("/sim-drive/${p.label}/${p.disc_path}")?
+            for b in bytes { joined.push(b) }
+        }
+        assert last == 3
+        assert joined == big
+    }
+}
+
+test "stopping mid-run and running again picks up where it left off" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // One file per disc; stop after the first disc.
+        let o = BurnOptions { capacity: small_disc(1), finish: true, max_discs: 1 }
+        let first = burn_loop(h, o)?
+        assert first.verified == ["DISC-0001"]
+        assert first.drives_done.is_empty()
+        // A crash during a burn leaves the disc marked burning.
+        let _ = sql"UPDATE discs SET state = 'burning' WHERE label = 'DISC-0002'".exec()?
+        let rest = burn_loop(h, BurnOptions { capacity: small_disc(1), finish: true, max_discs: 0 })?
+        assert rest.coasters == ["DISC-0002"]
+        assert rest.verified == ["DISC-0003"]
+        assert rest.drives_done == ["HDD-001"]
+    }
+}
+
+@derive(sql.Row)
+priv struct PartRow { part: i64, label: str, disc_path: str }
+

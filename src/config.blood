@@ -1,0 +1,146 @@
+namespace spoon
+
+/// Where everything lives on the Mac: `$SPOON_HOME`, or `~/Spoon`.
+@derive(Eq, Show)
+pub struct Home {
+    pub root: str,
+}
+
+pub fn Home.catalog(h: Home) -> str { std.path.join(h.root, "catalog.sqlite") }
+pub fn Home.staging(h: Home) -> str { std.path.join(h.root, "staging") }
+pub fn Home.images(h: Home) -> str { std.path.join(h.root, "images") }
+pub fn Home.rules(h: Home) -> str { std.path.join(h.root, "skip-rules.txt") }
+pub fn Home.fake_discs(h: Home) -> str { std.path.join(h.root, "fake-discs") }
+
+pub fn home_from_env() -> Home needs { std.sys.Env } {
+    if std.sys.Env.var("SPOON_HOME") is .Some(h) {
+        if !h.is_empty() { return Home { root: h } }
+    }
+    let user = std.sys.Env.var("HOME") ?? "."
+    Home { root: std.path.join(user, "Spoon") }
+}
+
+/// Folders the operating system owns or can rebuild. One pattern per line: a bare name matches
+/// that name anywhere; a pattern starting with `/` is anchored at the drive root, and `*` stands for one
+/// path component. Lines starting with `#` are comments.
+pub const DEFAULT_RULES: str = """
+# spoon skip rules. Skipped folders are still listed in the catalog with
+# their size and file count, so you can see what was left out.
+#
+# A bare name matches a file or folder with that name anywhere on the drive.
+# A pattern starting with / is matched from the drive root; * is one folder name.
+
+# macOS
+/System
+/Library/Caches
+/private/var/vm
+/Users/*/Library/Caches
+.Spotlight-V100
+.fseventsd
+.Trashes
+.DocumentRevisions-V100
+.TemporaryItems
+.MobileBackups
+
+# Windows
+/Windows
+pagefile.sys
+hiberfil.sys
+swapfile.sys
+$$Recycle.Bin
+System Volume Information
+
+# Linux
+/proc
+/sys
+/dev
+/tmp
+/var/cache
+"""
+
+/// A parsed skip rule.
+@derive(Eq, Show)
+pub struct Rule {
+    /// The rule's text, recorded with each skipped folder.
+    pub text: str,
+    /// Path components to match from the root; empty for a name rule.
+    pub parts: Vec<str>,
+}
+
+pub fn parse_rules(text: str) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let parts: Vec<str> = []
+        if t.contains("/") {
+            for p in t.split("/") {
+                if !p.is_empty() { parts.push(p.clone()) }
+            }
+        }
+        rules.push(Rule { text: t.clone(), parts })
+    }
+    rules
+}
+
+/// The rule that skips `rel` (a path relative to the drive root, `/`-separated), if any.
+pub fn skip_rule(rules: [Rule], rel: str) -> Option<str> {
+    let parts = rel.split("/")
+    let name = parts[parts.len() - 1].clone()
+    for r in rules {
+        if r.parts.is_empty() {
+            if name == r.text { return .Some(r.text.clone()) }
+        } else if r.parts.len() == parts.len() {
+            let all = true
+            for i in 0..parts.len() {
+                if r.parts[i] != "*" && r.parts[i] != parts[i] { all = false }
+            }
+            if all { return .Some(r.text.clone()) }
+        }
+    }
+    .None
+}
+
+/// Reads the rules file, writing the defaults the first time so the person can edit them.
+pub fn load_rules(h: Home) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = h.rules()
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(path, DEFAULT_RULES)?
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+/// A drive label becomes a folder name on every disc, so keep it to safe characters.
+pub fn valid_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 32 { return false }
+    if label == "README.txt" || label == "INVENTORY.tsv" || label == "catalog.sqlite.gz" { return false }
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    !label.starts_with(".")
+}
+
+test "default rules skip system folders at the root and caches anywhere they belong" {
+    let rules = parse_rules(DEFAULT_RULES)
+    assert skip_rule(rules, "System") == .Some("/System")
+    assert skip_rule(rules, "Users/ann/Library/Caches") == .Some("/Users/*/Library/Caches")
+    assert skip_rule(rules, "Volumes/Old/.Spotlight-V100") == .Some(".Spotlight-V100")
+    assert skip_rule(rules, "$$Recycle.Bin") == .Some("$$Recycle.Bin")
+    assert skip_rule(rules, "pagefile.sys") == .Some("pagefile.sys")
+    // Anchored rules only match at their own depth.
+    assert skip_rule(rules, "Projects/System") is .None
+    assert skip_rule(rules, "Users/ann/Library/Preferences") is .None
+    assert skip_rule(rules, "Applications") is .None
+    assert skip_rule(rules, "Program Files") is .None
+}
+
+test "labels are safe folder names" {
+    assert valid_label("HDD-017")
+    assert !valid_label("my drive")
+    assert !valid_label("../x")
+    assert !valid_label(".hidden")
+    assert !valid_label("README.txt")
+}

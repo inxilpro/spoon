@@ -1,0 +1,16 @@
+/// Spoon: archives old hard drives to M-Disc Blu-rays on macOS, with a SQLite catalog of every
+/// file. A command-line tool (`spoon.main`) that drives drutil and hdiutil.
+Package {
+    name: "spoon"
+    version: "0.0.1"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "spoon.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

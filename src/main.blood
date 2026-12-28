@@ -1,0 +1,190 @@
+namespace spoon
+
+/// spoon: copy old drives to M-Disc Blu-rays, with a SQLite catalog of every file. Keep
+/// `version` here equal to `version` in package.blood; the release workflow checks both.
+@derive(cli.Command)
+@cli.Command(name: "spoon", version: "0.0.1", about: "Archive drives to verified Blu-ray discs, with a searchable catalog.")
+pub enum Cmd {
+    @cli.Command(help: "Check the burner, the disc in it, the tools, and free space.")
+    Doctor,
+    @cli.Command(help: "Copy a drive into staging and record every file in the catalog.")
+    Ingest {
+        @cli.Command(positional: true, help: "The drive's mount point, such as /Volumes/OldDisk")
+        source: str,
+        @cli.Command(short: "l", help: "A short name for the drive, such as HDD-017")
+        label: str,
+    },
+    @cli.Command(help: "Plan, burn and verify discs until everything queued is on verified discs.")
+    Burn {
+        @cli.Command(help: "Use the fake burner: real disc images and checks, but no drive. A dry run.")
+        fake: bool,
+        @cli.Command(help: "Disc size in GB: 100 (BD-R XL), 50 or 25", default: "100")
+        disc_gb: u64,
+        @cli.Command(help: "Disc size in bytes, overriding --disc-gb (for small test runs)")
+        disc_bytes: Option<u64>,
+        @cli.Command(help: "Also burn a last disc that is not full yet")
+        finish: bool,
+        @cli.Command(help: "Stop after this many discs (0: no limit)", default: "0")
+        max_discs: u64,
+    },
+    @cli.Command(help: "Show what is archived, queued, and waiting.")
+    Status,
+    @cli.Command(help: "Find files by name across every drive.")
+    Search {
+        @cli.Command(positional: true, help: "Words that start words in the path")
+        words: Vec<str>,
+        @cli.Command(short: "n", help: "Most results to show", default: "50")
+        limit: u64,
+    },
+    @cli.Command(help: "Print SHA-256 and BLAKE3 of files, with throughput.")
+    Hash {
+        @cli.Command(positional: true, help: "Files to hash")
+        files: Vec<str>,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd = try { cli.parse<Cmd>(std.os.args())? } catch {
+        u => { return cli.report(u) },
+    }
+    try {
+        provide { std.tasks.PoolTasks } { run(cmd)? }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("spoon: ${kind.message()}: $path")
+            1
+        },
+        ToolError { tool, detail } => {
+            std.sys.Stdio.eprintln("spoon: $tool failed: $detail")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("spoon: a text file (such as skip-rules.txt) is not valid UTF-8")
+            1
+        },
+        Stop { reason } => {
+            std.sys.Stdio.eprintln("spoon: $reason")
+            2
+        },
+        e => {
+            std.sys.Stdio.eprintln("spoon: catalog error: $e")
+            1
+        },
+    }
+}
+
+/// Ends a command early with a message for the person running it.
+@derive(Eq, Show)
+pub struct Stop {
+    pub reason: str,
+}
+
+pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, ToolError, Stop, sql.Error } {
+    match cmd {
+        .Doctor => {
+            let h = home_from_env()
+            std.sys.Fs.make_dir_all(h.root)?
+            doctor_report(h.root)?
+        },
+        .Ingest { source, label } => {
+            let h = home_from_env()
+            std.sys.Fs.make_dir_all(h.root)?
+            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+                prepare_catalog()?
+                let _ = ingest(h, source, label)?
+            }
+        },
+        .Burn { fake, disc_gb, disc_bytes, finish, max_discs } => {
+            let h = home_from_env()
+            let capacity = match disc_bytes {
+                .Some(b) => b,
+                .None => capacity_for(disc_gb)?,
+            }
+            let o = BurnOptions { capacity, finish, max_discs }
+            std.sys.Fs.make_dir_all(h.images())?
+            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+                prepare_catalog()?
+                let r = if fake {
+                    provide { Burner.Fake(h.fake_discs()), Operator.Live } { burn_loop(h, o)? }
+                } else {
+                    provide { Burner.Live, Operator.Live } { burn_loop(h, o)? }
+                }
+                say("verified: ${std.text.join(r.verified, " ")}")?
+                if !r.coasters.is_empty() { say("coasters: ${std.text.join(r.coasters, " ")}")? }
+                if !r.drives_done.is_empty() { say("drives fully archived: ${std.text.join(r.drives_done, " ")}")? }
+                let t = totals()?
+                if t.queued > 0 {
+                    say("${t.queued} files (${fmt_bytes(t.queued_bytes.to_u64())}) still queued: not enough for a full disc. Ingest another drive, or run burn --finish.")?
+                }
+            }
+        },
+        .Status => {
+            let h = home_from_env()
+            std.sys.Fs.make_dir_all(h.root)?
+            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+                prepare_catalog()?
+                status_report(h)?
+            }
+        },
+        .Search { words, limit } => {
+            let h = home_from_env()
+            std.sys.Fs.make_dir_all(h.root)?
+            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+                prepare_catalog()?
+                search_report(std.text.join(words, " "), limit)?
+            }
+        },
+        .Hash { files } => hash_cmd(files)?,
+    }
+}
+
+/// Bytes on a blank disc of the given nominal size.
+pub fn capacity_for(gb: u64) -> u64 fails { Stop } {
+    match gb {
+        100 => BD100_BYTES,
+        50 => 50_050_629_632,
+        25 => BD25_BYTES,
+        _ => fail Stop { reason: "--disc-gb must be 100, 50 or 25 (or give --disc-bytes)" },
+    }
+}
+
+/// Opens the catalog for a long run: schema up to date, and every commit flushed to disk.
+pub fn prepare_catalog() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    migrate()?
+}
+
+priv fn status_report(h: Home) needs { sql.Db, std.sys.Stdio, std.sys.Process } fails { sql.Error, std.sys.IoError, ToolError } {
+    let t = totals()?
+    say("catalog:  ${h.catalog()}")?
+    say("drives:   ${t.drives}   files: ${t.files}   unique contents: ${t.contents}")?
+    say("queued:   ${t.queued} contents, ${fmt_bytes(t.queued_bytes.to_u64())} waiting for a disc")?
+    say("archived: ${t.verified} contents on ${t.discs_verified} verified discs; ${t.coasters} coasters")?
+    for d in sql"SELECT id, label, source, state, files, bytes FROM drives ORDER BY label".query_as<DriveRow>()? {
+        say("  ${d.label}  ${d.state}  ${d.files} files  ${fmt_bytes(d.bytes.to_u64())}  from ${d.source}")?
+    }
+    say("staging:  ${fmt_bytes(free_space(h.root)?)} free at ${h.root}")?
+}
+
+priv fn search_report(words: str, limit: u64) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let hits = search(words, limit.to_i64())?
+    for hit in hits {
+        let where_ = if hit.discs.is_empty() { hit.state.clone() } else { "on ${hit.discs}" }
+        say("${hit.drive}/${hit.path}  ${fmt_bytes(hit.size.to_u64())}  $where_")?
+    }
+    if hits.is_empty() { say("no matches")? }
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn hash_cmd(files: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    for f in files {
+        let t0 = std.sys.Clock.now()
+        let d = hash_file(f)?
+        let ns = std.sys.Clock.now() - t0
+        say("${d.sha256}  ${d.blake3}  ${fmt_bytes(d.len)}  ${fmt_rate(d.len, ns)}  $f")?
+    }
+}
