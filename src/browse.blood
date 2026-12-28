@@ -162,6 +162,8 @@ pub fn where_text(state: str, discs: str) -> str {
     if state == "lost" { return "not archived: its staged copy changed" }
     if state == "verified" && !discs.is_empty() { return "on ${discs.replace(",", ", ")}" }
     if state == "queued" { return "waiting for a disc" }
+    // `packed` lasts until every part of the file (a split file has several) is verified.
+    if state == "packed" { return if discs.is_empty() { "planned for a disc" } else { "not yet fully on verified discs (${discs.replace(",", ", ")})" } }
     if !discs.is_empty() { return "$state, ${discs.replace(",", ", ")}" }
     state.clone()
 }
