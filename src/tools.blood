@@ -150,15 +150,23 @@ pub fn parse_attach_plist(xml: str) -> Mounted {
 }
 
 /// Available bytes on the volume, from `df -k PATH` (the 4th column of the last line).
-pub fn parse_df_avail(out: str) -> u64 {
+pub fn parse_df_avail(out: str) -> u64 { df_column(out, 3) * 1024 }
+
+/// Files and folders on the volume, from `df -k PATH` on macOS (the iused column).
+pub fn parse_df_items(out: str) -> u64 {
+    if !out.contains(" iused ") { return 0 }
+    df_column(out, 5)
+}
+
+priv fn df_column(out: str, i: u64) -> u64 {
     let lines = out.trim().lines()
     if lines.len() < 2 { return 0 }
     let cols: Vec<str> = []
     for w in lines[lines.len() - 1].split(" ") {
         if !w.is_empty() { cols.push(w.clone()) }
     }
-    if cols.len() < 4 { return 0 }
-    (std.num.parse_u64(cols[3]) ?? 0) * 1024
+    if cols.len() <= i { return 0 }
+    std.num.parse_u64(cols[i]) ?? 0
 }
 
 /// Parses `hdiutil burn -list` into one device line per drive. "no CD/DVD drives present" is none.
@@ -259,6 +267,10 @@ test "diskutil info gives the volume's identity" {
 test "df avail and burn list" {
     let df = "Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n/dev/disk3s5   416000000 221000000 170917208    57% 1.8M 1.7G    0%   /System/Volumes/Data\n"
     assert parse_df_avail(df) == 170917208 * 1024
+    assert parse_df_items(df) == 0
+    let hfs = "Filesystem 1024-blocks    Used Available Capacity iused      ifree %iused  Mounted on\n/dev/disk6     3145728 1811344   1334384    58%   60627 4294906652    0%   /Volumes/Old Disk\n"
+    assert parse_df_items(hfs) == 60627
+    assert parse_df_avail(hfs) == 1334384 * 1024
     assert parse_burn_list("hdiutil: burn: no CD/DVD drives present\n").len() == 0
     let one = parse_burn_list("ASUS BW-16D1X-U via USB (DRDeviceSupportLevelUnsupported)\n")
     assert one.len() == 1

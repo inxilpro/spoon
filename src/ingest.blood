@@ -62,7 +62,9 @@ priv fn unique_store(mut taken: Set<str>, want: str) -> str {
 /// Lists every file under `root` that the rules keep. Folders the rules skip, links, empty
 /// folders and anything unreadable are returned as skips with their sizes, so the catalog can
 /// show them. On a Mac, a file's resource fork is listed as a sidecar file next to it.
-pub fn scan(root: str, all_rules: [Rule]) -> Scan needs { std.sys.Fs } {
+///
+/// `meter` counts the files and folders looked at, against the drive's count of them when known.
+pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let rules = rules_for(all_rules, root)
     let out = Scan { files: [], skipped: [], bytes: 0 }
     let taken: Set<str> = Set.new()
@@ -71,6 +73,8 @@ pub fn scan(root: str, all_rules: [Rule]) -> Scan needs { std.sys.Fs } {
     while (try dirs.pop()).ok() is .Some(next) {
         let (rel, store) = next
         let abs = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+        meter.detail = "${out.files.len()} files, ${fmt_bytes(out.bytes)}  ${if rel.is_empty() { "/" } else { rel.clone() }}"
+        meter.tick()
         let listed = try std.sys.Fs.list(abs)
         let entries = match move listed {
             .Ok(es) => es,
@@ -85,6 +89,7 @@ pub fn scan(root: str, all_rules: [Rule]) -> Scan needs { std.sys.Fs } {
         }
         entries.sort_by { a, b => a.name.cmp(b.name) }
         for e in entries {
+            meter.add(1)
             let child = join_rel(rel, e.name)
             let child_abs = std.path.join(root, child)
             if e.kind == std.sys.FileKind.Symlink {
@@ -97,7 +102,7 @@ pub fn scan(root: str, all_rules: [Rule]) -> Scan needs { std.sys.Fs } {
                 continue
             }
             if skip_rule(rules, child) is .Some(rule) {
-                let (files, bytes) = if e.kind == std.sys.FileKind.Dir { measure(child_abs) } else { (1u64, size_of(try std.sys.Fs.stat(child_abs))) }
+                let (files, bytes) = if e.kind == std.sys.FileKind.Dir { measure(child_abs, mut meter) } else { (1u64, size_of(try std.sys.Fs.stat(child_abs))) }
                 out.skipped.push(Skip { rel: child, kind: .Rule, reason: "rule $rule", files, bytes })
                 continue
             }
@@ -141,7 +146,7 @@ priv fn size_of(st: Result<std.sys.Stat, std.sys.IoError>) -> u64 {
 }
 
 /// File count and bytes under a folder the rules skip.
-priv fn measure(root: str) -> (u64, u64) needs { std.sys.Fs } {
+priv fn measure(root: str, mut meter: Progress) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let files: u64 = 0
     let bytes: u64 = 0
     let dirs: Vec<str> = [root.clone()]
@@ -149,6 +154,7 @@ priv fn measure(root: str) -> (u64, u64) needs { std.sys.Fs } {
         let listed = try std.sys.Fs.list(dir)
         let .Ok(entries) = listed else { continue }
         for e in entries {
+            meter.add(1)
             let p = std.path.join(dir, e.name)
             match e.kind {
                 .Dir => dirs.push(p),
@@ -294,8 +300,12 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
         fail Stop { reason: "the volume at $source (UUID ${vol.volume_uuid}) is not the one $label was started from (UUID $was). Use a new label for a different drive." }
     }
     start_pass(drive.id)?
-    say_err("scanning $source …")
-    let sc = scan(source, rules)
+    // Scanning takes time per file and folder, and the volume knows how many it has (0 when it
+    // does not say), so the scan gets a bar and time left.
+    let expect = (try items_on(source)).ok() ?? 0
+    let meter = Progress.start("scan $label", expect, false)
+    let sc = scan(source, rules, mut meter)
+    meter.finish("looked at ${meter.done} files and folders")
     let skipped_bytes: u64 = 0
     for s in sc.skipped { skipped_bytes += s.bytes }
     say_err("$label: ${sc.files.len()} files, ${fmt_bytes(sc.bytes)} to copy; ${sc.skipped.len()} items left out or noted (${fmt_bytes(skipped_bytes)})")

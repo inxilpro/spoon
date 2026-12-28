@@ -75,7 +75,12 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
             let tt = a.ov.totals
             v.text("sum", "${count(tt.drives, "drive")} · ${count(tt.files, "file")} · ${count(tt.discs_verified, "verified disc")}", lk.muted)
             v.space()
-            ui.kit.switch_compact(mut v, "practice", "Practice mode", a.practice, Msg.Practice, .Dark)
+            if a.running.is_empty() {
+                ui.kit.switch_compact(mut v, "practice", "Practice mode", a.practice, Msg.Practice, .Dark)
+            } else {
+                // A job runs against one catalog and burner, so the mode cannot change under it.
+                v.text("practice", "Practice mode: ${if a.practice { "on" } else { "off" }} (locked while Spoon works)", lk.muted)
+            }
         }
         if a.practice {
             v.col("practice-note", ui.Box { style: lk.warn }) { mut v =>
@@ -124,12 +129,16 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("jt", a.running, lk.heading)
             }
             let p = progress_parts(a.line)
+            let took = if a.step_ns != 0 && a.now_ns > a.step_ns { " · ${fmt_duration(a.now_ns - a.step_ns)}" } else { "" }
             if p.fraction >= 0.0 {
-                v.text("pl", "${p.label} · ${(p.fraction * 100.0).to_u64()}%", lk.body)
+                v.text("pl", "${p.label} · ${(p.fraction * 100.0).to_u64()}%$took", lk.body)
                 ui.kit.progress_bar(mut v, "bar", p.fraction, 0.0, .Dark)
                 v.text("pd", p.detail, lk.mono)
             } else if !a.line.is_empty() {
-                v.text("pl", a.line, lk.body)
+                v.text("pl", "${a.line}$took", lk.body)
+            } else if a.prompt.is_empty() {
+                // Between progress lines: how long since the last step finished (listed below).
+                v.text("pl", "Working$took", lk.body)
             }
             draw_log(a, mut v, lk, 8)
         }

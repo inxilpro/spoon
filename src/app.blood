@@ -18,6 +18,11 @@ pub struct App {
     pub running: str = ""
     pub line: str = ""
     pub log: Vec<str> = []
+    /// The job's current step (the progress label, else its last log line), since when, and the
+    /// time of the last poll, so the window can say how long a step has taken.
+    pub step: str = ""
+    pub step_ns: u64 = 0
+    pub now_ns: u64 = 0
     pub prompt: str = ""
     pub outcome: str = ""
     pub failed: bool = false
@@ -85,6 +90,12 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
     match move m {
         .Poll => {
             let done = a.poll(board)
+            a.now_ns = std.sys.Clock.now()
+            let step = current_step(a.line, a.log)
+            if step != a.step {
+                a.step = step
+                a.step_ns = a.now_ns
+            }
             // Counting a big catalog takes a moment, so a running job refreshes it every 10 s.
             if done || (!a.running.is_empty() && a.polls % 40 == 0) {
                 a.reload()
@@ -213,6 +224,12 @@ priv fn App.poll(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>) -> b
     a.jobs_seen = done
     if a.running.is_empty() { a.confirm_quit = false }
     done != seen
+}
+
+/// The progress line's label, or the job's last log line between progress lines.
+priv fn current_step(line: str, log: [str]) -> str {
+    if !line.is_empty() { return progress_parts(line).label }
+    if log.is_empty() { "" } else { log[log.len() - 1].clone() }
 }
 
 /// Reads the catalog: the overview, and the folder being browsed. Keeps what it had if the

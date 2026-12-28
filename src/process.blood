@@ -31,6 +31,11 @@ pub fn free_space(path: str) -> u64 needs { std.sys.Process } fails { ToolError 
     parse_df_avail(run_ok("/bin/df", ["-k", path.clone()])?)
 }
 
+/// Files and folders on the volume holding `path`, or 0 when its file system does not say.
+pub fn items_on(path: str) -> u64 needs { std.sys.Process } fails { ToolError } {
+    parse_df_items(run_ok("/bin/df", ["-k", path.clone()])?)
+}
+
 /// Prints what the archiver can see: tools, burner, disc, and free space at `home`.
 pub fn doctor_report(home: str) needs { std.sys.Process, std.sys.Stdio } fails { ToolError, std.sys.IoError } {
     let drut = run_tool("/usr/bin/drutil", ["status"])?
