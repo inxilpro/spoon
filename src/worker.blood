@@ -112,8 +112,8 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
             let summary = match w.job {
                 .Ingest { source, label } => {
                     let rep = ingest(h, source, label)?
-                    let copied = "$label: ${rep.copied} files copied (${fmt_bytes(rep.bytes)}), ${rep.duplicates} duplicates"
-                    let unread = if rep.failed == 0 { "" } else { " ${rep.failed} files could not be read, so $label waits: plug it in and archive it again to retry them, or archive it without them." }
+                    let copied = "$label: ${count(rep.copied.to_i64(), "file")} copied (${fmt_bytes(rep.bytes)}), ${count(rep.duplicates.to_i64(), "duplicate")}"
+                    let unread = if rep.failed == 0 { "" } else { " ${count(rep.failed.to_i64(), "item")} could not be read, so $label waits: plug it in and archive it again to retry them, or archive it without them." }
                     let b = burn_discs(h, false, w.practice)?
                     "$copied.$unread $b"
                 },
