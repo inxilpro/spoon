@@ -1,0 +1,90 @@
+namespace spoon
+
+/// Check a mounted disc without ever settling a burn, releasing staging or changing
+/// verification state. A portable catalog describes its own disc as planned.
+pub fn check_existing(h: Home, requested: str) -> str needs { sql.Db, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+    let lock = take_lock(h, "burn")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let label = requested.clone()
+    if label.is_empty() {
+        for e in std.sys.Fs.list("/Volumes")? {
+            if e.name.starts_with("DISC-") && std.sys.Fs.exists("/Volumes/${e.name}/INVENTORY.tsv")? {
+                if !label.is_empty() { fail Stop { reason: "Several Spoon discs are mounted. Eject all but the one you want to check." } }
+                label = e.name.clone()
+            }
+        }
+        if label.is_empty() { fail Stop { reason: "Insert a Spoon disc and wait for it to appear in Finder, then verify again." } }
+    }
+    if !valid_label(label) || !label.starts_with("DISC-") { fail Stop { reason: "Use a disc label such as DISC-0001." } }
+    let mount = "/Volumes/$label"
+    while !std.sys.Fs.exists(mount)? { Operator.wait_for("Insert $label and wait for it to appear in Finder.")? }
+    let id = sql"SELECT COALESCE((SELECT id FROM discs WHERE label = $label AND state = 'verified'), 0)".scalar<i64>()?
+    let meta = if id == 0 { "" } else { disc_meta(id)? }
+    let n = try { check_mounted(label, mount, meta)? } catch {
+        e => {
+            if id != 0 { log_event("check-failed", label)? }
+            fail e
+        },
+    }
+    if id != 0 { log_event("checked", label)? }
+    let source = if meta.is_empty() { "the disc's own catalog and inventory only (no independent local record)" } else { "the local record and the disc's catalog and inventory" }
+    "$label: verified $n files or parts against $source."
+}
+
+priv fn discard_snapshot(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn check_mounted(label: str, mount: str, meta: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+    say_err("Checking $label's catalog and inventory")
+    let readme = std.sys.Fs.read_text("$mount/README.txt")?
+    if !readme.starts_with("$label ") { fail Stop { reason: "This disc's README does not identify $label." } }
+    // Unpack in a private directory, never next to the read-only disc or over the live catalog.
+    let dir = run_ok("/usr/bin/mktemp", ["-d"])?.trim().clone()
+    defer discard_snapshot(dir)
+    let file = "$dir/catalog.sqlite"
+    let data = try std.compress.gzip.decompress(std.sys.Fs.read("$mount/catalog.sqlite.gz")?, 16u64 << 30)
+    let .Ok(bytes) = move data else { fail Stop { reason: "$label: the catalog could not be decompressed." } }
+    std.sys.Fs.write(file, bytes)?
+    // SQLite creates WAL sidecars even for integrity_check on these snapshots.
+    let check = run_ok("/usr/bin/sqlite3", [file.clone(), "PRAGMA integrity_check"])?
+    if check.trim() != "ok" { fail Stop { reason: "$label: the catalog failed SQLite's integrity check." } }
+    let pieces = provide { sql.sqlite.Open(file, .{}) } {
+        let did = sql"SELECT id FROM discs WHERE label = $label".scalar<i64>()?
+        pieces_of(did)?
+    }
+    check_inventory(std.sys.Fs.read_text("$mount/INVENTORY.tsv")?, pieces)?
+    let problems = verify_disc("verify $label", mount, pieces, meta)
+    if !problems.is_empty() {
+        for p in problems { say_err(p) }
+        fail Stop { reason: "$label: ${problems.len()} problems. First: ${problems[0]}" }
+    }
+    pieces.len()
+}
+
+/// Rows for duplicate originals share a piece. Check the complete set in both directions.
+priv fn check_inventory(text: str, pieces: [PieceRow]) fails { Stop } {
+    let bad = Stop { reason: "INVENTORY.tsv is incomplete or disagrees with the disc catalog." }
+    if pieces.is_empty() || !text.starts_with(INVENTORY_HEADER) { fail bad }
+    let expected: Map<str, u64> = Map.new()
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        for name in p.disc_path.split("/") {
+            if name.is_empty() || name == "." || name == ".." || name.contains("\u{0}") { fail bad }
+        }
+        if p.length < 0 || p.content_size < 0 { fail bad }
+        expected.insert(tsv(p.disc_path), i)
+    }
+    let seen: Set<u64> = Set.new()
+    for line in text[INVENTORY_HEADER.len()..].lines() {
+        let c = line.split("\t")
+        if c.len() != 11 { fail bad }
+        let .Some(i) = expected.lookup(c[0]) else { fail bad }
+        let p = pieces[i]
+        let part = if p.part == 0 { "-" } else { "${p.part}/${p.parts}" }
+        let sha = if p.part == 0 { p.content_sha256.clone() } else { p.sha256.clone() }
+        if c[1] != part || c[2] != "${p.length}" || c[3] != sha || c[4] != "${p.content_size}" || c[5] != p.content_sha256 || c[6] != p.content_blake3 { fail bad }
+        let _ = seen.insert(i)
+    }
+    if seen.len() != pieces.len() { fail bad }
+}

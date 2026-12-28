@@ -580,3 +580,44 @@ test "the part of a split file still waiting for a disc counts as queued" {
         assert search("tape", 5)?[0].state == "packed"
     }
 }
+
+test "a disc that is built but not burned goes back in the queue, and its split file still rejoins" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(20_000, 0)
+        for i in 0..big.len() { big[i] = (i * 13 % 251).to_u8() }
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-002")?
+        let cap = FIXED_RESERVE + 8192 + PER_FILE_COST + PER_FILE_INVENTORY + BLOCK
+        // Burning everything, stopped after one disc: DISC-0002 is built and waits for a blank.
+        let r = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 1 })?
+        assert r.verified == ["DISC-0001"]
+        assert disc_states()? == "DISC-0001=verified DISC-0002=built"
+        let image = sql"SELECT image_path FROM discs WHERE label = 'DISC-0002'".scalar<str>()?
+        assert std.sys.Fs.exists(image)?
+        // Only a disc that is not burned can go back.
+        let burned: Option<u64> = try requeue_disc("DISC-0001")
+        assert burned.is_none()
+        let unknown: Option<u64> = try requeue_disc("DISC-0009")
+        assert unknown.is_none()
+        assert requeue_disc("DISC-0002")? == 8192
+        assert disc_states()? == "DISC-0001=verified"
+        assert !std.sys.Fs.exists(image)?
+        // The staged copy stays, and everything not on DISC-0001 is queued again.
+        assert std.sys.Fs.exists("/home/staging/HDD-002/Video/tape.dv")?
+        assert totals()?.queued_bytes == 20_000 - 8192
+        // Full discs only: one more fills, the last part waits.
+        let r2 = burn_loop(h, BurnOptions { capacity: cap, finish: false, max_discs: 0 })?
+        assert r2.verified == ["DISC-0002"]
+        assert totals()?.queued_bytes == 20_000 - 2 * 8192
+        let r3 = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 0 })?
+        assert r3.drives_done == ["HDD-002"]
+        let parts = sql"SELECT p.part AS part, d.label AS label, p.disc_path AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE d.state = 'verified' ORDER BY p.part, d.id".query_as<PartRow>()?
+        let joined: Vec<u8> = []
+        for p in parts { for b in std.sys.Fs.read("/sim-drive/${p.label}/${p.disc_path}")? { joined.push(b) } }
+        assert parts.len() == 3
+        assert joined == big
+    }
+}

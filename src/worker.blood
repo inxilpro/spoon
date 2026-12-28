@@ -59,8 +59,12 @@ pub enum Job {
     Burn { finish: bool },
     /// Check the burner, the disc in it, the tools and free space.
     Doctor,
+    CheckDisc { label: str },
+    Restore { drive: str, path: str, dest: str },
     /// Archive a drive without the files spoon could not read.
     Accept { label: str },
+    /// Put a disc that is not burned yet back in the queue.
+    Requeue { label: str },
 }
 
 /// Practice mode keeps its own catalog, staging and images beside the real ones and burns
@@ -75,7 +79,10 @@ pub fn Work.title(w: Work) -> str {
         .Ingest { source, label, .. } => "Copying $label from $source",
         .Burn { finish } => if finish { "Burning the queued files" } else { "Burning full discs" },
         .Doctor => "Checking the burner",
+        .CheckDisc { label } => if label.is_empty() { "Checking the mounted disc" } else { "Checking $label" },
+        .Restore { drive, path, .. } => "Restoring $drive/$path",
         .Accept { label } => "Archiving $label without the files it could not read",
+        .Requeue { label } => "Putting $label back in the queue",
     }
     if w.practice { "$t (practice)" } else { t }
 }
@@ -178,6 +185,12 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
                     "$copied.$left$unread $b"
                 },
                 .Burn { finish } => burn_discs(h, finish, w.practice)?,
+                .CheckDisc { label } => check_existing(h, label)?,
+                .Restore { drive, path, dest } => {
+                    let lock = take_lock(h, "burn")?
+                    defer std.sys.Fs.Lock.release(move lock)
+                    restore_files(drive, path, dest)?
+                },
                 .Doctor => {
                     doctor_report(h.root)?
                     "Check finished."
@@ -190,6 +203,14 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
                     }
                     let b = burn_discs(h, false, w.practice)?
                     "$label will be archived without the $n files or folders Spoon could not read. $b"
+                },
+                .Requeue { label } => {
+                    let bytes = {
+                        let lock = take_lock(h, "burn")?
+                        defer std.sys.Fs.Lock.release(move lock)
+                        requeue_disc(label)?
+                    }
+                    "$label is undone and its image deleted. Its ${fmt_bytes(bytes)} of files are back in the queue and wait for a full disc."
                 },
             }
             say_err(summary)

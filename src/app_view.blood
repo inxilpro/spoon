@@ -223,7 +223,9 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 if a.pausing {
                     v.text("pause", "Pausing at the next safe point…", lk.muted)
                 } else {
-                    let note = if archiving {
+                    let note = if a.running.starts_with("Restoring") {
+                        "Stops this restore. Start a new restore to try again."
+                    } else if archiving {
                         "Stops within seconds. Files copied so far are kept; archive the drive again to go on."
                     } else {
                         "Stops before the next disc is burned. Burn again to pick up where it stopped."
@@ -519,6 +521,10 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
         if !a.ov.pending.is_empty() {
             v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", lk.body)
             ui.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), .Dark, Msg.Burn(false))
+            if a.ov.pending_state == "planned" || a.ov.pending_state == "built" {
+                v.text("undo-n", "Not burned yet. Putting it back deletes its image and keeps its files in the queue until there is a full disc's worth; nothing is copied again.", lk.muted)
+                ui.kit.button(mut v, "undo", "Put ${a.ov.pending} back in the queue", secondary(busy), .Dark, Msg.Requeue(a.ov.pending.clone()))
+            }
         } else if queued == 0 {
             v.text("empty", "Nothing is waiting for a disc.", lk.muted)
         } else {
@@ -528,12 +534,17 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                 if full {
                     ui.kit.button(mut v, "burn", "Burn full discs", primary(busy), .Dark, Msg.Burn(false))
                 } else {
-                    v.text("wait", "Spoon waits for a full disc. Archive another drive, or burn what is here now.", lk.muted)
+                    v.text("wait", "Spoon waits for a full disc. Archive another drive, or burn everything queued now on a disc that is not full.", lk.muted)
                 }
             }
-            ui.kit.button(mut v, "finish", "Burn a disc now", secondary(busy), .Dark, Msg.Burn(true))
+            // With a full disc queued, burning everything now would also plan a last disc
+            // that is not full; that is only offered once less than a disc is left.
+            if !full { ui.kit.button(mut v, "finish", "Burn everything queued now", secondary(busy), .Dark, Msg.Burn(true)) }
         }
-        ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy), .Dark, Msg.Doctor)
+        v.row("tools", ui.Box { gap: 10.0 }) { mut v =>
+            ui.kit.button(mut v, "verify", "Verify existing disc", secondary(busy), .Dark, Msg.CheckDisc(""))
+            ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy), .Dark, Msg.Doctor)
+        }
     }
 }
 
@@ -549,13 +560,20 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("u", fmt_bytes(d.used.to_u64()), lk.muted)
                 v.text("a", short_time(d.at), lk.muted)
                 if d.state == "verified" {
+                    if !d.recheck.is_empty() { v.text("check", d.recheck, if d.recheck.starts_with("Check failed") { lk.bad } else { lk.good }) }
                     v.space()
+                    ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() }, .Dark, Msg.CheckDisc(d.label.clone()))
                     print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
                 }
             }
             if d.state == "coaster" && !d.note.is_empty() { v.text("n-${d.label}", d.note, lk.mono) }
         }
     }
+}
+
+priv fn restore_button(a: App, mut v: ui.View<Msg>, title: str, drive: str, path: str) {
+    let style = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() }
+    ui.kit.button(mut v, "restore", title, style, .Dark, Msg.Restore(drive.clone(), path.clone()))
 }
 
 priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
@@ -583,6 +601,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                         let when = if h.mtime_ns == 0 { "" } else { " · modified ${day_text(h.mtime_ns)}" }
                         v.text("w", "${fmt_bytes(h.size.to_u64())}$when · ${where_text(h.state, h.discs)}", lk.muted)
                     }
+                    if h.state == "verified" { restore_button(a, mut v, "Restore…", h.drive, h.path) }
                 }
                 v.on_click(Msg.OpenHit(i))
             }
@@ -641,6 +660,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.on_click(Msg.Crumb(depth))
         }
         v.space()
+        restore_button(a, mut v, if a.folder.is_empty() { "Restore drive…" } else { "Restore folder…" }, a.drive_label, a.folder)
         print_button(a, mut v, "print", Msg.PrintLabel(a.drive_label.clone()))
     }
     let l = a.listing
@@ -694,6 +714,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("n", f.name, lk.body)
                 v.space()
                 v.text("s", "${fmt_bytes(f.size.to_u64())} · ${where_text(f.state, f.discs)}", lk.muted)
+                if f.state == "verified" { restore_button(a, mut v, "Restore…", a.drive_label, "${a.folder}${f.name}") }
             }
         }
         for s in l.skipped {

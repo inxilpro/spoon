@@ -16,6 +16,7 @@ pub extern service Native {
     pub fn label_png(fields: [u8], length_mm: i32, path: [u8]) -> i32 = "spoon_label_png"
     /// The spoon:// link opened since the last call (see `take_link`).
     pub fn take_link(mut out: [u8]) -> i32 = "spoon_take_link"
+    pub fn restore_folder(mut out: [u8]) -> i32 = "spoon_restore_folder"
 }
 
 /// Everything the window shows.
@@ -127,7 +128,11 @@ pub enum Msg {
     Start,
     Burn(bool),
     Doctor,
+    CheckDisc(str),
+    Restore(str, str),
     Accept(str),
+    /// Put a disc that is not burned yet back in the queue.
+    Requeue(str),
     Continue,
     StopRun,
     Pause,
@@ -292,7 +297,18 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
         },
         .Burn(finish) => a.start(board, Job.Burn { finish }),
         .Doctor => a.start(board, Job.Doctor),
+        .CheckDisc(label) => a.start(board, Job.CheckDisc { label }),
+        .Restore(drive, path) => {
+            if !a.running.is_empty() { return }
+            let buf = std.bytes.Bytes.zeroed(4096)
+            let n = Native.restore_folder(mut buf.slice_mut(0, 4096))
+            if n <= 0 { return }
+            let dest = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+            a.tab = 0
+            a.start(board, Job.Restore { drive, path, dest })
+        },
         .Accept(label) => a.start(board, Job.Accept { label }),
+        .Requeue(label) => a.start(board, Job.Requeue { label }),
         .Continue => answer(board, .Continue),
         .StopRun => answer(board, .Stop),
         .Pause => {

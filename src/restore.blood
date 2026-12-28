@@ -1,0 +1,335 @@
+namespace spoon
+
+/// Check each component before joining; neither catalog paths nor the selection
+/// may change the root. A trailing slash belongs only to a folder selection.
+priv fn restore_relative(path: str) fails { Stop } {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || path.contains("//") || path.contains("\x00") {
+        fail Stop { reason: "Unsafe restore path: $path" }
+    }
+    for name in path.split("/") {
+        if name == "." || name == ".." { fail Stop { reason: "Unsafe restore path: $path" } }
+    }
+}
+
+/// Fs.stat is lstat. Check from the top down so even an intermediate link
+/// (including one on a substituted disc) is never used as a directory.
+priv fn restore_dir(path: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    if !path.starts_with("/") { fail Stop { reason: "Choose an absolute restore destination." } }
+    let here = ""
+    for name in path.split("/") {
+        if name.is_empty() { continue }
+        restore_relative(name)?
+        here.push("/$name")
+        if std.sys.Fs.stat(here)?.kind != std.sys.FileKind.Dir {
+            fail Stop { reason: "$here is not a directory or is a symbolic link." }
+        }
+    }
+}
+
+/// Exclusive creation lets the destination itself decide which names collide
+/// (case and Unicode normalization vary by volume). Never adopt an existing name.
+priv fn reserve_restore(parent: str, name: str, directory: bool) -> (str, Option<std.sys.FileId>) needs { std.sys.Fs, Operator } fails { Stop, std.sys.IoError } {
+    let n: u64 = 1
+    loop {
+        Operator.check_pause()?
+        restore_dir(parent)?
+        let leaf = if n == 1 { name.clone() } else { "$name~case$n" }
+        let path = std.path.join(parent, leaf)
+        let id: Option<std.sys.FileId> = .None
+        let made = try {
+            if directory {
+                std.sys.Fs.create_dir_mode(path, 448)?
+            } else {
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+                defer std.sys.Fs.close_quiet(move fd)
+                id = std.sys.Fs.stat_fd(fd)?.file_id()
+            }
+        }
+        if made is .Err(e) {
+            if e.kind != std.sys.IoKind.Exists { fail e }
+            n += 1
+            continue
+        }
+        return (path, id)
+    }
+}
+
+priv fn reserve_original(root: str, path: str, mut dirs: Map<str, str>) -> (str, Option<std.sys.FileId>) needs { std.sys.Fs, Operator } fails { Stop, std.sys.IoError } {
+    restore_relative(path)?
+    let parent = root.clone()
+    let rel = ""
+    for name in path.split("/") {
+        if !rel.is_empty() { rel.push("/") }
+        rel.push(name)
+        if rel == path { return reserve_restore(parent, name, false)? }
+        if dirs.lookup(rel) is .Some(existing) {
+            parent = existing.clone()
+        } else {
+            parent = reserve_restore(parent, name, true)?.0
+            let _ = dirs.insert(rel.clone(), parent.clone())
+        }
+    }
+    fail Stop { reason: "Missing file name: $path" }
+}
+
+@derive(sql.Row)
+priv struct RestoreRow {
+    id: i64, path: str, mtime_ns: i64, content_id: i64, size: i64, sha256: str,
+    label: str, disc_path: str, offset: i64, length: i64, piece_sha: str,
+}
+
+priv struct RestoreTarget {
+    path: str, id: std.sys.FileId, mtime_ns: i64, size: u64, sha256: str, first: u64,
+}
+
+priv struct RestorePiece {
+    target: u64, label: str, disc_path: str, offset: u64, length: u64, sha256: str,
+}
+
+/// Page by original files, not joined rows: even a split file at the end
+/// of a page comes with all its ranges. Coasters never participate.
+priv fn restore_page(did: i64, path: str, folder: i64, after: i64) -> Vec<RestoreRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+WITH selected AS (
+  SELECT id, path, mtime_ns, content_id, size FROM files
+  WHERE drive_id = $did AND id > $after AND
+    (path = $path OR ($folder = 1 AND substr(path, 1, length($path)) = $path))
+  ORDER BY id LIMIT $PAGE_ROWS
+)
+SELECT f.id, f.path, f.mtime_ns, f.content_id, f.size, COALESCE(c.sha256, '') AS sha256,
+  COALESCE(d.label, '') AS label, COALESCE(p.disc_path, '') AS disc_path,
+  COALESCE(p.offset, 0) AS offset, COALESCE(p.length, 0) AS length,
+  CASE WHEN p.part = 0 THEN c.sha256 ELSE COALESCE(p.sha256, '') END AS piece_sha
+FROM selected f
+LEFT JOIN contents c ON c.id = f.content_id AND c.state = 'verified' AND c.size = f.size
+LEFT JOIN pieces p ON p.content_id = c.id AND p.verified = 1
+  AND p.disc_id IN (SELECT id FROM discs WHERE state = 'verified')
+LEFT JOIN discs d ON d.id = p.disc_id
+ORDER BY f.id, p.offset
+""".query_as<RestoreRow>()?
+}
+
+/// A part can be cut again without changing its part number. Only offsets
+/// determine the layout; never accept a hole (even a hole full of zeros).
+priv fn restore_complete(rows: [RestoreRow]) -> bool fails { Stop } {
+    let at: i64 = 0
+    for r in rows {
+        if r.label.is_empty() { return false }
+        if !r.label.starts_with("DISC-") || r.label.len() < 9 { fail Stop { reason: "Invalid disc label: ${r.label}" } }
+        for i in 5..r.label.len() {
+            let b = r.label.byte(i)
+            if b < '0' || b > '9' { fail Stop { reason: "Invalid disc label: ${r.label}" } }
+        }
+        restore_relative(r.disc_path)?
+        if r.offset != at || r.length < 0 || r.length > r.size - at || r.piece_sha.is_empty() { return false }
+        at += r.length
+    }
+    at == rows[0].size
+}
+
+/// Copy and check one range, or read a finished file back without copying.
+/// Positional writes let the operator load each disc just once, in disc order.
+priv fn restore_stream(src: str, target: RestoreTarget, offset: u64, length: u64, sha: str, mut p: Progress, mut buf: std.bytes.Bytes) needs { std.sys.Fs, Operator, std.sys.Clock, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    restore_dir(std.path.parent(src) ?? "/")?
+    let input = std.sys.Fs.open(src, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let st = std.sys.Fs.stat_fd(input)?
+    if st.kind != std.sys.FileKind.File || st.len != length { fail Stop { reason: "Not a regular file of the expected size: $src" } }
+    p.detail = src.clone()
+    if src == target.path {
+        if st.file_id() != .Some(target.id) { fail Stop { reason: "Restore file replaced: $src" } }
+        restore_bytes(input, input, false, offset, length, sha, mut p, mut buf)?
+        std.sys.Fs.set_times_fd(input, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: target.mtime_ns } })?
+    } else {
+        restore_dir(std.path.parent(target.path) ?? "/")?
+        let output = std.sys.Fs.open(target.path, std.sys.OpenHow.WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move output)
+        if std.sys.Fs.stat_fd(output)?.file_id() != .Some(target.id) { fail Stop { reason: "Restore file replaced: ${target.path}" } }
+        restore_bytes(input, output, true, offset, length, sha, mut p, mut buf)?
+    }
+}
+
+priv fn restore_bytes(input: std.os.Fd, output: std.os.Fd, copying: bool, offset: u64, length: u64, sha: str, mut p: Progress, mut buf: std.bytes.Bytes) needs { std.sys.Fs, Operator, std.sys.Clock, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < length {
+        Operator.check_pause()?
+        buf.clear()
+        let n = std.sys.Fs.read_at(input, at, std.num.min(COPY_CHUNK, length - at), mut buf)?
+        if n == 0 { fail Stop { reason: "${p.detail} ended early." } }
+        hash.update(buf.view_of())
+        if copying { let _ = std.sys.Fs.write_at(output, offset + at, buf.view_of())? }
+        at += n
+        p.add(n)
+    }
+    if std.enc.hex_32(hash.finish()) != sha { fail Stop { reason: "SHA-256 mismatch: ${p.detail}. Restore incomplete." } }
+}
+
+/// Restore under a fresh private directory. A stopped run leaves its partial
+/// tree for inspection; another run always creates a different one.
+pub fn restore_files(drive: str, path: str, dest: str) -> str needs { sql.Db, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+    let .Some(d) = find_drive(drive)? else { fail Stop { reason: "No drive is labelled $drive." } }
+    let did = d.id
+    let folder: i64 = if path.is_empty() || path.ends_with("/") { 1 } else { 0 }
+    if !path.is_empty() {
+        if folder == 1 { restore_relative(path[..path.len() - 1])? } else { restore_relative(path)? }
+    }
+    let root = reserve_restore(dest, "Spoon Restore", true)?.0
+    say_err("Restoring to $root. If stopped, this folder is incomplete.")
+    let plan = Progress.start("plan restore", 0, false)
+    let dirs: Map<str, str> = Map.new()
+    let firsts: Map<i64, u64> = Map.new()
+    let targets: Vec<RestoreTarget> = []
+    let pieces: Vec<RestorePiece> = []
+    let total: u64 = 0
+    let omitted: u64 = 0
+    let renamed: u64 = 0
+    let after: i64 = 0
+    loop {
+        Operator.check_pause()?
+        let page = restore_page(did, path, folder, after)?
+        if page.is_empty() { break }
+        let i: u64 = 0
+        while i < page.len() {
+            let r = page[i]
+            after = r.id
+            let start = i
+            while i < page.len() && page[i].id == after { i += 1 }
+            plan.detail = r.path.clone()
+            plan.add(1)
+            if !restore_complete(page[start..i])? {
+                omitted += 1
+                say_err("Not fully verified; omitted ${r.path}")
+                continue
+            }
+            let (out, identity) = reserve_original(root, r.path, mut dirs)?
+            let .Some(id) = identity else { fail Stop { reason: "Cannot identify the new file: $out" } }
+            if out != std.path.join(root, r.path) {
+                renamed += 1
+                say_err("Name collision: ${r.path} restored as $out")
+            }
+            let first = firsts.lookup(r.content_id) ?? targets.len()
+            if first == targets.len() {
+                let _ = firsts.insert(r.content_id, first)
+                for part in page[start..i] {
+                    pieces.push(RestorePiece { target: first, label: part.label.clone(), disc_path: part.disc_path.clone(), offset: part.offset.to_u64(), length: part.length.to_u64(), sha256: part.piece_sha.clone() })
+                }
+            }
+            total += r.size.to_u64()
+            targets.push(RestoreTarget { path: out, id, mtime_ns: r.mtime_ns, size: r.size.to_u64(), sha256: r.sha256.clone(), first })
+        }
+    }
+    plan.finish("${targets.len()} files, $omitted unavailable")
+    let damaged: u64 = 0
+    let skipped: u64 = 0
+    after = 0
+    loop {
+        Operator.check_pause()?
+        let page = sql"""
+SELECT id, path, kind, reason FROM skipped WHERE drive_id = $did AND id > $after AND kind != 'renamed'
+  AND (path = $path OR ($folder = 1 AND (substr(path, 1, length($path)) = $path OR path || '/' = $path)))
+ORDER BY id LIMIT $PAGE_ROWS
+""".query_as<RestoreSkip>()?
+        if page.is_empty() { break }
+        for s in page {
+            after = s.id
+            if s.kind == "damaged" { damaged += 1 } else { skipped += 1 }
+            say_err("${s.path}: ${s.kind} during archive: ${s.reason}")
+        }
+    }
+    if targets.is_empty() { fail Stop { reason: "No complete verified files for $drive/$path ($omitted unavailable, $skipped skipped)." } }
+    pieces.sort_by { a, b => if a.label != b.label { a.label.cmp(b.label) } else { a.disc_path.cmp(b.disc_path) } }
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let p = Progress.start("restore $drive", total, true)
+    let disc = ""
+    for piece in pieces {
+        Operator.check_pause()?
+        let mount = "/Volumes/${piece.label}"
+        if disc != piece.label {
+            disc = piece.label.clone()
+            restore_dir("/Volumes")?
+            while !std.sys.Fs.exists(mount)? {
+                Operator.wait_for("Insert $disc and continue when it appears at $mount.")?
+            }
+        }
+        restore_stream(std.path.join(mount, piece.disc_path), targets[piece.target], piece.offset, piece.length, piece.sha256, mut p, mut buf)?
+    }
+    for i in 0..targets.len() {
+        let t = targets[i]
+        if t.first == i { continue }
+        Operator.check_pause()?
+        restore_stream(targets[t.first].path, t, 0, t.size, t.sha256, mut p, mut buf)?
+    }
+    p.finish("${targets.len()} files copied")
+    let check = Progress.start("verify restore", total, true)
+    check.files_total = targets.len()
+    for t in targets {
+        Operator.check_pause()?
+        restore_stream(t.path, t, 0, t.size, t.sha256, mut check, mut buf)?
+        check.files_done += 1
+    }
+    check.finish("${targets.len()} files checked against the catalog")
+    let message = "Restored and verified ${targets.len()} files against the catalog in $root."
+    if renamed > 0 { message.push(" $renamed paths renamed to avoid collisions.") }
+    if damaged > 0 { message.push(" WARNING: $damaged files damaged at archive time contain zero-filled gaps.") }
+    if omitted > 0 || skipped > 0 { message.push(" Omitted: $omitted not fully verified, $skipped files or folders skipped at archive time.") }
+    message
+}
+
+@derive(sql.Row)
+priv struct RestoreSkip { id: i64, path: str, kind: str, reason: str }
+
+test "restore checks each occurrence, recut offsets, original times and omissions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, sql.sqlite.Memory, Operator.Auto } {
+        migrate()?
+        let whole = hash_bytes(b"abcdef").sha256
+        let left = hash_bytes(b"abc").sha256
+        let right = hash_bytes(b"def").sha256
+        let _ = sql"INSERT INTO drives(id,label,source,state,added_at) VALUES(1,'HDD-001','/src','staged','')".exec()?
+        let _ = sql"INSERT INTO contents(id,sha256,blake3,size,disc_path,state) VALUES(1,$whole,'',6,'old','verified'),(2,'pending','',1,'pending','queued')".exec()?
+        let _ = sql"INSERT INTO files(drive_id,path,size,mtime_ns,content_id) VALUES(1,'A/x',6,123,1),(1,'A/y',6,456,1),(1,'AB/z',6,789,1),(1,'A/not yet',1,0,2)".exec()?
+        let _ = sql"INSERT INTO discs(id,label,state,capacity,created_at) VALUES(1,'DISC-0001','verified',100,''),(2,'DISC-0002','verified',100,'')".exec()?
+        let _ = sql"INSERT INTO pieces(content_id,disc_id,part,parts,offset,length,disc_path,sha256,verified) VALUES(1,2,1,2,0,3,'a',$left,1),(1,1,1,2,3,3,'b',$right,1)".exec()?
+        record_skip(1, "A/x", SkipKind.Damaged, "read error", 1, 6)?
+        std.sys.Fs.make_dir_all("/Volumes/DISC-0001")?
+        std.sys.Fs.make_dir_all("/Volumes/DISC-0002")?
+        std.sys.Fs.write("/Volumes/DISC-0001/b", b"def")?
+        std.sys.Fs.write("/Volumes/DISC-0002/a", b"abc")?
+        std.sys.Fs.make_dir_all("/out")?
+        let result = restore_files("HDD-001", "A/", "/out")?
+        assert result.contains("1 not fully verified") && result.contains("damaged")
+        let root = "/out/Spoon Restore"
+        assert std.sys.Fs.read_text("$root/A/x")? == "abcdef"
+        assert std.sys.Fs.read_text("$root/A/y")? == "abcdef"
+        assert std.sys.Fs.stat("$root/A/x")?.modified.ns == 123
+        assert std.sys.Fs.stat("$root/A/y")?.modified.ns == 456
+        assert !std.sys.Fs.exists("$root/AB")?
+        assert !std.sys.Fs.exists("$root/A/not yet")?
+        // Correct part hashes alone are not enough: the assembled file must match.
+        let _ = sql"UPDATE contents SET sha256 = 'wrong' WHERE id = 1".exec()?
+        let error = try { restore_files("HDD-001", "A/x", "/out")? } catch {
+            Stop { reason } => reason,
+            e => fail e,
+        }
+        assert error.contains("SHA-256 mismatch: /out/")
+        assert std.sys.Fs.read_text("$root/A/x")? == "abcdef"
+        let _ = sql"UPDATE discs SET state = 'coaster' WHERE id = 1".exec()?
+        assert !restore_complete(restore_page(1, "A/x", 0, 0)?)?
+    }
+}
+
+test "restore rejects traversal and never reuses an existing name" {
+    for bad in ["", "/file", "../file", "a/./b", "a//b", "a/..", "a\x00b"] {
+        assert (try restore_relative(bad)) is .Err(_)
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Operator.Auto } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/a", b"original")?
+        assert reserve_restore("/out", "a", false)?.0 == "/out/a~case2"
+        assert std.sys.Fs.read_text("/out/a")? == "original"
+        std.sys.Fs.symlink("/out", "/alias")?
+        let accepted = try { restore_dir("/alias")?; true } catch { _ => false }
+        assert !accepted
+        assert reserve_restore("/", "alias", true)?.0 == "/alias~case2"
+    }
+}

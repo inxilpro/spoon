@@ -7,8 +7,7 @@ with macOS, and then reads every file back from the disc and checks its hash. A 
 the check becomes a coaster, and its files go onto the next disc.
 
 Spoon is a Mac app and a command-line tool, both written in [Blood](https://blood-lang.org),
-which is early pre-alpha. **Version 0.0.2 has not yet burned a real disc.** It has been tested with a fake
-burner that builds and mounts real disc images. See [Before you trust it](#before-you-trust-it).
+which is early pre-alpha. Keep independent copies. See [Before you trust it](#before-you-trust-it).
 
 ## The app
 
@@ -25,12 +24,17 @@ drag Spoon to Applications. It is signed and notarized.
   then burns any disc that is full. What you skipped stays listed in the catalog with its size;
   Archive again on a copied drive shows it still ticked, and copies whatever you untick. When a
   disc needs you, the window says what to do (insert a blank, put a disc back for checking)
-  with Continue and Stop buttons, and macOS shows a notification. Burn a disc now burns what
-  is waiting even if the disc will not be full.
+  with Continue and Stop buttons, and macOS shows a notification. When less than a full disc is
+  waiting, Burn everything queued now burns it anyway. A disc that is planned but not burned
+  yet can be put back in the queue: its image is deleted and its files wait for a full disc.
 - **Catalog** searches every drive by name, drive, disc, file type, size and date, and browses
   each drive folder by folder, showing where every file is (which disc, or waiting for one)
   and what was skipped. Advanced search builds a search with pickers and shows it typed out
   (see [Search](#search)); click a result to open its folder.
+- **Verify existing disc** on Archive checks a mounted disc without burning anything. You can
+  also click Verify next to a disc in Disc history to request it by label.
+- **Restore** in Catalog copies a search result, file, folder or drive into a new folder at
+  the location you choose. Insert the requested discs as prompted.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
   builds and checks real disc images but never writes a disc. Try a whole drive there first.
 
@@ -80,9 +84,12 @@ spoon ingest /Volumes/Other -l HDD-002    # more drives fill discs together
 spoon burn                                # burn and verify full discs, asking for blanks
 spoon burn --finish                       # also burn the last, partly full disc
 spoon status                              # what is archived, waiting, or could not be read
+spoon check-disc DISC-0001                # recheck an existing disc
+spoon restore HDD-001 Photos/ --to "$HOME/Documents"
 spoon search tax 2019                     # find files across every drive (see Search below)
 spoon accept-failures HDD-001             # archive a drive without files it could not read
 spoon coaster DISC-0007                   # give up on a burned disc that will not mount
+spoon requeue DISC-0008                   # undo a disc not burned yet; its files wait again
 ```
 
 ### Search
@@ -168,11 +175,26 @@ Delete `~/SpoonTrial` afterwards.
   index of the archive.
 - `README.txt`: how to read all of the above without spoon.
 
+## Checking and restoring
+
+Eject and reinsert the disc. Spoon checks the portable SQLite database, compares its pieces
+with INVENTORY.tsv and reads and hashes every file or part. With a local verification record
+it also checks the hashes of the catalog, inventory, README and any recorded XATTRS.tsv, and
+logs the result separately from the original burn. Without that record the check establishes
+internal consistency only. A recheck never changes a burn's state or deletes staged files.
+
+Restore uses the local catalog. Pass an exact original file path, a folder ending in `/`, or
+`.` for the entire drive. Use an existing absolute destination. Spoon makes a new **Spoon Restore**
+folder there, assembles split files by byte offset, recreates duplicates, checks the output
+against the original SHA-256 and sets modification times. It reports skipped, damaged and
+unverified items. If interrupted, treat the output as incomplete and start a fresh restore.
+This is file recovery, not a bootable clone: resource forks stay separate, and links, empty
+folders, permissions and extended attributes are not automatically reapplied.
+
 ## Before you trust it
 
-Everything up to the laser has run for real: copying, hashing, the catalog, packing, building
-UDF 1.50 images with `hdiutil makehybrid`, mounting them, and verifying every file. These steps
-have only been simulated and need a real ASUS BW-16D1X-U (or similar) to confirm:
+After your first burn, reinsert the disc, verify it and restore a few files to compare with
+the originals. On your own burner, check:
 
 - `drutil status` with a disc in the tray. Spoon parses the format shown in
   [this article](https://smyck.net/2026/09/10/how-to-burn-100-gb-m-disc-blu-rays-on-macos/);
@@ -194,5 +216,4 @@ spoon ingest ~/Documents/SomethingSmall -l FIRST-1
 spoon burn --disc-gb 25 --finish
 ```
 
-Not done yet: building the next image while a disc burns, PAR2 recovery files, a `restore`
-or `check-disc` command, and a second copy of each disc.
+Not done yet: building the next image while a disc burns, PAR2 recovery files, and a second copy of each disc.
