@@ -377,3 +377,97 @@ test "a waiting part that outgrows the disc is cut again and the file still rejo
         assert joined == big
     }
 }
+
+test "a file that could not be read and then vanished stays a failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        let _ = ingest(h, "/src", "HDD-001")?
+        // As ingest records a bad sector: the pass finishes with one failure.
+        let _ = sql"UPDATE drives SET state = 'ingesting'".exec()?
+        record_skip(d.id, "Photos/c.jpg", .Failed, "could not copy: I/O error", 1, 4)?
+        finish_pass(d.id, 1)?
+        // The retry no longer finds the file at all (it was moved, or the folder is gone).
+        let r = ingest(h, "/src", "HDD-001")?
+        assert r.failed == 1
+        assert find_drive("HDD-001")?.get()?.state == "ingesting"
+        assert problem_count(d.id)? == 1
+        let gone = false
+        for s in skipped_of(d.id, 10)? {
+            if s.path == "Photos/c.jpg" && s.reason.starts_with("gone from the drive") { gone = true }
+        }
+        assert gone
+        // A third pass keeps it too, without stacking up the reason.
+        let _ = ingest(h, "/src", "HDD-001")?
+        assert problem_count(d.id)? == 1
+        assert accept_failures("HDD-001")? == 1
+    }
+}
+
+test "a good copy on another drive rescues bytes the archive had lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // b.jpg's staged copy goes bad and its drive no longer has it, so it is lost.
+        std.sys.Fs.write("/home/staging/HDD-001/Photos/b.jpg", b"changed")?
+        std.sys.Fs.remove("/src/Photos/b.jpg")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.drives_done == ["HDD-001"]
+        assert search("photos b", 5)?[0].state == "lost"
+        // Another drive has the same bytes: they are archived after all.
+        std.sys.Fs.make_dir_all("/src2/Old")?
+        std.sys.Fs.write("/src2/Old/b.jpg", b"photo b!")?
+        let r2 = ingest(h, "/src2", "HDD-002")?
+        assert r2.duplicates == 0
+        assert find_drive("HDD-001")?.get()?.state == "staged"
+        assert problem_count(1)? == 0
+        let again = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert again.verified == ["DISC-0002"]
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0002/HDD-002/Old/b.jpg")? == "photo b!"
+        assert search("photos b", 5)?[0].state == "verified"
+        assert again.drives_done.contains("HDD-001") && again.drives_done.contains("HDD-002")
+    }
+}
+
+test "labels that differ only by case are refused, since they would share a staging folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.write("/src2/photo", b"SECOND")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "OLD")?
+        let why = try {
+            let _ = ingest(h, "/src2", "old")?
+            ""
+        } catch {
+            Stop { reason } => reason,
+            e => "other failure",
+        }
+        assert why.contains("only in case")
+        assert find_drive("old")? is .None
+        assert std.sys.Fs.read_text("/home/staging/OLD/Photos/a.jpg")? == "photo a"
+    }
+}
+
+test "the part of a split file still waiting for a disc counts as queued" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(20_000, 7)
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-002")?
+        // Full discs only: two 8 KiB parts fill two discs, and the last part waits.
+        let r = burn_loop(h, BurnOptions { capacity: FIXED_RESERVE + 8192 + PER_FILE_COST + PER_FILE_INVENTORY + BLOCK, finish: false, max_discs: 0 })?
+        assert r.verified.len() == 2
+        let t = totals()?
+        assert t.queued == 1
+        assert t.queued_bytes == 20_000 - 2 * 8192
+        assert search("tape", 5)?[0].state == "packed"
+    }
+}
