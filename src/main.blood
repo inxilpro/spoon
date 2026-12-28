@@ -102,7 +102,9 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
             std.sys.Fs.make_dir_all(h.root)?
             provide { sql.sqlite.Open(h.catalog(), .{}), FileMeta.Live } {
                 prepare_catalog()?
-                let _ = ingest(h, source, label)?
+                let r = ingest(h, source, label)?
+                // A copy that left files behind is not done; scripts should not treat it as done.
+                if r.failed > 0 { fail Stop { reason: "$label is not finished: ${r.failed} files or folders could not be read (listed above)." } }
             }
         },
         .Burn { fake, disc_gb, disc_bytes, finish, max_discs } => {

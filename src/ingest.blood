@@ -350,14 +350,15 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
             say_err("note: staging has ${fmt_bytes(free)} free for ${fmt_bytes(sc.bytes)} (less after duplicates). If it fills up, spoon stops; free space and run the same command to resume.")
         }
     }
-    replace_skips(drive.id, sc.skipped)?
+    let skipped = with_gone_failures(drive.id, sc)?
+    replace_skips(drive.id, skipped)?
 
     let known = known_files(drive.id)?
     check_same_drive(label, source, sc.files, known)?
     let stage_root = std.path.join(h.staging(), label)
     std.sys.Fs.make_dir_all(stage_root)?
-    let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: sc.skipped.len(), failed: 0 }
-    for s in sc.skipped { if s.kind == SkipKind.Failed || s.kind == SkipKind.Unreadable { report.failed += 1 } }
+    let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: skipped.len(), failed: 0 }
+    for s in skipped { if s.kind == SkipKind.Failed || s.kind == SkipKind.Unreadable { report.failed += 1 } }
     let now = std.sys.Clock.now()
     let meter = CopyMeter { done: 0, total: sc.bytes, started_ns: now, drawn_ns: 0, moved_ns: now }
     let pending: Vec<Pending> = []
@@ -501,6 +502,34 @@ priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs
     for d in dups { let _ = try std.sys.Fs.remove(d) }
     pending.clear()
     dups.len()
+}
+
+/// The scan's skips, plus every file or folder an earlier pass could not read that this scan
+/// no longer finds. A file that could not be read and then vanished is still missing from the
+/// archive, so it stays a failure until the person accepts the loss.
+priv fn with_gone_failures(drive_id: i64, sc: Scan) -> Vec<Skip> needs { sql.Db } fails { sql.Error } {
+    let out = sc.skipped.clone()
+    let earlier = sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable') ORDER BY path".query_as<SkipRow>()?
+    if earlier.is_empty() { return out }
+    let here: Set<str> = Set.new()
+    for e in sc.files { here.insert(e.rel.clone()) }
+    for s in sc.skipped { here.insert(s.rel.clone()) }
+    for r in earlier {
+        if here.contains(r.path) { continue }
+        // A folder that could not be read before is back if anything under it was found.
+        let inside = "${r.path}/"
+        let found = false
+        for e in sc.files {
+            if e.rel.starts_with(inside) {
+                found = true
+                break
+            }
+        }
+        if found { continue }
+        let why = if r.reason.starts_with("gone from the drive") { r.reason.clone() } else { "gone from the drive since it could not be read (${r.reason})" }
+        out.push(Skip { rel: r.path.clone(), kind: .Failed, reason: why, files: r.files.to_u64(), bytes: r.bytes.to_u64() })
+    }
+    out
 }
 
 priv fn replace_skips(drive_id: i64, skipped: [Skip]) needs { sql.Db } fails { sql.Error } {
