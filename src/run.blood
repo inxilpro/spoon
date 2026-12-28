@@ -161,6 +161,7 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
         if d.state == "built" {
             if o.max_discs > 0 && report.verified.len() + report.coasters.len() >= o.max_discs { break }
             let media = wait_for_blank(d)?
+            Operator.check_pause()?
             set_disc_state(d.id, "burning")?
             let burned = try Burner.burn(d.image_path, d.label, d.image_bytes.to_u64())
             if burned is .Err(e) {
