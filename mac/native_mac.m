@@ -212,6 +212,45 @@ static void label_init(void) {
     dispatch_once(&once, ^{ g_label_lock = [[NSLock alloc] init]; });
 }
 
+// What happened on the last print, step by step, in label-printer.log beside the catalog: the
+// devices the scan saw, the printer's services, and every request and reply.
+static NSFileHandle *g_label_log = nil;
+
+static NSString *label_log_path(void) {
+    NSString *home = NSProcessInfo.processInfo.environment[@"SPOON_HOME"];
+    if (home.length == 0) home = [NSHomeDirectory() stringByAppendingPathComponent:@"Spoon"];
+    return [home stringByAppendingPathComponent:@"label-printer.log"];
+}
+
+static void label_log_open(void) {
+    NSString *path = label_log_path();
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:NULL];
+    [NSData.data writeToFile:path atomically:NO];
+    g_label_log = [NSFileHandle fileHandleForWritingAtPath:path];
+}
+
+static void label_log(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void label_log(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSString *stamp = [NSISO8601DateFormatter stringFromDate:NSDate.date timeZone:NSTimeZone.localTimeZone
+                                               formatOptions:NSISO8601DateFormatWithTime | NSISO8601DateFormatWithFractionalSeconds];
+    [g_label_log writeData:[[NSString stringWithFormat:@"%@  %@\n", stamp, line] dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
+static NSString *hex(NSData *d) {
+    NSMutableString *out = [NSMutableString string];
+    const uint8_t *b = d.bytes;
+    for (NSUInteger i = 0; i < d.length && i < 64; i++) [out appendFormat:@"%02X ", b[i]];
+    if (d.length > 64) [out appendFormat:@"… (%lu bytes)", (unsigned long)d.length];
+    return out;
+}
+
+static NSString *const NIIMBOT_SERVICE = @"E7810A71-73AE-499D-8C15-FAA9AEF0C3F2";
+static NSString *const NIIMBOT_CHANNEL = @"BEF8D6C9-9C21-4C9E-B632-BD58C1009F9F";
+
 static void label_set(int state, NSString *message) {
     label_init();
     [g_label_lock lock];
@@ -433,7 +472,9 @@ static NSString *printer_error(uint8_t code) {
     CBCentralManager *_central;
     CBPeripheral *_peripheral;
     CBCharacteristic *_channel;
-    BOOL _connected, _subscribed, _gone;
+    BOOL _connected, _subscribed, _gone, _no_channel;
+    NSInteger _services_left;           // services whose characteristics are still being listed
+    NSMutableSet<NSUUID *> *_seen;      // devices the scan has logged
     NSString *_name;
     NSMutableData *_rx;
     NSMutableArray<NSData *> *_packets; // whole frames, oldest first
@@ -447,6 +488,7 @@ static NSString *printer_error(uint8_t code) {
         _writable = dispatch_semaphore_create(0);
         _rx = [NSMutableData data];
         _packets = [NSMutableArray array];
+        _seen = [NSMutableSet set];
     }
     return self;
 }
@@ -468,12 +510,23 @@ static dispatch_time_t after_ms(int64_t ms) { return dispatch_time(DISPATCH_TIME
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    label_log(@"Bluetooth state %ld", (long)central.state);
     dispatch_semaphore_signal(_event);
+}
+
+/// A NIIMBOT printer: its name starts with D11 (D11, D11S, D110), or it advertises their service.
+static BOOL is_printer(NSString *name, NSArray<CBUUID *> *services) {
+    return [name hasPrefix:@"D11"] || [services containsObject:[CBUUID UUIDWithString:NIIMBOT_SERVICE]];
 }
 
 - (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)p advertisementData:(NSDictionary *)ad RSSI:(NSNumber *)rssi {
     NSString *name = ad[CBAdvertisementDataLocalNameKey] ?: p.name;
-    if (_peripheral != nil || ![name hasPrefix:@"D11"]) return;
+    NSArray<CBUUID *> *services = ad[CBAdvertisementDataServiceUUIDsKey];
+    if (name.length > 0 && ![_seen containsObject:p.identifier]) {
+        [_seen addObject:p.identifier];
+        label_log(@"saw %@ (RSSI %@, services %@)", name, rssi, services);
+    }
+    if (_peripheral != nil || !is_printer(name, services)) return;
     _peripheral = p;
     _name = name;
     [central stopScan];
@@ -482,46 +535,76 @@ static dispatch_time_t after_ms(int64_t ms) { return dispatch_time(DISPATCH_TIME
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)p {
     _connected = YES;
+    label_log(@"connected to %@", p.name);
     p.delegate = self;
     [p discoverServices:nil];
     dispatch_semaphore_signal(_event);
 }
 
 - (void)centralManager:(CBCentralManager *)central didFailToConnectPeripheral:(CBPeripheral *)p error:(NSError *)error {
+    label_log(@"could not connect: %@", error);
     _gone = YES;
     dispatch_semaphore_signal(_event);
 }
 
 - (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:(CBPeripheral *)p error:(NSError *)error {
+    label_log(@"disconnected: %@", error);
     _gone = YES;
     dispatch_semaphore_signal(_event);
 }
 
 - (void)peripheral:(CBPeripheral *)p didDiscoverServices:(NSError *)error {
+    label_log(@"services %@ (error %@)", p.services, error);
+    // Every service but the standard ones every device has: older printers may use a short
+    // 16-bit UUID of their own.
+    NSArray *standard = @[ [CBUUID UUIDWithString:@"1800"], [CBUUID UUIDWithString:@"1801"],
+                           [CBUUID UUIDWithString:@"180A"], [CBUUID UUIDWithString:@"180F"] ];
+    _services_left = 0;
     for (CBService *s in p.services) {
-        // niimbluelib skips the standard 16-bit services; the printer's own has a long UUID.
-        if (s.UUID.data.length > 2) [p discoverCharacteristics:nil forService:s];
+        if ([standard containsObject:s.UUID]) continue;
+        _services_left++;
+        [p discoverCharacteristics:nil forService:s];
     }
-    if (p.services.count == 0) dispatch_semaphore_signal(_event);
+    if (_services_left == 0) {
+        _no_channel = YES;
+        dispatch_semaphore_signal(_event);
+    }
 }
 
+/// Picks the channel once every service has listed its characteristics, preferring the one
+/// NIIMBOT printers use, so a look-alike characteristic in another service is not taken first.
 - (void)peripheral:(CBPeripheral *)p didDiscoverCharacteristicsForService:(CBService *)s error:(NSError *)error {
-    CBUUID *known = [CBUUID UUIDWithString:@"BEF8D6C9-9C21-4C9E-B632-BD58C1009F9F"];
-    for (CBCharacteristic *c in s.characteristics) {
-        BOOL fits = (c.properties & CBCharacteristicPropertyNotify) && (c.properties & CBCharacteristicPropertyWriteWithoutResponse);
-        if (fits && (_channel == nil || [c.UUID isEqual:known])) _channel = c;
+    for (CBCharacteristic *c in s.characteristics) label_log(@"  %@ in %@: properties 0x%lx", c.UUID, s.UUID, (unsigned long)c.properties);
+    if (--_services_left > 0) return;
+    CBUUID *known = [CBUUID UUIDWithString:NIIMBOT_CHANNEL];
+    for (CBService *service in p.services) {
+        for (CBCharacteristic *c in service.characteristics) {
+            BOOL fits = (c.properties & CBCharacteristicPropertyNotify) &&
+                        (c.properties & (CBCharacteristicPropertyWriteWithoutResponse | CBCharacteristicPropertyWrite));
+            if (fits && (_channel == nil || [c.UUID isEqual:known])) _channel = c;
+        }
     }
-    if (_channel != nil && !_subscribed) [p setNotifyValue:YES forCharacteristic:_channel];
+    if (_channel == nil) {
+        label_log(@"no characteristic both notifies and takes writes");
+        _no_channel = YES;
+        dispatch_semaphore_signal(_event);
+        return;
+    }
+    label_log(@"using %@", _channel.UUID);
+    [p setNotifyValue:YES forCharacteristic:_channel];
 }
 
 - (void)peripheral:(CBPeripheral *)p didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)c error:(NSError *)error {
+    label_log(@"notifications on %@: %d (error %@)", c.UUID, c.isNotifying, error);
     if (error == nil && c.isNotifying) _subscribed = YES;
+    else _no_channel = YES;
     dispatch_semaphore_signal(_event);
 }
 
 /// Notifications do not line up with frames: one can hold several, or part of one.
 - (void)peripheral:(CBPeripheral *)p didUpdateValueForCharacteristic:(CBCharacteristic *)c error:(NSError *)error {
     if (c.value == nil) return;
+    label_log(@"<- %@", hex(c.value));
     [_rx appendData:c.value];
     while (YES) {
         const uint8_t *b = _rx.bytes;
@@ -557,8 +640,10 @@ static dispatch_time_t after_ms(int64_t ms) { return dispatch_time(DISPATCH_TIME
             __block BOOL sent = NO, gone = NO;
             dispatch_sync(_queue, ^{
                 gone = self->_gone;
-                if (!gone && self->_peripheral.canSendWriteWithoutResponse) {
-                    [self->_peripheral writeValue:piece forCharacteristic:self->_channel type:CBCharacteristicWriteWithoutResponse];
+                BOOL quiet = (self->_channel.properties & CBCharacteristicPropertyWriteWithoutResponse) != 0;
+                if (!gone && (!quiet || self->_peripheral.canSendWriteWithoutResponse)) {
+                    [self->_peripheral writeValue:piece forCharacteristic:self->_channel
+                                             type:quiet ? CBCharacteristicWriteWithoutResponse : CBCharacteristicWriteWithResponse];
                     sent = YES;
                 }
             });
@@ -585,6 +670,7 @@ static dispatch_time_t after_ms(int64_t ms) { return dispatch_time(DISPATCH_TIME
         [c appendData:f];
         f = c;
     }
+    label_log(@"-> %@", hex(f));
     if (![self write:f]) {
         if (error) *error = @"the connection to the printer dropped";
         return nil;
@@ -635,17 +721,35 @@ static NSData *one(uint8_t v) { return [NSData dataWithBytes:&v length:1]; }
     }
 
     label_set(LABEL_WORKING, @"Looking for the label printer…");
-    dispatch_sync(_queue, ^{ [self->_central scanForPeripheralsWithServices:nil options:nil]; });
-    if (![self waitFor:^BOOL { return self->_peripheral != nil; } ms:15000]) {
+    dispatch_sync(_queue, ^{
+        // A printer already connected to this Mac (paired in System Settings, or held by
+        // another app) does not advertise, so a scan never sees it.
+        NSArray<CBPeripheral *> *held = [self->_central retrieveConnectedPeripheralsWithServices:@[ [CBUUID UUIDWithString:NIIMBOT_SERVICE] ]];
+        label_log(@"already connected: %@", held);
+        if (held.count > 0) {
+            self->_peripheral = held.firstObject;
+            self->_name = held.firstObject.name ?: @"the label printer";
+            return;
+        }
+        [self->_central scanForPeripheralsWithServices:nil options:@{ CBCentralManagerScanOptionAllowDuplicatesKey: @YES }];
+    });
+    if (![self waitFor:^BOOL { return self->_peripheral != nil; } ms:20000]) {
         dispatch_sync(_queue, ^{ [self->_central stopScan]; });
-        return @"No D11 label printer found. Turn it on and bring it near the Mac. If the NIIMBOT app on your phone is connected to it, disconnect it there first.";
+        __block NSUInteger seen = 0;
+        dispatch_sync(_queue, ^{ seen = self->_seen.count; });
+        return [NSString stringWithFormat:@"No D11 label printer found (Bluetooth saw %lu other device%@). Turn it on and bring it near the Mac. If the NIIMBOT app on your phone is connected to it, disconnect it there first.", (unsigned long)seen, seen == 1 ? @"" : @"s"];
     }
+    label_log(@"found %@", _name);
 
     label_set(LABEL_WORKING, [NSString stringWithFormat:@"Connecting to %@…", _name]);
     dispatch_sync(_queue, ^{ [self->_central connectPeripheral:self->_peripheral options:nil]; });
-    BOOL ready = [self waitFor:^BOOL { return self->_subscribed || self->_gone; } ms:15000];
-    if (!ready || _gone || _channel == nil) {
-        return [NSString stringWithFormat:@"Could not connect to %@. Turn it off and on, then print again.", _name];
+    BOOL ready = [self waitFor:^BOOL { return self->_subscribed || self->_gone || self->_no_channel; } ms:20000];
+    if (!ready || _gone || !_subscribed) {
+        NSString *why = !_connected ? @"it did not accept the connection"
+                      : _no_channel ? @"it has no channel Spoon knows how to talk on"
+                      : _gone ? @"it dropped the connection"
+                      : @"it did not finish setting up the connection";
+        return [NSString stringWithFormat:@"Could not connect to %@: %@. Turn it off and on, then print again.", _name, why];
     }
 
     NSString *err = nil;
@@ -751,10 +855,15 @@ int32_t spoon_label_print(const uint8_t *fields, size_t fields_len, int32_t leng
             if (ctx != NULL) {
                 NSData *rows = label_rows(ctx);
                 CGContextRelease(ctx);
+                label_log_open();
+                label_log(@"printing %@ (%d mm)", title, length_mm);
                 SpoonLabelPrinter *printer = [[SpoonLabelPrinter alloc] init];
                 failure = [printer printRows:rows density:density < 1 ? 1 : density > 3 ? 3 : density];
                 [printer disconnect];
             }
+            label_log(@"done: %@", failure ?: @"printed");
+            [g_label_log closeFile];
+            g_label_log = nil;
             if (failure == nil) {
                 label_set(LABEL_PRINTED, [NSString stringWithFormat:@"Printed the label for %@.", title]);
             } else {
