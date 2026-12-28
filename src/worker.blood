@@ -32,6 +32,11 @@ pub struct Board {
     pub pick: PickTree = PickTree {}
     /// Counts trees handed to the window, so it knows to show a new one.
     pub pick_rev: u64 = 0
+    /// The catalog the window has open, whose older files' types the worker fills in while it
+    /// has no job (see `TypeFill`); `.None` once that is done.
+    pub fill_home: Option<Home> = .None
+    /// How far that has got, from 0 to 1, or below 0 while it is not running.
+    pub fill_fraction: f64 = -1.0
 }
 
 @derive(Copy, Eq, Show)
@@ -99,6 +104,7 @@ pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, s
             w
         })
         let .Some(w) = next else {
+            fill_types_idle(board)
             let _ = try std.tasks.sleep(std.time.millis(150))
             continue
         }
@@ -112,6 +118,45 @@ pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, s
             b.jobs_done += 1
         })
     }
+}
+
+/// Fills in the types of the open catalog's older files a chunk at a time, until it is done or
+/// a job, quitting or another catalog interrupts it; the next idle moment picks it up again.
+/// A failure (such as another program writing the catalog) leaves it for the next start.
+priv fn fill_types_idle(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Clock } {
+    let home = std.sync.Shared.with_mutex<Board, Option<Home>>(board, |mut b: Board| -> Option<Home> { b.fill_home.clone() })
+    let .Some(h) = home else { return }
+    let r = try {
+        provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            match begin_type_fill()? {
+                .None => true,
+                .Some(fill) => {
+                    let done = false
+                    loop {
+                        let frac = fill.fraction()
+                        let stop = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+                            b.fill_fraction = frac
+                            let moved = match b.fill_home { .Some(x) => x != h, .None => true }
+                            b.job is .Some(_) || b.quit || moved
+                        })
+                        if stop { break }
+                        if fill.step()? {
+                            done = true
+                            break
+                        }
+                    }
+                    done
+                },
+            }
+        }
+    }
+    let finished = match r { .Ok(d) => d, .Err(_) => true }
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+        if finished && b.fill_home == .Some(h) {
+            b.fill_home = .None
+            b.fill_fraction = -1.0
+        }
+    })
 }
 
 /// Runs one job and says how it ended.

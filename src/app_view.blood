@@ -559,18 +559,35 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
 }
 
 priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    v.field("search", "Search every drive by file or folder name", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
+    v.row("searchbar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.field("search", "Search every drive: words, or filters such as type:image drive:HDD-001 size:>1GB modified:<2010", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
+        ui.kit.button(mut v, "advanced", if a.advanced { "Hide advanced" } else { "Advanced search" }, secondary(false), .Dark, Msg.Advanced)
+    }
+    if a.advanced { draw_advanced(a, mut v, lk) }
+    let typed = (try parse_query(a.query)) is .Ok(q) && q.uses_types()
+    if a.fill >= 0.0 && (typed || a.advanced) {
+        v.text("fill", "Spoon is reading the types of files archived before this version (${(a.fill * 100.0).to_u64()}%). Until it finishes, type searches can miss older files.", lk.skip)
+    }
     if !a.query.trim().is_empty() {
+        if !a.query_error.is_empty() {
+            v.text("query-error", a.query_error, lk.bad)
+            return
+        }
         v.col("hits", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
-            if a.hits.is_empty() { v.text("none", "No matches. Search matches the starts of words in paths.", lk.muted) }
+            if a.hits.is_empty() { v.text("none", "No matches. Words match the starts of words in paths; filters must all match.", lk.muted) }
             for i in 0..a.hits.len() {
                 let h = a.hits[i]
                 v.row("h$i", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.col("p", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                         v.text("path", "${h.drive}/${h.path}", lk.body)
-                        v.text("w", "${fmt_bytes(h.size.to_u64())} · ${where_text(h.state, h.discs)}", lk.muted)
+                        let when = if h.mtime_ns == 0 { "" } else { " · modified ${day_text(h.mtime_ns)}" }
+                        v.text("w", "${fmt_bytes(h.size.to_u64())}$when · ${where_text(h.state, h.discs)}", lk.muted)
                     }
                 }
+                v.on_click(Msg.OpenHit(i))
+            }
+            if a.hits.len().to_i64() >= SEARCH_MAX {
+                v.text("more", "Showing the first $SEARCH_MAX matches. Add words or filters to narrow the search.", lk.muted)
             }
         }
         return
@@ -583,6 +600,8 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.row("h", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                     v.text("t", "Drives with files on ${a.disc}", lk.heading)
                     v.space()
+                    v.text("files", "Search its files", lk.link)
+                    v.on_click(Msg.SearchDisc(a.disc.clone()))
                     v.text("all", "Show all drives", lk.link)
                     v.on_click(Msg.AllDrives)
                 }
@@ -694,6 +713,107 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
         if l.folders.len().to_i64() >= LIST_MAX || l.files.len().to_i64() >= LIST_MAX {
             v.text("more", "Showing the first $LIST_MAX; search to find the rest.", lk.muted)
+        }
+    }
+}
+
+/// The advanced search: pickers for every filter, building the same typed search the search
+/// box takes, which shows at the bottom so the syntax can be learned from it.
+priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let f = a.form
+    let t = ui.Theme.dark()
+    let chip_base = ui.Style { radius: 13.0, border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(11.0, 5.0), hover_bg: .Some(t.border) }
+    let chip = v.style(chip_base)
+    let chip_on = v.style(ui.Style { border: .Some(rgb(BLUE)), bg: .Some(rgb(BLUE).with_alpha(0.28)), hover_bg: .Some(rgb(BLUE).with_alpha(0.4)), ..chip_base })
+    let label_w = ui.Box { w: .Fixed { pt: 120.0 } }
+    let small = ui.FieldSpec { w: .Fixed { pt: 150.0 }, style: lk.field }
+    v.col("advanced", ui.Box { gap: 12.0, style: lk.card }) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text("h", "Advanced search", lk.heading)
+            v.space()
+            v.text("clear", "Clear", lk.link)
+            v.on_click(Msg.Adv(.Clear))
+        }
+        v.row("name", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("l", label_w) { mut v => v.text("t", "Name has", lk.body) }
+            v.field("f", "Words that start words in the path, such as tax 2019", f.words, ui.FieldSpec { style: lk.field }, { move s => Msg.Adv(.Words(s)) })
+        }
+        v.row("kind", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.col("l", ui.Box { w: .Fixed { pt: 124.0 } }) { mut v => v.text("t", "Kind", lk.body) }
+            for k in kinds() {
+                let on = f.kinds.contains(k)
+                v.row("k-$k", ui.Box { w: .Hug, style: if on { chip_on } else { chip } }) { mut v =>
+                    v.text("t", if on { "✓ ${kind_title(k)}" } else { kind_title(k) }, lk.body)
+                }
+                v.on_click(Msg.Adv(.Kind(k.clone())))
+            }
+        }
+        v.row("types", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("l", label_w) { mut v => v.text("t", "or extension", lk.body) }
+            v.field("f", "Extensions or MIME types, such as jpg, text/markdown, image/*", f.types, ui.FieldSpec { style: lk.field }, { move s => Msg.Adv(.Types(s)) })
+        }
+        let bad = bad_types(f.types)
+        if !bad.is_empty() { v.text("types-bad", "Not an extension or a MIME type Spoon knows: ${std.text.join(bad, ", ")}", lk.bad) }
+        // An open dropdown grows its row downwards, so the labels stay level with the pickers.
+        let picker_label = ui.Box { w: .Fixed { pt: 120.0 }, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }
+        v.row("where", ui.Box { gap: 10.0 }) { mut v =>
+            v.col("l", picker_label) { mut v => v.text("t", "Drive", lk.body) }
+            let drives: Vec<str> = ["Any drive"]
+            let at: u64 = 0
+            for i in 0..a.ov.drives.len() {
+                drives.push(a.ov.drives[i].label.clone())
+                if a.ov.drives[i].label.lower() == f.drive.lower() { at = i + 1 }
+            }
+            v.col("drive", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
+                ui.kit.select(mut v, "s", "Any drive", drives, .Some(at), a.dropdown == "drive", .Dark, Msg.Dropdown("drive"), { i => Msg.PickDrive(i) })
+            }
+            v.col("dl", ui.Box { w: .Hug, pad: ui.Insets { left: 12.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => v.text("t", "Disc", lk.body) }
+            let discs: Vec<str> = ["Any disc"]
+            let dat: u64 = 0
+            for i in 0..a.ov.discs.len() {
+                discs.push(a.ov.discs[i].label.clone())
+                if a.ov.discs[i].label.lower() == f.disc.lower() { dat = i + 1 }
+            }
+            v.col("disc", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
+                ui.kit.select(mut v, "s", "Any disc", discs, .Some(dat), a.dropdown == "disc", .Dark, Msg.Dropdown("disc"), { i => Msg.PickDisc(i) })
+            }
+        }
+        v.row("size", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("l", label_w) { mut v => v.text("t", "Size", lk.body) }
+            v.field("min", "at least", f.size_min, small, { move s => Msg.Adv(.SizeMin(s)) })
+            v.text("to", "to", lk.muted)
+            v.field("max", "at most", f.size_max, small, { move s => Msg.Adv(.SizeMax(s)) })
+            let ok = valid_size(f.size_min) && valid_size(f.size_max)
+            v.text("hint", if ok { "such as 500KB, 700MB or 1.5GB" } else { "Write sizes like 500KB, 700MB or 1.5GB" }, if ok { lk.muted } else { lk.bad })
+        }
+        v.row("modified", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("l", label_w) { mut v => v.text("t", "Modified", lk.body) }
+            v.field("from", "from", f.modified_from, small, { move s => Msg.Adv(.ModifiedFrom(s)) })
+            v.text("to", "to", lk.muted)
+            v.field("until", "until", f.modified_until, small, { move s => Msg.Adv(.ModifiedUntil(s)) })
+            let ok = valid_date(f.modified_from) && valid_date(f.modified_until)
+            v.text("hint", if ok { "a year, month or day: 2010, 2010-06, 2010-06-30" } else { "Write a year (2010), month (2010-06) or day (2010-06-30)" }, if ok { lk.muted } else { lk.bad })
+        }
+        v.row("created", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("l", label_w) { mut v => v.text("t", "Created", lk.body) }
+            v.field("from", "from", f.created_from, small, { move s => Msg.Adv(.CreatedFrom(s)) })
+            v.text("to", "to", lk.muted)
+            v.field("until", "until", f.created_until, small, { move s => Msg.Adv(.CreatedUntil(s)) })
+            let ok = valid_date(f.created_from) && valid_date(f.created_until)
+            v.text("hint", if ok { "both ends included" } else { "Write a year (2010), month (2010-06) or day (2010-06-30)" }, if ok { lk.muted } else { lk.bad })
+        }
+        if !f.other.is_empty() {
+            v.row("other", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.col("l", label_w) { mut v => v.text("t", "Also typed", lk.body) }
+                v.text("q", f.other, lk.mono)
+                v.space()
+                v.text("x", "Remove", lk.link)
+                v.on_click(Msg.Adv(.ClearOther))
+            }
+        }
+        v.row("typed", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("l", label_w) { mut v => v.text("t", "Typed search", lk.muted) }
+            v.text("q", if a.query.trim().is_empty() { "(pick something above)" } else { a.query }, lk.mono)
         }
     }
 }

@@ -10,7 +10,13 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `main.blood`: the CLI (`Cmd`) and error reporting.
 - `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
-  bsqlite caps one query's result at 128 MiB, so read big tables in pages (`PAGE_ROWS`).
+  bsqlite caps one query's result at 128 MiB, so read big tables in pages (`PAGE_ROWS`). It also
+  fails (`Error.Internal`) to join or count an FTS5 word matching about a million paths, so
+  search falls back to a scan for such words (`search_by_scan`). Older catalogs get file types
+  from `TypeFill`, which the worker runs while idle.
+- `query.blood`: the typed search syntax (`parse_query`, `Query.text`), file types by extension,
+  size and date ranges, and the advanced search's form (`SearchForm`, `form_of`). Pure; tested
+  directly.
 - `pick.blood`: the pick step between scan and copy: the drive as a size tree, the person's
   picks, and the scan without them. Picks are `skipped` rows of kind `picked`; the next pass
   (including Archive again on a staged drive) starts with them chosen. Pure; tested directly.

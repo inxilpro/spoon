@@ -70,6 +70,17 @@ pub struct App {
     // Catalog: search, or browse one drive's folders.
     pub query: str = ""
     pub hits: Vec<Hit> = []
+    /// Why the typed search cannot run, or empty.
+    pub query_error: str = ""
+    /// The advanced search is open, with its pickers' state and the dropdown open in it
+    /// ("drive", "disc" or empty).
+    pub advanced: bool = false
+    pub form: SearchForm = SearchForm {}
+    pub dropdown: str = ""
+    /// How far the worker has got filling in older files' types (0 to 1), or below 0.
+    pub fill: f64 = -1.0
+    /// Counts edits to typed text, so a search runs once typing pauses (see `SEARCH_PAUSE_MS`).
+    pub query_rev: u64 = 0
     pub drive_id: i64 = 0
     pub drive_label: str = ""
     pub folder: str = ""
@@ -145,7 +156,41 @@ pub enum Msg {
     PickOpen(u64),
     PickToggle(u64),
     PickClear,
+    /// Open or close the advanced search, change one of its fields, or open one of its dropdowns.
+    Advanced,
+    Adv(AdvEdit),
+    Dropdown(str),
+    /// The advanced search's drive or disc dropdown: 0 for any, else that drive or disc.
+    PickDrive(u64),
+    PickDisc(u64),
+    /// Open a search hit's folder.
+    OpenHit(u64),
+    /// Search the files on a disc opened from its label's link.
+    SearchDisc(str),
+    /// Typing paused: search, unless the text changed again since edit `rev`.
+    SearchNow(u64),
 }
+
+/// One change in the advanced search.
+pub enum AdvEdit {
+    Words(str),
+    Kind(str),
+    Types(str),
+    SizeMin(str),
+    SizeMax(str),
+    ModifiedFrom(str),
+    ModifiedUntil(str),
+    CreatedFrom(str),
+    CreatedUntil(str),
+    ClearOther,
+    Clear,
+}
+
+/// The most hits a search shows.
+pub const SEARCH_MAX: i64 = 300
+/// A search of millions of files can take half a second, so typed text waits this long for
+/// the next key before searching.
+pub const SEARCH_PAUSE_MS: i64 = 250
 
 pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window(ui.app.MAIN, "Spoon", 980.0, 720.0)
@@ -180,6 +225,10 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.print_note = pn
             let link = take_link()
             if !link.is_empty() { a.open_link(link) }
+            let fill = std.sync.Shared.with_mutex<Board, f64>(board, |mut b: Board| -> f64 { b.fill_fraction })
+            // Older files' types are all in: a type search may find more now.
+            if a.fill >= 0.0 && fill < 0.0 && !a.query.trim().is_empty() { a.search() }
+            a.fill = fill
             let ignored = Native.show_ignored() == 1
             if ignored != a.show_ignored {
                 a.show_ignored = ignored
@@ -199,6 +248,8 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.drive_id = 0
             a.query = ""
             a.hits = []
+            a.query_error = ""
+            a.form = SearchForm {}
             a.picked = ""
             a.outcome = ""
             a.log = []
@@ -255,6 +306,83 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
         .QuitNow => cmds.quit(),
         .Query(q) => {
             a.query = q
+            // The pickers follow what is typed, once it reads.
+            if (try parse_query(a.query)) is .Ok(parsed) { a.form = form_of(parsed) }
+            a.query_rev += 1
+            cmds.after(std.time.millis(SEARCH_PAUSE_MS), Msg.SearchNow(a.query_rev))
+        },
+        .SearchNow(rev) => if rev == a.query_rev { a.search() },
+        .Advanced => {
+            a.advanced = !a.advanced
+            a.dropdown = ""
+            if a.advanced {
+                a.form = match try parse_query(a.query) {
+                    .Ok(parsed) => form_of(parsed),
+                    .Err(_) => SearchForm { other: a.query.clone() },
+                }
+            }
+        },
+        .Adv(e) => {
+            // Typing in a field waits for a pause; a click searches at once.
+            let typed = match e { .Kind(_) | .ClearOther | .Clear => false, _ => true }
+            match move e {
+                .Words(s) => a.form.words = s,
+                .Kind(k) => {
+                    // Kinds stay in the order the pickers show them.
+                    let on: Vec<str> = []
+                    for x in kinds() { if (x == k) != a.form.kinds.contains(x) { on.push(x.clone()) } }
+                    a.form.kinds = on
+                },
+                .Types(s) => a.form.types = s,
+                .SizeMin(s) => a.form.size_min = s,
+                .SizeMax(s) => a.form.size_max = s,
+                .ModifiedFrom(s) => a.form.modified_from = s,
+                .ModifiedUntil(s) => a.form.modified_until = s,
+                .CreatedFrom(s) => a.form.created_from = s,
+                .CreatedUntil(s) => a.form.created_until = s,
+                .ClearOther => a.form.other = "",
+                .Clear => a.form = SearchForm {},
+            }
+            a.dropdown = ""
+            a.query = a.form.text()
+            a.query_rev += 1
+            if typed { cmds.after(std.time.millis(SEARCH_PAUSE_MS), Msg.SearchNow(a.query_rev)) } else { a.search() }
+        },
+        .Dropdown(which) => a.dropdown = if a.dropdown == which { "" } else { which },
+        .PickDrive(i) => {
+            a.form.drive = if i == 0 || i > a.ov.drives.len() { "" } else { a.ov.drives[i - 1].label.clone() }
+            a.dropdown = ""
+            a.query = a.form.text()
+            a.search()
+        },
+        .PickDisc(i) => {
+            a.form.disc = if i == 0 || i > a.ov.discs.len() { "" } else { a.ov.discs[i - 1].label.clone() }
+            a.dropdown = ""
+            a.query = a.form.text()
+            a.search()
+        },
+        .OpenHit(i) => {
+            if i >= a.hits.len() { return }
+            let h = a.hits[i]
+            let folder = parent_prefix(h.path)
+            for d in a.ov.drives {
+                if d.label == h.drive {
+                    let id = d.id
+                    a.query = ""
+                    a.hits = []
+                    a.query_error = ""
+                    a.disc = ""
+                    a.open_drive(id)
+                    a.folder = folder
+                    a.relist()
+                    return
+                }
+            }
+        },
+        .SearchDisc(label) => {
+            a.query = "disc:$label"
+            a.form = SearchForm { disc: label }
+            a.disc = ""
             a.search()
         },
         .OpenDrive(id) => a.open_drive(id),
@@ -544,7 +672,12 @@ priv fn App.relist(mut a: App) needs { sql.Db } {
 
 priv fn App.search(mut a: App) needs { sql.Db } {
     let q = a.query.clone()
-    a.hits = search(q, 300) ?? []
+    let (hits, problem) = try { (search(q, SEARCH_MAX)?, "") } catch {
+        BadQuery { reason } => (Vec.new<Hit>(), reason),
+        e => (Vec.new<Hit>(), "Cannot search the catalog: $e"),
+    }
+    a.hits = hits
+    a.query_error = problem
 }
 
 /// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
@@ -555,6 +688,8 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
         std.sys.Fs.make_dir_all(h.root)?
         provide { sql.sqlite.Open(h.catalog(), .{}) } {
             prepare_catalog()?
+            let here = h.clone()
+            std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.fill_home = .Some(here) })
             turns(mut app, mut r, board)
         }
     } catch {

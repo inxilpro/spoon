@@ -125,11 +125,16 @@ ALTER TABLE discs ADD COLUMN catalog_raw INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE discs ADD COLUMN catalog_gz INTEGER NOT NULL DEFAULT 0
 """
 
+/// Per file: its extension (see `ext_of`), for searching by type. Files recorded before this
+/// have none until `TypeFill` fills it in from their paths, so no drive is copied again.
+pub const SCHEMA_V4: str = "ALTER TABLE files ADD COLUMN ext TEXT"
+
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 },
         sql.Migration { version: 2, name: "catalog_v2", up: SCHEMA_V2 },
         sql.Migration { version: 3, name: "catalog_v3", up: SCHEMA_V3 },
+        sql.Migration { version: 4, name: "catalog_v4", up: SCHEMA_V4 },
     ]
 }
 
@@ -288,7 +293,8 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
     let n = size.to_i64()
     let md = info.mode.to_i64()
     let born = info.birth_ns
-    let f = sql"INSERT INTO files(drive_id, path, size, mtime_ns, mode, birth_ns, content_id) VALUES($drive_id, $path, $n, $mtime_ns, $md, $born, $content_id) RETURNING id".returning_one<IdRow>()?
+    let ext = ext_of(path)
+    let f = sql"INSERT INTO files(drive_id, path, size, mtime_ns, mode, birth_ns, content_id, ext) VALUES($drive_id, $path, $n, $mtime_ns, $md, $born, $content_id, $ext) RETURNING id".returning_one<IdRow>()?
     let fid = f.id
     for x in info.xattrs {
         let name = x.name.clone()
@@ -425,18 +431,20 @@ pub fn skipped_of(drive_id: i64, limit: i64) -> Vec<SkipRow> needs { sql.Db } fa
 /// One search hit: where a file came from and where its bytes live.
 @derive(sql.Row, Eq, Show)
 pub struct Hit {
+    pub id: i64,
     pub drive: str,
     pub path: str,
     pub size: i64,
+    pub mtime_ns: i64,
     pub state: str,
     pub discs: str,
 }
 
-/// The full-text query for what a person typed: every word must start a word of the path.
-/// (Blood's SQLite engine refuses FTS5 `OR`, so words are only AND-ed.)
-pub fn fts_query(text: str) -> str {
+/// The full-text query for name words: every word (or quoted phrase) must start a word of
+/// the path. Blood's SQLite engine refuses FTS5 `OR`, so `search` ORs names with subqueries.
+pub fn fts_match(words: [str]) -> str {
     let q = ""
-    for w in text.split(" ") {
+    for w in words {
         let word = w.trim().replace("\"", "")
         if word.is_empty() { continue }
         if !q.is_empty() { q.push(" ") }
@@ -445,20 +453,267 @@ pub fn fts_query(text: str) -> str {
     q
 }
 
-/// Finds files whose path contains words starting with each word of `text`.
-pub fn search(text: str, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
-    let term = fts_query(text)
-    if term.is_empty() { return [] }
+/// Finds files by what a person typed (see `parse_query`): name words, and drive, disc, type,
+/// size and date terms.
+pub fn search(text: str, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
+    search_query(parse_query(text)?, limit)?
+}
+
+/// The query picks the first `limit` matching files in the order they were recorded, through
+/// the indexes on `files`, and joins only those; sorting every match by drive and path first
+/// takes seconds on a catalog of millions. Name words that must all match drive the query
+/// through the full-text index, and so does a disc of its own.
+pub fn search_query(q: Query, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
+    if q.is_empty() { return [] }
+    let plan = search_plan(q, false)?
+    if plan.words.is_empty() { return hits_where(sql.frag("files f"), plan.joins, plan.conds, limit)? }
+    let m = fts_match(plan.words)
+    let with_match = plan.conds.clone()
+    with_match.push(sql"files_fts MATCH $m")
+    let direct = try hits_where(sql.frag("files_fts JOIN files f ON f.id = files_fts.rowid"), plan.joins, with_match, limit)
+    match move direct {
+        .Ok(hits) => return hits,
+        .Err(e) => if e != sql.Error.Internal { fail e },
+    }
+    search_by_scan(q, limit)?
+}
+
+/// The engine cannot join a word that matches about a million paths (and paging through its
+/// matches rereads them from the start). Such a word is in most paths anyway, so this reads
+/// the files in order, through the indexes the other terms use, and checks each path for the
+/// words here.
+priv fn search_by_scan(q: Query, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
+    let like = search_plan(q, true)?
+    let hits: Vec<Hit> = []
+    let after: i64 = 0
+    loop {
+        let these = like.conds.clone()
+        these.push(sql"f.id > $after")
+        let page = hits_where(sql.frag("files f"), like.joins, these, LIKE_PAGE)?
+        if page.is_empty() { break }
+        for h in move page {
+            if h.id > after { after = h.id }
+            let all = true
+            for w in like.words { if !starts_a_word(h.path, w) { all = false } }
+            if all { hits.push(move h) }
+        }
+        if hits.len().to_i64() >= limit { break }
+    }
+    hits.sort_by { a, b => a.id.cmp(b.id) }
+    if hits.len().to_i64() > limit { hits.truncate(limit.to_u64()) }
+    hits.sort_by { a, b => if a.drive != b.drive { a.drive.cmp(b.drive) } else { a.path.cmp(b.path) } }
+    hits
+}
+
+/// Files a search that cannot use the full-text index reads at a time.
+priv const LIKE_PAGE: i64 = 5000
+
+/// A search as joins and conditions on `files f`, and the name words every file must have.
+/// With `like`, names are matched with LIKE instead of the full-text index; the words then
+/// still need `starts_a_word`.
+priv struct SearchPlan {
+    words: Vec<str>,
+    joins: sql.Query,
+    conds: Vec<sql.Query>,
+}
+
+priv fn search_plan(q: Query, like: bool) -> SearchPlan needs { sql.Db } fails { sql.Error, BadQuery } {
+    let words: Vec<str> = []
+    let joins = sql.frag("")
+    let n_joins: u64 = 0
+    let conds: Vec<sql.Query> = []
+    for g in q.groups {
+        if g.len() == 1 && g[0].field == Field.Name {
+            if like {
+                for w in g[0].value.split(" ") {
+                    if w.trim().is_empty() { continue }
+                    words.push(w.trim().clone())
+                    conds.push(name_like(w.trim()))
+                }
+            } else {
+                words.push(g[0].value.clone())
+            }
+            continue
+        }
+        if g.len() == 1 && g[0].field == Field.Disc {
+            let id = disc_id(g[0].value)?
+            let dp = sql.unsafe_raw("dp$n_joins")
+            joins = sql"$joins JOIN (SELECT DISTINCT content_id FROM pieces WHERE disc_id = $id) $dp ON $dp.content_id = f.content_id"
+            n_joins += 1
+            continue
+        }
+        let ors: Vec<sql.Query> = []
+        for t in g { ors.push(if like && t.field == Field.Name { name_like(t.value) } else { term_sql(t)? }) }
+        conds.push(sql.or_all(ors))
+    }
+    SearchPlan { words, joins, conds }
+}
+
+/// Paths that hold `word` anywhere, ignoring ASCII case.
+priv fn name_like(word: str) -> sql.Query {
+    let pat = "%${word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+    sql"f.path LIKE $pat ESCAPE '\\'"
+}
+
+/// Whether a word of `path` starts with `word`, ignoring ASCII case, as the full-text index
+/// matches it. Words are runs of letters and digits; any non-ASCII byte counts as a letter.
+pub fn starts_a_word(path: str, word: str) -> bool {
+    let p = ascii_lower(path)
+    let w = ascii_lower(word)
+    if w.is_empty() { return true }
+    let at: u64 = 0
+    loop {
+        let i = p.find_from(w, at) ?? std.u64.MAX
+        if i == std.u64.MAX { return false }
+        if i == 0 || !word_byte(p.byte(i - 1)) { return true }
+        at = i + 1
+    }
+}
+
+priv fn word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80 }
+
+/// The first `limit` files of `from` that meet every condition, with where their bytes are.
+priv fn hits_where(from: sql.Query, joins: sql.Query, conds: [sql.Query], limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all(conds)
+    let picked = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.content_id AS content_id FROM $from $joins $filter ORDER BY f.id LIMIT $limit"
     sql"""
-SELECT d.label AS drive, f.path AS path, f.size AS size, c.state AS state,
+SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.state AS state,
   COALESCE(group_concat(DISTINCT dc.label), '') AS discs
-FROM files_fts JOIN files f ON f.id = files_fts.rowid
+FROM ($picked) f
 JOIN drives d ON d.id = f.drive_id JOIN contents c ON c.id = f.content_id
 LEFT JOIN pieces p ON p.content_id = c.id
 LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
-WHERE files_fts MATCH $term
-GROUP BY f.id ORDER BY d.label, f.path LIMIT $limit
+GROUP BY f.id ORDER BY d.label, f.path
 """.query_as<Hit>()?
+}
+
+priv fn drive_id(label: str) -> i64 needs { sql.Db } fails { sql.Error, BadQuery } {
+    let found = sql"SELECT id FROM drives WHERE lower(label) = lower($label)".query_opt<IdRow>()?
+    let .Some(r) = found else { fail BadQuery { reason: "No drive is labelled $label." } }
+    r.id
+}
+
+priv fn disc_id(label: str) -> i64 needs { sql.Db } fails { sql.Error, BadQuery } {
+    let found = sql"SELECT id FROM discs WHERE lower(label) = lower($label)".query_opt<IdRow>()?
+    let .Some(r) = found else { fail BadQuery { reason: "No disc is labelled $label." } }
+    r.id
+}
+
+/// One term as a condition on `files f`. Open-ended ranges leave their side out, so the
+/// engine can use an index on the other.
+priv fn term_sql(t: Term) -> sql.Query needs { sql.Db } fails { sql.Error, BadQuery } {
+    match t.field {
+        .Name => {
+            let m = fts_match([t.value.clone()])
+            sql"f.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $m)"
+        },
+        .Drive => {
+            let id = drive_id(t.value)?
+            sql"f.drive_id = $id"
+        },
+        .Disc => {
+            let id = disc_id(t.value)?
+            sql"f.content_id IN (SELECT content_id FROM pieces WHERE disc_id = $id)"
+        },
+        .Kind => sql"f.ext IN ${sql.list(exts_for_kind(t.value))}",
+        .Ext => {
+            let e = t.value.clone()
+            sql"f.ext = $e"
+        },
+        .Mime => sql"f.ext IN ${sql.list(exts_for_mime(t.value))}",
+        .Size => {
+            let (lo, hi) = size_range(t.value)?
+            sql.and_all([
+                if lo > 0 { sql"f.size >= $lo" } else { sql.frag("") },
+                if hi < std.i64.MAX { sql"f.size <= $hi" } else { sql.frag("") },
+                if lo == 0 && hi == std.i64.MAX { sql.frag("f.size >= 0") } else { sql.frag("") },
+            ])
+        },
+        .Modified => {
+            let (lo, hi) = date_range(t.value)?
+            sql.and_all([
+                if lo > std.i64.MIN { sql"f.mtime_ns >= $lo" } else { sql.frag("") },
+                if hi < std.i64.MAX { sql"f.mtime_ns < $hi" } else { sql.frag("") },
+            ])
+        },
+        .Created => {
+            let (lo, hi) = date_range(t.value)?
+            // 0 means the drive did not say when the file was created.
+            sql.and_all([
+                if lo > std.i64.MIN { sql"f.birth_ns >= $lo" } else { sql.frag("") },
+                if hi < std.i64.MAX { sql"f.birth_ns < $hi" } else { sql.frag("") },
+                sql.frag("f.birth_ns <> 0"),
+            ])
+        },
+    }
+}
+
+/// `ext_of(path)` in SQL: `pre` is the last part of the path up to its last dot, so a name
+/// with no dot, or only a leading one, has no extension. Only ASCII letters are lowered.
+priv const EXT_SQL: str = """
+CASE WHEN length(rtrim(substr(path, length(rtrim(path, replace(path, '/', ''))) + 1),
+    replace(substr(path, length(rtrim(path, replace(path, '/', ''))) + 1), '.', ''))) <= 1 THEN ''
+  ELSE lower(substr(substr(path, length(rtrim(path, replace(path, '/', ''))) + 1),
+    length(rtrim(substr(path, length(rtrim(path, replace(path, '/', ''))) + 1),
+      replace(substr(path, length(rtrim(path, replace(path, '/', ''))) + 1), '.', ''))) + 1)) END
+"""
+
+/// The indexes searches use, created once every file has its type. The last one marks the
+/// catalog as ready (see `begin_type_fill`).
+priv fn search_index_sql(i: i64) -> str {
+    match i {
+        0 => "CREATE INDEX IF NOT EXISTS files_ext ON files(ext)",
+        1 => "CREATE INDEX IF NOT EXISTS files_size ON files(size)",
+        2 => "CREATE INDEX IF NOT EXISTS files_mtime ON files(mtime_ns)",
+        _ => "CREATE INDEX IF NOT EXISTS files_birth ON files(birth_ns)",
+    }
+}
+priv const SEARCH_INDEXES: i64 = 4
+
+/// Filling in the types of files recorded before catalog v4 and adding the search indexes,
+/// a chunk at a time: an existing catalog of millions of files takes minutes, so the app does
+/// it while the worker is idle and `spoon search` shows its progress.
+@derive(Eq, Show)
+pub struct TypeFill {
+    /// Files up to this id have their types.
+    pub done_id: i64,
+    pub last_id: i64,
+    /// Search indexes made so far.
+    pub indexes: i64,
+}
+
+/// Where filling in types stands, or `None` when the catalog is ready for every search.
+pub fn begin_type_fill() -> Option<TypeFill> needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'files_birth'".scalar<i64>()? > 0 { return .None }
+    let last = sql"SELECT COALESCE(max(id), 0) FROM files".scalar<i64>()?
+    .Some(TypeFill { done_id: 0, last_id: last, indexes: 0 })
+}
+
+/// Files the engine updates in one chunk: about a third of a second.
+pub const FILL_ROWS: i64 = 5000
+
+/// Does the next chunk: fills in types for up to `FILL_ROWS` files, or makes the next index.
+/// Returns true once the catalog is ready.
+pub fn TypeFill.step(mut f: TypeFill) -> bool needs { sql.Db } fails { sql.Error } {
+    if f.done_id < f.last_id {
+        let lo = f.done_id
+        let hi = lo + FILL_ROWS
+        let _ = sql"UPDATE files SET ext = ${sql.frag(EXT_SQL)} WHERE id > $lo AND id <= $hi AND ext IS NULL".exec()?
+        f.done_id = std.num.min(hi, f.last_id)
+        return false
+    }
+    sql.exec_script(search_index_sql(f.indexes))?
+    f.indexes += 1
+    f.indexes >= SEARCH_INDEXES
+}
+
+/// How far along filling in types is, from 0 to 1. Each index counts as much as a tenth of
+/// the files.
+pub fn TypeFill.fraction(f: TypeFill) -> f64 {
+    let rows = std.num.max(f.last_id, 1).to_f64()
+    let idx = rows / 10.0
+    let total = rows + idx * SEARCH_INDEXES.to_f64()
+    (f.done_id.to_f64() + idx * f.indexes.to_f64()) / total
 }
 
 /// Totals for `status`.
@@ -536,7 +791,101 @@ test "a 0.0.1 catalog's failed copies keep counting as failures after the upgrad
 }
 
 test "typed words become quoted prefix terms" {
-    assert fts_query("  tax  2019 ") == "\"tax\"* \"2019\"*"
-    assert fts_query("say \"hi\"") == "\"say\"* \"hi\"*"
-    assert fts_query("   ") == ""
+    assert fts_match(["tax", " 2019 "]) == "\"tax\"* \"2019\"*"
+    assert fts_match(["say \"hi\""]) == "\"say hi\"*"
+    assert fts_match(["   "]) == ""
+}
+
+priv fn hit_paths(text: str) -> Vec<str> needs { sql.Db } fails { sql.Error, BadQuery } {
+    let out: Vec<str> = []
+    for h in search(text, 50)? { out.push("${h.drive}/${h.path}") }
+    out
+}
+
+test "searches filter by drive, disc, type, size and dates, with OR" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
+        let b = begin_drive("HDD-002", "/Volumes/B", no_volume_id(), "")?
+        let y2005 = days_from_civil(2005, 6, 1) * 86_400_000_000_000
+        let y2015 = days_from_civil(2015, 6, 1) * 86_400_000_000_000
+        let born = FileInfo { mode: 0, birth_ns: y2005, xattrs: [] }
+        let _ = record_file(a.id, "Photos/beach.JPG", 3_000_000, y2005, born, hash_bytes(b"beach"), "/s/1", "HDD-001/1")?
+        let _ = record_file(a.id, "Notes/todo.md", 200, y2015, plain_file(), hash_bytes(b"todo"), "/s/2", "HDD-001/2")?
+        let _ = record_file(a.id, "Notes/old.txt", 100, y2005, plain_file(), hash_bytes(b"old"), "/s/3", "HDD-001/3")?
+        let _ = record_file(b.id, "Video/tape.mov", 9_000_000_000, y2015, plain_file(), hash_bytes(b"tape"), "/s/4", "HDD-002/4")?
+        let _ = record_file(b.id, "Photos/beach copy.png", 2_000, y2015, plain_file(), hash_bytes(b"copy"), "/s/5", "HDD-002/5")?
+        let _ = sql"INSERT INTO discs(label, state, capacity, created_at) VALUES('DISC-0001', 'verified', 1, 'x')".exec()?
+        let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path) SELECT 1, content_id, 1, 1, 0, size, 'x' FROM files WHERE path LIKE 'Video/%' OR path LIKE 'Notes/todo%'".exec()?
+        assert hit_paths("type:image")? == ["HDD-001/Photos/beach.JPG", "HDD-002/Photos/beach copy.png"]
+        assert hit_paths("type:image OR mime:text/markdown")? == ["HDD-001/Notes/todo.md", "HDD-001/Photos/beach.JPG", "HDD-002/Photos/beach copy.png"]
+        assert hit_paths("type:image drive:hdd-002")? == ["HDD-002/Photos/beach copy.png"]
+        assert hit_paths("size:>1GB")? == ["HDD-002/Video/tape.mov"]
+        assert hit_paths("size:100..200")? == ["HDD-001/Notes/old.txt", "HDD-001/Notes/todo.md"]
+        assert hit_paths("modified:<2010")? == ["HDD-001/Notes/old.txt", "HDD-001/Photos/beach.JPG"]
+        assert hit_paths("modified:>=2015-06-01 notes")? == ["HDD-001/Notes/todo.md"]
+        // Only files whose creation time the drive gave match created:.
+        assert hit_paths("created:2005")? == ["HDD-001/Photos/beach.JPG"]
+        assert hit_paths("disc:DISC-0001")? == ["HDD-001/Notes/todo.md", "HDD-002/Video/tape.mov"]
+        assert hit_paths("disc:DISC-0001 OR type:image drive:HDD-002")? == ["HDD-002/Photos/beach copy.png", "HDD-002/Video/tape.mov"]
+        assert hit_paths("beach OR tape")? == ["HDD-001/Photos/beach.JPG", "HDD-002/Photos/beach copy.png", "HDD-002/Video/tape.mov"]
+        assert hit_paths("beach copy")? == ["HDD-002/Photos/beach copy.png"]
+        assert hit_paths("\"beach copy\" OR todo size:<1MB")? == ["HDD-001/Notes/todo.md", "HDD-002/Photos/beach copy.png"]
+        // The way round the engine's limit on very common words finds the same files.
+        for text in ["beach", "beach copy", "photos type:image", "\"beach copy\" OR todo size:<1MB", "PHOTO drive:HDD-002"] {
+            let a: Vec<str> = []
+            for h in search(text, 50)? { a.push(h.path.clone()) }
+            let b: Vec<str> = []
+            for h in search_by_scan(parse_query(text)?, 50)? { b.push(h.path.clone()) }
+            assert a == b
+        }
+        assert search_by_scan(parse_query("beach")?, 1)?.len() == 1
+        assert starts_a_word("Photos/2019/IMG_1.JPG", "img")
+        assert !starts_a_word("Photos/profile.txt", "file")
+        assert starts_a_word("a/b_file.txt", "file")
+        let tape = search("tape", 5)?
+        assert tape[0].discs == "DISC-0001"
+        assert tape[0].mtime_ns == y2015
+        let nodrive: Option<Vec<Hit>> = try search("drive:HDD-009", 5)
+        assert nodrive.is_none()
+        let nodisc: Option<Vec<Hit>> = try search("disc:DISC-0009", 5)
+        assert nodisc.is_none()
+        assert search("   ", 5)?.is_empty()
+    }
+}
+
+test "an older catalog gets its files' types without copying anything again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate([
+            sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 },
+            sql.Migration { version: 2, name: "catalog_v2", up: SCHEMA_V2 },
+            sql.Migration { version: 3, name: "catalog_v3", up: SCHEMA_V3 },
+        ])?
+        let _ = sql"INSERT INTO drives(label, source, state, added_at) VALUES('HDD-001', '/V', 'backed_up', 'x')".exec()?
+        let paths = ["Photos/IMG_1.JPG", "a/.profile", "old.v2/README", "a/.x.tar.GZ", "trailing.", "Zoë/Résumé.Pages", "Ünïcode/Ä.ÄB", "plain"]
+        let i: i64 = 0
+        for p in paths {
+            i += 1
+            let id = i * 3000
+            let _ = sql"INSERT INTO contents(id, sha256, blake3, size, disc_path, state) VALUES($id, ${"h$id"}, 'b', 1, 'x', 'verified')".exec()?
+            let _ = sql"INSERT INTO files(id, drive_id, path, size, mtime_ns, content_id) VALUES($id, 1, $p, 1, 0, $id)".exec()?
+            let _ = sql"INSERT INTO files_fts(rowid, path) VALUES($id, $p)".exec()?
+        }
+        migrate()?
+        assert search("type:image", 5)?.is_empty()
+        let .Some(fill) = begin_type_fill()? else { assert false; return }
+        let steps: u64 = 0
+        while !fill.step()? {
+            steps += 1
+            assert fill.fraction() < 1.0
+        }
+        // 24000 / 5000 rounds up to 5 chunks, then one step per index.
+        assert steps == 5 + 3
+        assert begin_type_fill()? == .None
+        for p in paths {
+            assert sql"SELECT ext FROM files WHERE path = $p".scalar<str>()? == ext_of(p)
+        }
+        assert search("type:image", 5)?[0].path == "Photos/IMG_1.JPG"
+        assert search("ext:pages", 5)?[0].path == "Zoë/Résumé.Pages"
+    }
 }

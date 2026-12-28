@@ -27,8 +27,10 @@ drag Spoon to Applications. It is signed and notarized.
   disc needs you, the window says what to do (insert a blank, put a disc back for checking)
   with Continue and Stop buttons, and macOS shows a notification. Burn a disc now burns what
   is waiting even if the disc will not be full.
-- **Catalog** searches every drive by file and folder names, and browses each drive folder by
-  folder, showing where every file is (which disc, or waiting for one) and what was skipped.
+- **Catalog** searches every drive by name, drive, disc, file type, size and date, and browses
+  each drive folder by folder, showing where every file is (which disc, or waiting for one)
+  and what was skipped. Advanced search builds a search with pickers and shows it typed out
+  (see [Search](#search)); click a result to open its folder.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
   builds and checks real disc images but never writes a disc. Try a whole drive there first.
 
@@ -78,10 +80,35 @@ spoon ingest /Volumes/Other -l HDD-002    # more drives fill discs together
 spoon burn                                # burn and verify full discs, asking for blanks
 spoon burn --finish                       # also burn the last, partly full disc
 spoon status                              # what is archived, waiting, or could not be read
-spoon search tax 2019                     # find files across every drive
+spoon search tax 2019                     # find files across every drive (see Search below)
 spoon accept-failures HDD-001             # archive a drive without files it could not read
 spoon coaster DISC-0007                   # give up on a burned disc that will not mount
 ```
+
+### Search
+
+`spoon search` and the Catalog's search box take the same searches. Words match the starts of
+words in paths (`tax 2019` finds `Taxes/2019 return.pdf`); put a phrase in quotes. Filters
+narrow it down:
+
+| Filter | Example | Matches |
+|---|---|---|
+| `drive:` | `drive:HDD-001` | files copied from that drive |
+| `disc:` | `disc:DISC-0003` | files with bytes on that disc |
+| `type:` | `type:image` | a kind: image, video, audio, document, text, archive, code or font |
+| `ext:` | `ext:psd` | an extension |
+| `mime:` | `mime:text/markdown`, `mime:image/*` | a MIME type, by extension |
+| `size:` | `size:>1GB`, `size:<=500KB`, `size:1MB..10MB` | sizes, in decimal units |
+| `modified:` | `modified:<2010`, `modified:2008-06`, `modified:2005..2009` | when it last changed |
+| `created:` | `created:>=2015-01-01` | when it was created, where the drive recorded it |
+
+Every term must match. `OR` (or `or`) joins the terms beside it, and a comma does the same
+within one filter: `type:image OR mime:text/markdown drive:HDD-001` finds images and Markdown
+files on HDD-001, and so does `type:image,text/markdown drive:HDD-001`. `<2010` means before
+2010, `<=2010` up to the end of 2010, `>2010` from 2011, and `2005..2009` both years and those
+between; dates are in UTC. File types come from extensions. A catalog made before Spoon could
+search by type learns its files' types once: the app does it while it has no job, and
+`spoon search` does it the first time a search needs it.
 
 `ingest` skips things the operating system rebuilds, such as `.Spotlight-V100` and
 `$Recycle.Bin`, on every drive. System folders such as `/System`, `/Windows` and `/dev` are

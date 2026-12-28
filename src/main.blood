@@ -39,9 +39,9 @@ pub enum Cmd {
     },
     @cli.Command(help: "Show what is archived, queued, and waiting.")
     Status,
-    @cli.Command(help: "Find files by name across every drive.")
+    @cli.Command(help: "Find files across every drive by name, drive, disc, type, size and date. Words match the starts of words in paths; filter with drive:, disc:, type: (image, video, audio, document, text, archive, code, font), ext:, mime:, size: and modified: or created:, and join terms with OR.")
     Search {
-        @cli.Command(positional: true, help: "Words that start words in the path")
+        @cli.Command(positional: true, help: "Words and filters, such as: tax type:document drive:HDD-001 size:>1MB modified:<2010")
         words: Vec<str>,
         @cli.Command(short: "n", help: "Most results to show", default: "50")
         limit: u64,
@@ -256,13 +256,23 @@ priv fn status_report(h: Home) needs { sql.Db, std.sys.Stdio, std.sys.Process } 
     say("staging:  ${fmt_bytes(free_space(h.root)?)} free at ${h.root}")?
 }
 
-priv fn search_report(words: str, limit: u64) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
-    let hits = search(words, limit.to_i64())?
+priv fn search_report(words: str, limit: u64) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error, std.sys.IoError, Stop } {
+    let q = try { parse_query(words)? } catch { BadQuery { reason } => fail Stop { reason } }
+    // A catalog from before file types learns them once, here, the first time it is asked.
+    if q.uses_types() {
+        if begin_type_fill()? is .Some(fill) {
+            let p = Progress.start("reading file types", 1000, false)
+            while !fill.step()? { p.set((fill.fraction() * 1000.0).to_u64()) }
+            p.finish("every file has its type")
+        }
+    }
+    let hits = try { search_query(q, limit.to_i64())? } catch { BadQuery { reason } => fail Stop { reason }, _ => ? }
     for hit in hits {
         let where_ = if hit.discs.is_empty() { hit.state.clone() } else { "on ${hit.discs}" }
-        say("${hit.drive}/${hit.path}  ${fmt_bytes(hit.size.to_u64())}  $where_")?
+        say("${hit.drive}/${hit.path}  ${fmt_bytes(hit.size.to_u64())}  ${day_text(hit.mtime_ns)}  $where_")?
     }
     if hits.is_empty() { say("no matches")? }
+    if hits.len() == limit { say("(the first $limit matches; --limit shows more)")? }
 }
 
 pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

@@ -1,0 +1,797 @@
+namespace spoon
+
+/// What a search term looks at. `Name` is a word of the path; the rest are typed as
+/// `field:value`, such as `type:image` or `size:>1GB`.
+@derive(Copy, Eq, Show)
+pub enum Field { Name, Drive, Disc, Kind, Ext, Mime, Size, Modified, Created }
+
+pub fn Field.key(f: Field) -> str {
+    match f {
+        .Name => "name", .Drive => "drive", .Disc => "disc", .Kind => "type", .Ext => "ext",
+        .Mime => "mime", .Size => "size", .Modified => "modified", .Created => "created",
+    }
+}
+
+/// The field a typed `key:` names, if any. Keys are not case-sensitive.
+pub fn field_named(key: str) -> Option<Field> {
+    match key.lower() {
+        "name" => .Some(Field.Name),
+        "drive" => .Some(Field.Drive),
+        "disc" | "disk" => .Some(Field.Disc),
+        "type" | "kind" => .Some(Field.Kind),
+        "ext" | "extension" => .Some(Field.Ext),
+        "mime" => .Some(Field.Mime),
+        "size" => .Some(Field.Size),
+        "modified" | "mtime" => .Some(Field.Modified),
+        "created" | "born" => .Some(Field.Created),
+        _ => .None,
+    }
+}
+
+/// One condition: a field and its value, checked and in the form `Query.text` writes back.
+@derive(Eq, Show)
+pub struct Term {
+    pub field: Field,
+    pub value: str,
+}
+
+/// A search: a file matches when it matches every group, and it matches a group when it
+/// matches any term in it. `type:image OR mime:text/markdown drive:HDD-001` is two groups:
+/// the first holds both type terms, so OR binds the terms on either side of it.
+@derive(Eq, Show)
+pub struct Query {
+    pub groups: Vec<Vec<Term>>,
+}
+
+/// Why a typed search cannot run, in words for the person who typed it.
+@derive(Eq, Show)
+pub struct BadQuery {
+    pub reason: str,
+}
+
+/// A file extension Spoon knows: its MIME type and its broad kind.
+@derive(Eq, Show)
+pub struct FileType {
+    pub ext: str,
+    pub mime: str,
+    pub kind: str,
+}
+
+/// The broad kinds `type:` takes, in the order the advanced search shows them.
+pub fn kinds() -> Vec<str> { ["image", "video", "audio", "document", "text", "archive", "code", "font"] }
+
+/// What each kind is called in the advanced search.
+pub fn kind_title(kind: str) -> str {
+    match kind {
+        "image" => "Images", "video" => "Videos", "audio" => "Audio", "document" => "Documents",
+        "text" => "Text", "archive" => "Archives", "code" => "Code", "font" => "Fonts",
+        _ => kind.clone(),
+    }
+}
+
+priv fn add_types(mut out: Vec<FileType>, kind: str, entries: [str]) {
+    // Each entry is "ext mime", such as "jpg image/jpeg".
+    for e in entries {
+        let at = e.find(" ") ?? 0
+        out.push(FileType { ext: e[..at].clone(), mime: e[at + 1..].clone(), kind: kind.clone() })
+    }
+}
+
+/// Every extension Spoon knows the type of. A file's type comes from its name, so a file
+/// without a known extension has no kind or MIME type.
+pub fn file_types() -> Vec<FileType> {
+    let out: Vec<FileType> = []
+    add_types(mut out, "image", [
+        "jpg image/jpeg", "jpeg image/jpeg", "jpe image/jpeg", "png image/png", "gif image/gif",
+        "tif image/tiff", "tiff image/tiff", "bmp image/bmp", "heic image/heic", "heif image/heif",
+        "webp image/webp", "avif image/avif", "psd image/vnd.adobe.photoshop", "svg image/svg+xml",
+        "ico image/vnd.microsoft.icon", "icns image/icns", "pict image/x-pict", "pct image/x-pict",
+        "jp2 image/jp2", "xcf image/x-xcf", "dng image/x-adobe-dng", "cr2 image/x-canon-cr2",
+        "cr3 image/x-canon-cr3", "crw image/x-canon-crw", "nef image/x-nikon-nef",
+        "arw image/x-sony-arw", "orf image/x-olympus-orf", "raf image/x-fuji-raf",
+        "rw2 image/x-panasonic-rw2", "pef image/x-pentax-pef", "srw image/x-samsung-srw",
+    ])
+    add_types(mut out, "video", [
+        "mp4 video/mp4", "m4v video/x-m4v", "mov video/quicktime", "qt video/quicktime",
+        "avi video/x-msvideo", "mkv video/x-matroska", "wmv video/x-ms-wmv", "flv video/x-flv",
+        "webm video/webm", "mpg video/mpeg", "mpeg video/mpeg", "m2v video/mpeg", "mts video/mp2t",
+        "m2ts video/mp2t", "vob video/dvd", "3gp video/3gpp", "3g2 video/3gpp2", "dv video/x-dv",
+        "ogv video/ogg", "asf video/x-ms-asf", "rm video/vnd.rn-realvideo",
+    ])
+    add_types(mut out, "audio", [
+        "mp3 audio/mpeg", "m4a audio/mp4", "m4b audio/mp4", "m4p audio/mp4", "aac audio/aac",
+        "wav audio/wav", "aif audio/aiff", "aiff audio/aiff", "aifc audio/aiff", "flac audio/flac",
+        "ogg audio/ogg", "oga audio/ogg", "opus audio/opus", "wma audio/x-ms-wma", "mid audio/midi",
+        "midi audio/midi", "caf audio/x-caf", "amr audio/amr", "ra audio/vnd.rn-realaudio",
+        "au audio/basic", "snd audio/basic",
+    ])
+    add_types(mut out, "document", [
+        "pdf application/pdf", "doc application/msword",
+        "docx application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls application/vnd.ms-excel",
+        "xlsx application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt application/vnd.ms-powerpoint",
+        "pptx application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt application/vnd.oasis.opendocument.text",
+        "ods application/vnd.oasis.opendocument.spreadsheet",
+        "odp application/vnd.oasis.opendocument.presentation", "rtf application/rtf",
+        "pages application/vnd.apple.pages", "numbers application/vnd.apple.numbers",
+        "key application/vnd.apple.keynote", "epub application/epub+zip",
+        "mobi application/x-mobipocket-ebook", "wpd application/vnd.wordperfect",
+        "wps application/vnd.ms-works", "ps application/postscript", "eps application/postscript",
+        "indd application/x-indesign", "ai application/illustrator",
+    ])
+    add_types(mut out, "text", [
+        "txt text/plain", "text text/plain", "log text/plain", "nfo text/plain", "md text/markdown",
+        "markdown text/markdown", "csv text/csv", "tsv text/tab-separated-values", "html text/html",
+        "htm text/html", "xml application/xml", "json application/json", "yaml application/yaml",
+        "yml application/yaml", "ini text/plain", "tex application/x-tex", "vcf text/vcard",
+        "ics text/calendar", "srt application/x-subrip",
+    ])
+    add_types(mut out, "code", [
+        "c text/x-c", "h text/x-c", "cpp text/x-c++", "cc text/x-c++", "cxx text/x-c++",
+        "hpp text/x-c++", "m text/x-objective-c", "mm text/x-objective-c++", "swift text/x-swift",
+        "py text/x-python", "js text/javascript", "java text/x-java", "rb text/x-ruby",
+        "php application/x-httpd-php", "sh application/x-sh", "pl text/x-perl", "go text/x-go",
+        "rs text/x-rust", "cs text/x-csharp", "css text/css", "sql application/sql",
+        "pas text/x-pascal", "bas text/x-basic", "asm text/x-asm", "lua text/x-lua",
+        "kt text/x-kotlin", "scpt application/x-applescript", "applescript text/x-applescript",
+        "bat application/x-bat", "vb text/x-vb",
+    ])
+    add_types(mut out, "archive", [
+        "zip application/zip", "rar application/vnd.rar", "7z application/x-7z-compressed",
+        "tar application/x-tar", "gz application/gzip", "tgz application/gzip",
+        "bz2 application/x-bzip2", "xz application/x-xz", "sit application/x-stuffit",
+        "sitx application/x-stuffitx", "hqx application/mac-binhex40", "cab application/vnd.ms-cab-compressed",
+        "lzh application/x-lzh", "dmg application/x-apple-diskimage",
+        "sparseimage application/x-apple-diskimage", "iso application/x-iso9660-image",
+        "toast application/x-toast", "img application/x-raw-disk-image",
+    ])
+    add_types(mut out, "font", [
+        "ttf font/ttf", "otf font/otf", "ttc font/collection", "woff font/woff", "woff2 font/woff2",
+        "dfont application/x-dfont", "pfb application/x-font-type1", "pfm application/x-font-type1",
+    ])
+    out
+}
+
+/// The extension a search sees for `path`: lowercase ASCII after the last `.` of its last
+/// part, or empty when there is none or the name only starts with one (such as `.profile`).
+/// `EXT_SQL` computes the same in SQL for catalogs recorded before file types.
+pub fn ext_of(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1 } }
+    let dot: u64 = 0
+    let found = false
+    for i in start..path.len() {
+        if path.byte(i) == '.' {
+            dot = i
+            found = true
+        }
+    }
+    if !found || dot == start { return "" }
+    ascii_lower(path[dot + 1..].clone())
+}
+
+/// SQLite's `lower()` changes only ASCII letters, so the extension does the same.
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// One piece of a typed search between spaces. Quotes keep spaces inside a piece, as in
+/// `"tax return"` or `drive:"Old Mac"`; `quote_at` is where the first quote was (the end of
+/// the text when there was none), so `"type:image"` stays a name and `"or"` stays a word.
+priv struct Token {
+    text: str,
+    quote_at: u64,
+}
+
+priv fn tokens(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let cur = std.bytes.Bytes.new()
+    let quote_at = std.u64.MAX
+    let inside = false
+    let any = false
+    for i in 0..text.len() + 1 {
+        let c: u8 = if i < text.len() { text.byte(i) } else { ' ' }
+        if c == '"' {
+            if quote_at == std.u64.MAX { quote_at = cur.len() }
+            inside = !inside
+            any = true
+            continue
+        }
+        if !inside && (c == ' ' || c == '\t' || c == '\n') {
+            if any {
+                let t = cur.to_str() ?? ""
+                let at = std.num.min(quote_at, t.len())
+                out.push(Token { text: t, quote_at: at })
+            }
+            cur.clear()
+            quote_at = std.u64.MAX
+            any = false
+            continue
+        }
+        cur.push_byte(c)
+        any = true
+    }
+    out
+}
+
+/// Reads a typed search. Words match the starts of words in paths, as before; `field:value`
+/// terms filter by drive, disc, type, extension, MIME type, size and dates; `OR` (or `or`)
+/// joins the terms on either side of it, and a comma does the same within one field, as in
+/// `type:image,video`. Parentheses are not needed and are ignored.
+pub fn parse_query(text: str) -> Query fails { BadQuery } {
+    let groups: Vec<Vec<Term>> = []
+    let cur: Vec<Term> = []
+    let join = false
+    for t in tokens(text) {
+        let word = if t.quote_at == t.text.len() { strip_parens(t.text) } else { t.text.clone() }
+        if t.quote_at == t.text.len() && word.lower() == "or" {
+            if cur.is_empty() || join { fail BadQuery { reason: "OR needs a search term on each side, as in type:image OR type:video." } }
+            join = true
+            continue
+        }
+        let terms = parse_token(word, std.num.min(t.quote_at, word.len()))?
+        if terms.is_empty() { continue }
+        if join {
+            for x in move terms { cur.push(move x) }
+            join = false
+        } else {
+            if !cur.is_empty() { groups.push(std.mem.take(mut cur)) }
+            cur = terms
+        }
+    }
+    if join { fail BadQuery { reason: "OR needs a search term on each side, as in type:image OR type:video." } }
+    if !cur.is_empty() { groups.push(move cur) }
+    Query { groups }
+}
+
+priv fn strip_parens(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) == '(' { a += 1 }
+    while b > a && s.byte(b - 1) == ')' { b -= 1 }
+    s[a..b].clone()
+}
+
+/// Whether a word has a letter or digit for the full-text index to match (any non-ASCII
+/// character counts).
+priv fn has_word(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80 { return true }
+    }
+    false
+}
+
+priv fn parse_token(word: str, quote_at: u64) -> Vec<Term> fails { BadQuery } {
+    let colon = word.find(":") ?? std.u64.MAX
+    if colon != std.u64.MAX && colon > 0 && colon < quote_at {
+        if field_named(word[..colon]) is .Some(f) {
+            let value: str = word[colon + 1..].clone()
+            if f != Field.Name { return field_terms(f, value)? }
+            return if has_word(value) { [Term { field: .Name, value }] } else { [] }
+        }
+    }
+    if has_word(word) { [Term { field: .Name, value: word.clone() }] } else { [] }
+}
+
+priv fn example(f: Field) -> str {
+    match f {
+        .Name => "name:tax", .Drive => "drive:HDD-001", .Disc => "disc:DISC-0003", .Kind => "type:image",
+        .Ext => "ext:jpg", .Mime => "mime:text/markdown", .Size => "size:>1GB",
+        .Modified => "modified:<2010", .Created => "created:2005..2008",
+    }
+}
+
+priv fn field_terms(f: Field, raw: str) -> Vec<Term> fails { BadQuery } {
+    let out: Vec<Term> = []
+    // Sizes and dates take ranges, not lists.
+    let parts = if f == Field.Size || f == Field.Modified || f == Field.Created { let one: Vec<str> = [raw.clone()]; one } else { raw.split(",") }
+    for p in parts {
+        let v = p.trim()
+        if v.is_empty() { continue }
+        out.push(check_term(f, v)?)
+    }
+    if out.is_empty() { fail BadQuery { reason: "${f.key()}: needs a value, such as ${example(f)}." } }
+    out
+}
+
+/// Checks one field's value and puts it in the form `Query.text` writes.
+priv fn check_term(f: Field, v: str) -> Term fails { BadQuery } {
+    match f {
+        .Drive | .Disc => {
+            if !valid_label(v) { fail BadQuery { reason: "${f.key()}:$v is not a label, such as ${example(f)}." } }
+            Term { field: f, value: v.clone() }
+        },
+        .Kind => {
+            let k = v.lower()
+            if kinds().contains(k) { return Term { field: .Kind, value: k } }
+            if k.ends_with("s") && kinds().contains(k[..k.len() - 1].clone()) { return Term { field: .Kind, value: k[..k.len() - 1].clone() } }
+            if k.contains("/") { return check_term(.Mime, k)? }
+            let e = if k.starts_with(".") { k[1..].clone() } else { k.clone() }
+            for t in file_types() { if t.ext == e { return Term { field: .Ext, value: e } } }
+            fail BadQuery { reason: "type:$v is not a kind Spoon knows. Try ${std.text.join(kinds(), ", ")}, or ext:$v for an extension." }
+        },
+        .Ext => {
+            let e = ascii_lower(if v.starts_with(".") { v[1..].clone() } else { v.clone() })
+            if e.is_empty() || e.contains("/") || e.contains(".") || e.contains(" ") { fail BadQuery { reason: "ext:$v is not an extension, such as ext:jpg." } }
+            Term { field: .Ext, value: e }
+        },
+        .Mime => {
+            let m = v.lower()
+            if !m.contains("/") { fail BadQuery { reason: "mime:$v is not a MIME type, such as mime:text/markdown or mime:image/*." } }
+            if exts_for_mime(m).is_empty() { fail BadQuery { reason: "Spoon knows no extension for mime:$m. Try ext: with the extension instead." } }
+            Term { field: .Mime, value: m }
+        },
+        .Size => {
+            let _ = size_range(v)?
+            Term { field: .Size, value: v.replace(" ", "") }
+        },
+        .Modified | .Created => {
+            let _ = date_range(v)?
+            Term { field: f, value: v.clone() }
+        },
+        .Name => Term { field: .Name, value: v.clone() },
+    }
+}
+
+/// The extensions of a MIME type, or of a family such as `image/*`.
+pub fn exts_for_mime(mime: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let family = mime.ends_with("/*")
+    let stem: str = if family { mime[..mime.len() - 1].clone() } else { mime.clone() }
+    for t in file_types() {
+        if (family && t.mime.starts_with(stem)) || (!family && t.mime == mime) { out.push(t.ext.clone()) }
+    }
+    out
+}
+
+/// The extensions of a broad kind.
+pub fn exts_for_kind(kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in file_types() { if t.kind == kind { out.push(t.ext.clone()) } }
+    out
+}
+
+/// Bytes in a size such as `1GB`, `1.5 gb`, `700M`, `12k` or `512` (decimal units, as Spoon
+/// shows sizes).
+pub fn parse_size(text: str) -> i64 fails { BadQuery } {
+    let t = text.trim().lower()
+    let n: u64 = 0
+    while n < t.len() && ((t.byte(n) >= '0' && t.byte(n) <= '9') || t.byte(n) == '.') { n += 1 }
+    let num: str = t[..n].clone()
+    let unit = t[n..].trim()
+    let mult: f64 = match unit {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1e3,
+        "m" | "mb" => 1e6,
+        "g" | "gb" => 1e9,
+        "t" | "tb" => 1e12,
+        _ => fail BadQuery { reason: "$text is not a size. Write sizes like 500KB, 700MB or 1.5GB." },
+    }
+    let x = std.num.parse_f64(num) ?? -1.0
+    if num.is_empty() || x < 0.0 { fail BadQuery { reason: "$text is not a size. Write sizes like 500KB, 700MB or 1.5GB." } }
+    let bytes = x * mult
+    if bytes >= 9.0e18 { return std.i64.MAX }
+    bytes.to_i64()
+}
+
+/// The sizes `size:` takes, as the lowest and highest byte count they match:
+/// `>1GB`, `>=1GB`, `<10MB`, `<=10MB`, `1MB..10MB` (both ends included) or exactly `0`.
+pub fn size_range(v: str) -> (i64, i64) fails { BadQuery } {
+    let at = v.find("..") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let a = v[..at].trim()
+        let b = v[at + 2..].trim()
+        if a.is_empty() && b.is_empty() { fail BadQuery { reason: "size:.. needs a size on at least one side, as in size:1MB..10MB." } }
+        let lo = if a.is_empty() { 0 } else { parse_size(a)? }
+        let hi = if b.is_empty() { std.i64.MAX } else { parse_size(b)? }
+        if lo > hi { fail BadQuery { reason: "size:$v starts above where it ends." } }
+        return (lo, hi)
+    }
+    if v.starts_with(">=") { return (parse_size(v[2..])?, std.i64.MAX) }
+    if v.starts_with("<=") { return (0, parse_size(v[2..])?) }
+    if v.starts_with(">") { return (parse_size(v[1..])? + 1, std.i64.MAX) }
+    if v.starts_with("<") { return (0, parse_size(v[1..])? - 1) }
+    let n = parse_size(if v.starts_with("=") { v[1..] } else { v })?
+    (n, n)
+}
+
+/// A year, month or day as typed: `2010`, `2010-06` or `2010-06-30`. `parts` is 1, 2 or 3.
+@derive(Copy, Eq, Show)
+pub struct Period {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub parts: i64,
+}
+
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+
+/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn month_days(year: i64, month: i64) -> i64 {
+    if month == 2 { return if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+priv fn bad_date(text: str) -> BadQuery {
+    BadQuery { reason: "$text is not a date. Write a year (2010), a month (2010-06) or a day (2010-06-30), from 1900 to 2200." }
+}
+
+pub fn parse_period(text: str) -> Period fails { BadQuery } {
+    let t = text.trim()
+    let parts = t.split("-")
+    if parts.is_empty() || parts.len() > 3 { fail bad_date(t) }
+    let nums: Vec<i64> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let want: u64 = if i == 0 { 4 } else { 2 }
+        if p.len() != want && !(i > 0 && p.len() == 1) { fail bad_date(t) }
+        let n = std.num.parse_i64(p) ?? -1
+        if n < 0 { fail bad_date(t) }
+        nums.push(n)
+    }
+    let y = nums[0]
+    let m = if nums.len() > 1 { nums[1] } else { 1 }
+    let d = if nums.len() > 2 { nums[2] } else { 1 }
+    if y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { fail bad_date(t) }
+    Period { year: y, month: m, day: d, parts: nums.len().to_i64() }
+}
+
+/// The period after (`step` 1) or before (`step` -1) this one, at the same precision.
+pub fn Period.next(p: Period, step: i64) -> Period {
+    if p.parts == 1 { return Period { year: p.year + step, ..p } }
+    if p.parts == 2 {
+        let m = p.month + step
+        if m < 1 { return Period { year: p.year - 1, month: 12, ..p } }
+        if m > 12 { return Period { year: p.year + 1, month: 1, ..p } }
+        return Period { month: m, ..p }
+    }
+    let n = days_from_civil(p.year, p.month, p.day) + step
+    let d = civil_from_days(n)
+    Period { year: d.year, month: d.month, day: d.day, parts: 3 }
+}
+
+/// The date `n` days after 1970-01-01.
+pub fn civil_from_days(n: i64) -> Period {
+    let z = n + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    Period { year: y, month: m, day: d, parts: 3 }
+}
+
+/// The day of a time in nanoseconds since 1970, as 2009-03-14 (UTC).
+pub fn day_text(ns: i64) -> str {
+    let days = if ns >= 0 { ns / NS_PER_DAY } else { (ns + 1) / NS_PER_DAY - 1 }
+    civil_from_days(days).text()
+}
+
+/// When the period starts, in nanoseconds since 1970 (UTC).
+pub fn Period.start_ns(p: Period) -> i64 { days_from_civil(p.year, p.month, p.day) * NS_PER_DAY }
+
+pub fn Period.text(p: Period) -> str {
+    let mm = if p.month < 10 { "0${p.month}" } else { "${p.month}" }
+    let dd = if p.day < 10 { "0${p.day}" } else { "${p.day}" }
+    if p.parts == 1 { "${p.year}" } else if p.parts == 2 { "${p.year}-$mm" } else { "${p.year}-$mm-$dd" }
+}
+
+/// The times `modified:` and `created:` take, as a start (included) and an end (left out) in
+/// nanoseconds since 1970: `<2010` (before 2010), `<=2010` (up to the end of 2010), `>2010`
+/// (2011 on), `>=2010-06`, `2010` (during 2010), `2005..2010-06-30` (both ends included).
+pub fn date_range(v: str) -> (i64, i64) fails { BadQuery } {
+    let at = v.find("..") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let a = v[..at].trim()
+        let b = v[at + 2..].trim()
+        if a.is_empty() && b.is_empty() { fail BadQuery { reason: "..needs a date on at least one side, as in modified:2005..2010." } }
+        let lo = if a.is_empty() { std.i64.MIN } else { parse_period(a)?.start_ns() }
+        let hi = if b.is_empty() { std.i64.MAX } else { parse_period(b)?.next(1).start_ns() }
+        if lo >= hi { fail BadQuery { reason: "$v starts after it ends." } }
+        return (lo, hi)
+    }
+    if v.starts_with(">=") { return (parse_period(v[2..])?.start_ns(), std.i64.MAX) }
+    if v.starts_with("<=") { return (std.i64.MIN, parse_period(v[2..])?.next(1).start_ns()) }
+    if v.starts_with(">") { return (parse_period(v[1..])?.next(1).start_ns(), std.i64.MAX) }
+    if v.starts_with("<") { return (std.i64.MIN, parse_period(v[1..])?.start_ns()) }
+    let p = parse_period(if v.starts_with("=") { v[1..] } else { v })?
+    (p.start_ns(), p.next(1).start_ns())
+}
+
+/// A term as it is typed: quoted where it holds a space, or where a word would otherwise read
+/// as a field or as OR.
+pub fn Term.text(t: Term) -> str {
+    let quote = t.value.contains(" ") || (t.field == Field.Name && (t.value.contains(":") || t.value.lower() == "or"))
+    let v = if quote { "\"${t.value}\"" } else { t.value.clone() }
+    if t.field == Field.Name { v } else { "${t.field.key()}:$v" }
+}
+
+/// The search typed out: groups separated by spaces, the terms of a group by OR.
+pub fn Query.text(q: Query) -> str {
+    let parts: Vec<str> = []
+    for g in q.groups {
+        let ts: Vec<str> = []
+        for t in g { ts.push(t.text()) }
+        parts.push(std.text.join(ts, " OR "))
+    }
+    std.text.join(parts, " ")
+}
+
+pub fn Query.is_empty(q: Query) -> bool { q.groups.is_empty() }
+
+/// Whether the search filters by file type, which needs the types of older catalogs' files
+/// filled in (see `fill_types`).
+pub fn Query.uses_types(q: Query) -> bool {
+    for g in q.groups { for t in g { if t.field == Field.Kind || t.field == Field.Ext || t.field == Field.Mime { return true } } }
+    false
+}
+
+/// The advanced search: what its pickers and fields hold. Text fields keep what the person
+/// typed, so a half-typed size or date stays in its field; `text` leaves out what does not
+/// read yet. `other` holds typed conditions the pickers cannot show, kept as typed.
+@derive(Eq, Show)
+pub struct SearchForm {
+    pub words: str = ""
+    /// Broad kinds, and extensions or MIME types (comma-separated, as typed); a file matches
+    /// any of them.
+    pub kinds: Vec<str> = []
+    pub types: str = ""
+    pub drive: str = ""
+    pub disc: str = ""
+    pub size_min: str = ""
+    pub size_max: str = ""
+    pub modified_from: str = ""
+    pub modified_until: str = ""
+    pub created_from: str = ""
+    pub created_until: str = ""
+    pub other: str = ""
+}
+
+/// The pickers' view of a typed search. The first group of each kind fills its picker; the
+/// rest, and groups that mix fields, go to `other`.
+pub fn form_of(q: Query) -> SearchForm {
+    let f = SearchForm {}
+    let words: Vec<str> = []
+    let rest: Vec<Vec<Term>> = []
+    let typed = false
+    for g in q.groups {
+        if g.len() == 1 && g[0].field == Field.Name {
+            words.push(g[0].text())
+            continue
+        }
+        let all_types = true
+        for t in g { if t.field != Field.Kind && t.field != Field.Ext && t.field != Field.Mime { all_types = false } }
+        if all_types && !typed {
+            let others: Vec<str> = []
+            for t in g { if t.field == Field.Kind { f.kinds.push(t.value.clone()) } else { others.push(t.value.clone()) } }
+            f.types = std.text.join(others, ", ")
+            typed = true
+            continue
+        }
+        if g.len() == 1 {
+            let t = g[0]
+            let v = t.value.clone()
+            if t.field == Field.Drive && f.drive.is_empty() { f.drive = v; continue }
+            if t.field == Field.Disc && f.disc.is_empty() { f.disc = v; continue }
+            if t.field == Field.Size && f.size_min.is_empty() && f.size_max.is_empty() {
+                let (lo, hi) = bounds_text(v, false)
+                f.size_min = lo
+                f.size_max = hi
+                continue
+            }
+            if t.field == Field.Modified && f.modified_from.is_empty() && f.modified_until.is_empty() {
+                let (lo, hi) = bounds_text(v, true)
+                f.modified_from = lo
+                f.modified_until = hi
+                continue
+            }
+            if t.field == Field.Created && f.created_from.is_empty() && f.created_until.is_empty() {
+                let (lo, hi) = bounds_text(v, true)
+                f.created_from = lo
+                f.created_until = hi
+                continue
+            }
+        }
+        rest.push(g.clone())
+    }
+    f.words = std.text.join(words, " ")
+    f.other = Query { groups: rest }.text()
+    f
+}
+
+/// A checked size or date value as the advanced search's "from" and "until" fields, both
+/// included. A strict date bound moves to the next or previous period; a strict size bound
+/// keeps its number, which is a byte off at most.
+priv fn bounds_text(v: str, dates: bool) -> (str, str) {
+    let at = v.find("..") ?? std.u64.MAX
+    if at != std.u64.MAX { return (v[..at].trim().clone(), v[at + 2..].trim().clone()) }
+    if v.starts_with(">=") { return (v[2..].clone(), "") }
+    if v.starts_with("<=") { return ("", v[2..].clone()) }
+    if v.starts_with(">") || v.starts_with("<") {
+        let x: str = v[1..].clone()
+        let after = v.starts_with(">")
+        let moved: Option<Period> = if dates { (try parse_period(x)).ok() } else { .None }
+        let edge = match moved {
+            .Some(p) => p.next(if after { 1 } else { -1 }).text(),
+            .None => x.clone(),
+        }
+        return if after { (edge, "") } else { ("", edge) }
+    }
+    let x: str = if v.starts_with("=") { v[1..].clone() } else { v.clone() }
+    (x.clone(), x)
+}
+
+pub fn valid_size(text: str) -> bool { text.trim().is_empty() || (try parse_size(text)).is_ok() }
+pub fn valid_date(text: str) -> bool { text.trim().is_empty() || (try parse_period(text)).is_ok() }
+
+/// The extensions and MIME types typed in the advanced search that do not read, or empty.
+pub fn bad_types(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in type_entries(text) {
+        let f = if e.contains("/") { Field.Mime } else { Field.Ext }
+        if (try check_term(f, e)).is_err() { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn type_entries(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in text.replace(",", " ").split(" ") {
+        let e = p.trim()
+        if !e.is_empty() { out.push(e.clone()) }
+    }
+    out
+}
+
+priv fn range_text(key: str, lo: str, hi: str, ok: |str| -> bool) -> str {
+    let a = if ok(lo) { lo.trim().clone() } else { "" }
+    let b = if ok(hi) { hi.trim().clone() } else { "" }
+    if a.is_empty() && b.is_empty() { return "" }
+    if a == b { return "$key:$a" }
+    if b.is_empty() { return "$key:>=$a" }
+    if a.is_empty() { return "$key:<=$b" }
+    "$key:$a..$b"
+}
+
+/// The advanced search as a typed search, leaving out fields that do not read yet.
+pub fn SearchForm.text(f: SearchForm) -> str {
+    let parts: Vec<str> = []
+    if !f.words.trim().is_empty() { parts.push(f.words.trim().clone()) }
+    let types: Vec<str> = []
+    for k in f.kinds { types.push("type:$k") }
+    for e in type_entries(f.types) {
+        let field = if e.contains("/") { Field.Mime } else { Field.Ext }
+        if (try check_term(field, e)) is .Ok(t) { types.push(t.text()) }
+    }
+    if !types.is_empty() { parts.push(std.text.join(types, " OR ")) }
+    if valid_label(f.drive) { parts.push("drive:${f.drive}") }
+    if valid_label(f.disc) { parts.push("disc:${f.disc}") }
+    for r in [
+        range_text("size", f.size_min.replace(" ", ""), f.size_max.replace(" ", ""), valid_size),
+        range_text("modified", f.modified_from, f.modified_until, valid_date),
+        range_text("created", f.created_from, f.created_until, valid_date),
+    ] {
+        if !r.is_empty() { parts.push(r.clone()) }
+    }
+    if !f.other.trim().is_empty() { parts.push(f.other.trim().clone()) }
+    std.text.join(parts, " ")
+}
+
+test "a typed search reads into groups and writes back the same" {
+    let q = parse_query("type:image drive:HDD-001 size:>1GB modified:<2010")?
+    assert q.groups.len() == 4
+    assert q.groups[0][0] == Term { field: .Kind, value: "image" }
+    assert q.groups[1][0] == Term { field: .Drive, value: "HDD-001" }
+    assert q.text() == "type:image drive:HDD-001 size:>1GB modified:<2010"
+    // OR binds the terms beside it, in either case; a comma does the same within a field.
+    let o = parse_query("type:image or mime:text/markdown drive:HDD-001")?
+    assert o.groups.len() == 2
+    assert o.groups[0].len() == 2
+    assert o.text() == "type:image OR mime:text/markdown drive:HDD-001"
+    assert parse_query("type:images,VIDEO")?.text() == "type:image OR type:video"
+    // Quotes keep phrases together and make fields and OR plain words.
+    let w = parse_query("\"tax return\" \"or\" \"type:x\" drive:\"HDD-001\"")?
+    assert w.groups.len() == 4
+    assert w.groups[0][0] == Term { field: .Name, value: "tax return" }
+    assert w.text() == "\"tax return\" \"or\" \"type:x\" drive:HDD-001"
+    // type: falls back to an extension or a MIME type; unknown fields are words.
+    assert parse_query("type:JPG type:text/markdown 12:30 (photos)")?.text() == "ext:jpg mime:text/markdown \"12:30\" photos"
+    assert parse_query("  & - ")?.is_empty()
+}
+
+test "a search that cannot run says why" {
+    for bad in ["OR type:image", "type:image OR", "type:image OR OR ext:jpg", "type:imgae", "size:>big", "size:5..1",
+                "modified:2010-13", "created:2009-02-29", "modified:10", "drive:a/b", "mime:foo", "mime:x/unknown", "ext:", "size:.."] {
+        let r = try parse_query(bad)
+        assert r.is_err()
+    }
+    let r = try parse_query("type:imgae")
+    match r {
+        .Err(e) => assert e.reason.starts_with("type:imgae is not a kind"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "sizes and dates become ranges" {
+    assert size_range(">1GB")? == (1_000_000_001, std.i64.MAX)
+    assert size_range(">=1gb")? == (1_000_000_000, std.i64.MAX)
+    assert size_range("<=1.5kb")? == (0, 1500)
+    assert size_range("<10M")? == (0, 9_999_999)
+    assert size_range("1MB..10MB")? == (1_000_000, 10_000_000)
+    assert size_range("0")? == (0, 0)
+    let day = NS_PER_DAY
+    // 2010-01-01 is day 14610 after 1970; 2011-01-01 is 365 days later.
+    assert date_range("<2010")? == (std.i64.MIN, 14610 * day)
+    assert date_range("<=2010")? == (std.i64.MIN, 14975 * day)
+    assert date_range(">2010")? == (14975 * day, std.i64.MAX)
+    assert date_range("2010")? == (14610 * day, 14975 * day)
+    assert date_range("2010-02")? == ((14610 + 31) * day, (14610 + 59) * day)
+    assert date_range("2008-02-29..2008-03")? == (days_from_civil(2008, 2, 29) * day, days_from_civil(2008, 4, 1) * day)
+    assert date_range("1969-12-31")? == (-day, 0)
+    assert civil_from_days(days_from_civil(2000, 2, 29)) == Period { year: 2000, month: 2, day: 29, parts: 3 }
+    assert day_text(-1) == "1969-12-31"
+    assert day_text(14610 * day + 5) == "2010-01-01"
+    assert parse_period("2010-01")?.next(-1).text() == "2009-12"
+    assert parse_period("2010-03-01")?.next(-1).text() == "2010-02-28"
+}
+
+test "a file's extension is what follows the last dot of its name" {
+    assert ext_of("Photos/2019/IMG_1.JPG") == "jpg"
+    assert ext_of("a/.profile") == ""
+    assert ext_of("old.v2/README") == ""
+    assert ext_of("a/.x.tar.GZ") == "gz"
+    assert ext_of("trailing.") == ""
+    assert ext_of("Zoë/Résumé.Pages") == "pages"
+    assert exts_for_mime("text/markdown") == ["md", "markdown"]
+    assert exts_for_kind("font").contains("otf")
+    assert exts_for_mime("image/*").contains("heic")
+    assert !exts_for_mime("image/*").contains("mp4")
+}
+
+test "the advanced search shows a typed search and writes it back" {
+    let q = parse_query("tax type:image OR mime:text/markdown drive:HDD-001 size:>=1GB modified:<2010 disc:DISC-0001 created:2005..2008 size:<5MB ext:jpg OR drive:HDD-002")?
+    let f = form_of(q)
+    assert f.words == "tax"
+    assert f.kinds == ["image"]
+    assert f.types == "text/markdown"
+    assert f.drive == "HDD-001"
+    assert f.disc == "DISC-0001"
+    assert f.size_min == "1GB"
+    assert f.size_max == ""
+    assert f.modified_from == ""
+    assert f.modified_until == "2009"
+    assert f.created_from == "2005"
+    assert f.created_until == "2008"
+    assert f.other == "size:<5MB ext:jpg OR drive:HDD-002"
+    assert f.text() == "tax type:image OR mime:text/markdown drive:HDD-001 disc:DISC-0001 size:>=1GB modified:<=2009 created:2005..2008 size:<5MB ext:jpg OR drive:HDD-002"
+    // What the pickers write reads back into the same pickers.
+    assert form_of(parse_query(f.text())?) == f
+    // Fields that do not read yet are left out until they do.
+    let half = SearchForm { size_min: "12q", modified_from: "20", types: "jpg, .PNG, x/y", kinds: ["video"] }
+    assert half.text() == "type:video OR ext:jpg OR ext:png"
+    assert bad_types(half.types) == ["x/y"]
+    assert !valid_size("12q")
+    assert valid_date("2010-06")
+    assert SearchForm { modified_from: "2010", modified_until: "2010" }.text() == "modified:2010"
+}
