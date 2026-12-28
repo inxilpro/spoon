@@ -228,7 +228,9 @@ Checking a file
   b3sum HDD-017/path/to/file              (compare with file_blake3)
 
 Rejoining a split file
-  Parts are named NAME.part001, NAME.part002, … on consecutive discs. Copy all
+  Parts are named NAME.part001, NAME.part002, … across discs (INVENTORY.tsv
+  says which). A part that had to be cut again is NAME.part002a,
+  NAME.part002b, and so on; it sorts in the right place. Copy all
   parts into one folder, then:
     cat NAME.part* > NAME
   and check the result against file_sha256.

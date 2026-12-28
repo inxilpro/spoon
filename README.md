@@ -102,7 +102,8 @@ Delete `~/SpoonTrial` afterwards.
 
 - Every file under a folder named for its drive (`HDD-001/Users/...`), with its original
   modification time. Files bigger than a disc are split into `NAME.part001`, `NAME.part002`, …
-  on consecutive discs; `cat NAME.part* > NAME` joins them.
+  across discs (a part cut again later becomes `NAME.part002a`, `NAME.part002b`);
+  `cat NAME.part* > NAME` joins them.
 - `INVENTORY.tsv`: one line per file with its drive, original path, size, time, SHA-256 and
   BLAKE3, readable with any text tool.
 - `catalog.sqlite.gz`: the whole catalog as of that disc, so any recent disc can rebuild the

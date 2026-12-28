@@ -312,3 +312,35 @@ test "links, empty folders and names that differ only by case are recorded, not 
         assert search("read", 5)?.len() == 2
     }
 }
+
+test "a waiting part that outgrows the disc is cut again and the file still rejoins" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(70_000, 0)
+        for i in 0..big.len() { big[i] = (i * 13 % 251).to_u8() }
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-002")?
+        // Parts cut to fill a disc exactly: 32768 + 32768 + 4464.
+        let cap = FIXED_RESERVE + 32768 + PER_FILE_COST + PER_FILE_INVENTORY
+        let first = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 1 })?
+        assert first.verified.len() == 1
+        // The catalog copy grows, so a full-size part no longer fits the next disc. Disc 2 (part
+        // 2) then reads back wrong, and part 2 has to wait for a disc it no longer fits.
+        let grown: Vec<u8> = Vec.filled(4096, 0)
+        std.sys.Fs.write("/home/catalog.sqlite", grown)?
+        let rest = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 0 })?
+        assert rest.coasters == ["DISC-0002"]
+        assert rest.drives_done == ["HDD-002"]
+        let cid = sql"SELECT id FROM contents WHERE size = 70000".scalar<i64>()?
+        assert sql"SELECT count(*) FROM pieces WHERE content_id = $cid AND disc_path LIKE '%.part00_a'".scalar<i64>()? >= 1
+        // Joined in name order, as `cat NAME.part* > NAME` does, the parts give back the file.
+        let parts = sql"SELECT p.part AS part, d.label AS label, p.disc_path AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE d.state = 'verified' AND p.content_id = $cid ORDER BY p.disc_path".query_as<PartRow>()?
+        let joined: Vec<u8> = []
+        for p in parts {
+            for b in std.sys.Fs.read("/sim-drive/${p.label}/${p.disc_path}")? { joined.push(b) }
+        }
+        assert joined == big
+    }
+}

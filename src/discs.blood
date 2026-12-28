@@ -68,6 +68,45 @@ priv fn requeued_pieces() -> Vec<Placed> needs { sql.Db } fails { sql.Error } {
     out
 }
 
+/// A waiting part can outgrow the disc: the catalog copy each disc carries grows, or the disc
+/// is smaller than before. Such a part is cut again into `NAME.part002a`, `NAME.part002b`, …,
+/// which sort between its neighbours, so `cat NAME.part* > NAME` still joins the file.
+priv fn recut_requeued(budget: u64) needs { sql.Db } fails { sql.Error, Stop } {
+    let pm = part_max(budget)
+    let big = sql"SELECT id, content_id, part, parts, offset, length, disc_path FROM requeued WHERE length > $pm".query_as<RequeuedRow>()?
+    if big.is_empty() { return }
+    for r in big {
+        if (r.length.to_u64() + pm - 1) / pm > 26 {
+            fail Stop { reason: "${r.disc_path} (${fmt_bytes(r.length.to_u64())}) was cut for a much bigger disc; burn with the disc size used before" }
+        }
+    }
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            for r in big {
+                let len = r.length.to_u64()
+                let n = (len + pm - 1) / pm
+                let rid = r.id
+                let _ = sql"DELETE FROM requeued WHERE id = $rid".exec()?
+                for i in 0..n {
+                    let off = r.offset + (i * pm).to_i64()
+                    let sub = std.num.min(pm, len - i * pm).to_i64()
+                    let path = "${r.disc_path}${"abcdefghijklmnopqrstuvwxyz"[i..i + 1]}"
+                    let cid = r.content_id
+                    let part = r.part
+                    let parts = r.parts
+                    let _ = sql"INSERT INTO requeued(content_id, part, parts, offset, length, disc_path) VALUES($cid, $part, $parts, $off, $sub, $path)".exec()?
+                }
+            }
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+}
+
 /// Discs planned ahead of the one being burned. Planning late keeps each disc's budget in step
 /// with the catalog copy it carries.
 pub const PLAN_AHEAD: u64 = 2
@@ -81,12 +120,8 @@ pub fn plan_discs(capacity: u64, reserve: u64, finish: bool) -> u64 needs { sql.
         fail Stop { reason: "a ${fmt_bytes(capacity)} disc has no room left after the catalog copy and file system" }
     }
     let budget = capacity - FIXED_RESERVE - reserve
+    recut_requeued(budget)?
     let pieces = requeued_pieces()?
-    for p in pieces {
-        if cost(p.length) > budget {
-            fail Stop { reason: "${p.disc_path} (${fmt_bytes(p.length)}) was cut for a bigger disc; burn it with the disc size used before" }
-        }
-    }
     for p in expand(queued_items()?, budget) { pieces.push(p.clone()) }
     let plan = pack(pieces.clone(), budget, finish, 90)
     if plan.is_empty() { return 0 }
