@@ -116,7 +116,7 @@ pub const PLAN_AHEAD: u64 = 2
 /// not make it onto a planned disc wait in `requeued` with their offsets fixed, so the file is
 /// never cut two different ways.
 pub fn plan_discs(capacity: u64, reserve: u64, finish: bool) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
-    if capacity <= FIXED_RESERVE + reserve + cost(0) {
+    if capacity < FIXED_RESERVE + reserve + cost(BLOCK) {
         fail Stop { reason: "a ${fmt_bytes(capacity)} disc has no room left after the catalog copy and file system" }
     }
     let budget = capacity - FIXED_RESERVE - reserve

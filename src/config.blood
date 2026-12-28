@@ -193,7 +193,8 @@ pub fn load_rules(h: Home) -> str needs { std.sys.Fs } fails { std.sys.IoError, 
 /// A drive label becomes a folder name on every disc, so keep it to safe characters.
 pub fn valid_label(label: str) -> bool {
     if label.is_empty() || label.len() > 32 { return false }
-    if label == "README.txt" || label == "INVENTORY.tsv" || label == "catalog.sqlite.gz" { return false }
+    let name = label.lower()
+    if name == "readme.txt" || name == "inventory.tsv" || name == "catalog.sqlite.gz" || name == "xattrs.tsv" { return false }
     for i in 0..label.len() {
         let c = label.byte(i)
         let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
@@ -263,6 +264,8 @@ test "HFS+ bookkeeping at the drive root is skipped; the same names deeper are k
     assert volume_internal(".HFS+ Private Directory Data\r")
     assert volume_internal("\u{0}\u{0}\u{0}\u{0}HFS+ Private Data")
     assert volume_internal(".journal")
+    assert !volume_internal("My HFS+ Private Data")
+    assert !volume_internal(" .journal ")
     assert !volume_internal("Projects/.journal")
     assert !volume_internal("journal")
 }
@@ -273,4 +276,6 @@ test "labels are safe folder names" {
     assert !valid_label("../x")
     assert !valid_label(".hidden")
     assert !valid_label("README.txt")
+    assert !valid_label("readme.TXT")
+    assert !valid_label("XATTRS.tsv")
 }

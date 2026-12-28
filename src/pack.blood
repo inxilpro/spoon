@@ -40,7 +40,8 @@ pub fn cost(len: u64) -> u64 {
 
 /// The largest part a split file is cut into for a disc of `budget` bytes.
 pub fn part_max(budget: u64) -> u64 {
-    (budget - PER_FILE_COST - PER_FILE_INVENTORY - BLOCK) / BLOCK * BLOCK
+    // Keep one spare block where possible, without cutting zero-length parts.
+    std.num.max(BLOCK, (budget - cost(BLOCK)) / BLOCK * BLOCK)
 }
 
 /// The name of part `part` of `parts`: `name.part001`, wide enough to sort for any count.
@@ -118,6 +119,26 @@ priv fn items(n: u64, size: u64) -> Vec<Item> {
         v.push(Item { content_id: i.to_i64() + 1, size: size.to_i64(), disc_path: "D/f$i" })
     }
     v
+}
+
+test "planning stops when the reserve leaves less than one block for a part" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let minimum = FIXED_RESERVE + cost(BLOCK)
+        let refused = try {
+            let _ = plan_discs(minimum - 1, 0, true)?
+            false
+        } catch {
+            Stop { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        let d = begin_drive("D", "/drive", no_volume_id(), "")?
+        let _ = record_file(d.id, "a", BLOCK + 1, 0, plain_file(), hash_bytes(b"a"), "/s/a", "D/a")?
+        assert plan_discs(minimum, 0, true)? == 2
+        assert pieces_of(1)?[0].length == BLOCK.to_i64()
+        assert pieces_of(2)?[0].length == 1
+    }
 }
 
 test "a file bigger than a disc is split into parts that each fit" {

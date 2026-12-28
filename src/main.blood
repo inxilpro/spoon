@@ -133,6 +133,8 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         },
         .AcceptFailures { label } => {
             let h = home_from_env()
+            let lock = take_lock(h, "ingest")?
+            defer std.sys.Fs.Lock.release(move lock)
             provide { sql.sqlite.Open(h.catalog(), .{}) } {
                 prepare_catalog()?
                 let n = accept_failures(label)?
@@ -141,6 +143,8 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         },
         .Coaster { label } => {
             let h = home_from_env()
+            let lock = take_lock(h, "burn")?
+            defer std.sys.Fs.Lock.release(move lock)
             provide { sql.sqlite.Open(h.catalog(), .{}) } {
                 prepare_catalog()?
                 mark_coaster(label, "marked unusable by hand")?

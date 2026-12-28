@@ -38,9 +38,8 @@ priv fn join_rel(rel: str, name: str) -> str {
 /// the empty `.file` placeholder of old macOS startup disks. Skipped on every drive, whatever
 /// skip-rules.txt says.
 pub fn volume_internal(rel: str) -> bool {
-    if rel.contains("/") { return false }
-    let t = rel.trim()
-    t == ".HFS+ Private Directory Data" || t.ends_with("HFS+ Private Data") || t == ".journal" || t == ".journal_info_block" || t == ".file"
+    rel == ".HFS+ Private Directory Data\r" || rel == "\u{0}\u{0}\u{0}\u{0}HFS+ Private Data" ||
+        rel == ".journal" || rel == ".journal_info_block" || rel == ".file"
 }
 
 /// A `.DS_Store` file: Finder's window and icon settings for a folder. Finder rewrites it
@@ -361,15 +360,18 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
             say_err("note: staging has ${fmt_bytes(free)} free for ${fmt_bytes(sc.bytes)} (less after duplicates). If it fills up, spoon stops; free space and run the same command to resume.")
         }
     }
-    let skipped = with_gone_failures(drive.id, sc)?
-    replace_skips(drive.id, skipped)?
-
     let known = known_files(drive.id)?
     check_same_drive(label, source, sc.files, known)?
+    let did = drive.id
+    let skipped = with_gone_failures(did, sc)?
+    // Seeing a name again does not mean we copied it. Keep earlier failures until the
+    // entire retry is durable, even if staging fills up or Spoon quits mid-copy.
+    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable')".exec()?
+    let previous = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $did AND reason NOT LIKE 'not archived:%'".scalar<i64>()?
+    for s in skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
     let stage_root = std.path.join(h.staging(), label)
     std.sys.Fs.make_dir_all(stage_root)?
     let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: skipped.len(), failed: 0 }
-    for s in skipped { if s.kind == SkipKind.Failed || s.kind == SkipKind.Unreadable { report.failed += 1 } }
     let now = std.sys.Clock.now()
     let meter = CopyMeter { done: 0, total: sc.bytes, started_ns: now, drawn_ns: 0, moved_ns: now }
     let pending: Vec<Pending> = []
@@ -389,7 +391,6 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
         } catch {
             Stop { reason } => fail Stop { reason },
             std.sys.IoError { kind, path } => {
-                report.failed += 1
                 meter.done += e.size
                 let _ = try std.sys.Fs.remove(dst)
                 if !(std.sys.Fs.exists(source) ?? false) {
@@ -423,6 +424,9 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
         }
     }
     report.duplicates += flush(drive.id, label, mut pending)?
+    // Only record_file, when it rescues the bytes, clears a loss reported by lose_piece.
+    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND id <= $previous AND reason NOT LIKE 'not archived:%'".exec()?
+    report.failed = problem_count(did)?.to_u64()
     finish_pass(drive.id, report.failed)?
     let fin = Progress { label: "copy $label", total: meter.total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
     fin.finish("${report.copied} files, ${fmt_bytes(report.bytes)} copied; ${report.duplicates} duplicates; ${report.already} already copied; ${report.failed} could not be read")
@@ -520,32 +524,38 @@ priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs
 /// archive, so it stays a failure until the person accepts the loss.
 priv fn with_gone_failures(drive_id: i64, sc: Scan) -> Vec<Skip> needs { sql.Db } fails { sql.Error } {
     let out = sc.skipped.clone()
-    let earlier = sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable') ORDER BY path".query_as<SkipRow>()?
+    // Interrupted passes can leave more than one report for the same path.
+    let earlier = sql"""
+SELECT path, kind, reason, files, bytes FROM skipped WHERE id IN (
+  SELECT max(id) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable')
+    AND reason NOT LIKE 'not archived:%' GROUP BY path
+)
+""".query_as<SkipRow>()?
     if earlier.is_empty() { return out }
     let here: Set<str> = Set.new()
     for e in sc.files { here.insert(e.rel.clone()) }
-    for s in sc.skipped { here.insert(s.rel.clone()) }
+    for s in sc.skipped {
+        if s.kind == .Failed || s.kind == .Unreadable { here.insert(s.rel.clone()) }
+    }
     for r in earlier {
         if here.contains(r.path) { continue }
         // A folder that could not be read before is back if anything under it was found.
         let inside = "${r.path}/"
         let found = false
-        for e in sc.files {
-            if e.rel.starts_with(inside) {
-                found = true
-                break
+        if r.kind == "unreadable" {
+            for e in sc.files {
+                if e.rel.starts_with(inside) {
+                    found = true
+                    break
+                }
             }
         }
         if found { continue }
         let why = if r.reason.starts_with("gone from the drive") { r.reason.clone() } else { "gone from the drive since it could not be read (${r.reason})" }
-        out.push(Skip { rel: r.path.clone(), kind: .Failed, reason: why, files: r.files.to_u64(), bytes: r.bytes.to_u64() })
+        let kind = if r.kind == "unreadable" { SkipKind.Unreadable } else { SkipKind.Failed }
+        out.push(Skip { rel: r.path.clone(), kind, reason: why, files: r.files.to_u64(), bytes: r.bytes.to_u64() })
     }
     out
-}
-
-priv fn replace_skips(drive_id: i64, skipped: [Skip]) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id".exec()?
-    for s in skipped { record_skip(drive_id, s.rel, s.kind, s.reason, s.files, s.bytes)? }
 }
 
 pub fn say_err(line: str) needs { std.sys.Stdio } {
@@ -587,6 +597,47 @@ test "ingest copies, hashes, dedups and records skipped folders" {
         assert sk.files == 1
         assert sk.bytes == 10
         assert std.sys.Fs.exists("/home/skip-rules.txt")?
+    }
+}
+
+test "a retry interrupted after the scan does not forget an unreadable file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        sample_drive("/src")?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        record_skip(d.id, "retry", .Failed, "read error", 1, 4)?
+        std.sys.write_text("/src/retry", "back")?
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.staging(), "blocks staging")?
+        let interrupted: Option<IngestReport> = try ingest(h, "/src", d.label)
+        assert interrupted is .None
+        std.sys.Fs.remove(h.staging())?
+        std.sys.Fs.remove("/src/retry")?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        assert problem_count(d.id)? == 1
+        std.sys.write_text("/src/retry", "back")?
+        assert ingest(h, "/src", d.label)?.failed == 0
+        assert problem_count(d.id)? == 0
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/retry")? == "back"
+    }
+}
+
+test "retrying another file cannot clear a lost staging copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        sample_drive("/src")?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        record_skip(d.id, "retry", .Failed, "read error", 1, 4)?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        let _ = plan_discs(BD100_BYTES, 0, true)?
+        // Both a.jpg and its duplicate depend on this one staged copy.
+        lose_piece(1, pieces_of(1)?[0], "staging changed")?
+        std.sys.write_text("/src/retry", "back")?
+        assert ingest(h, "/src", d.label)?.failed == 2
+        assert problem_count(d.id)? == 2
+        assert find_drive(d.label)?.get()?.state == "ingesting"
     }
 }
 
