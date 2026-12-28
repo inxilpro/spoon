@@ -294,3 +294,39 @@ test "progress redraws become the line; finished lines go to the log" {
     assert l4 == ["one"]
     assert r4 == .Some("three")
 }
+
+test "a job's progress line and finished lines reach the board and the log file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let board = std.sync.Shared.new_mutex<Board>(Board {})
+        provide { WindowStdio(board, "/spoon.log") } {
+            let p = Progress.start("copy HDD-001", 1_000_000, true)
+            p.set(250_000)
+            say_err("HDD-001: could not copy a.txt")
+            p.finish("4 files copied")
+        }
+        let (line, log) = std.sync.Shared.with_mutex<Board, (str, Vec<str>)>(board, |mut b: Board| -> (str, Vec<str>) { (b.line.clone(), b.log.clone()) })
+        std.sync.Shared.release_mutex(move board)
+        // The finished line cleared the progress line and joined the log after the earlier one.
+        assert line == ""
+        assert log.len() == 2
+        assert log[0] == "HDD-001: could not copy a.txt"
+        assert log[1].starts_with("copy HDD-001: 4 files copied")
+        let file = std.sys.Fs.read_text("/spoon.log")?
+        assert file.starts_with("HDD-001: could not copy a.txt\ncopy HDD-001: 4 files copied")
+    }
+}
+
+test "a progress redraw shows on the board while the step runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let board = std.sync.Shared.new_mutex<Board>(Board {})
+        provide { WindowStdio(board, "/spoon.log") } {
+            let p = Progress.start("copy HDD-001", 1_000_000, true)
+            p.set(250_000)
+        }
+        let line = std.sync.Shared.with_mutex<Board, str>(board, |mut b: Board| -> str { b.line.clone() })
+        std.sync.Shared.release_mutex(move board)
+        let parts = progress_parts(line)
+        assert parts.label == "copy HDD-001"
+        assert parts.fraction > 0.249 && parts.fraction < 0.251
+    }
+}
