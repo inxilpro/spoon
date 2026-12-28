@@ -1,0 +1,22 @@
+Spoon is a Blood package (`package.blood`, source in `src/`) that builds the `spoon` command-line
+tool for archiving drives to Blu-ray on macOS.
+Run `blood guide` for syntax, `blood guide std` for stdlib signatures, and `blood guide list` for all topics.
+Run `blood pkg fetch` on a fresh checkout, `blood check` after edits, and `blood test src/` for the tests.
+`scripts/build.sh` builds `build/spoon` (needs a Mac with Apple silicon).
+
+Layout (all `namespace spoon`):
+- `main.blood`: the CLI (`Cmd`) and error reporting.
+- `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
+- `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
+- `pack.blood`: placing contents on discs and splitting files bigger than a disc. Pure; tested directly.
+- `discs.blood`: disc and piece records: planning, settling a verified disc, coasters.
+- `image.blood`: laying out a disc folder (hard links, parts, INVENTORY.tsv, README.txt, catalog copy).
+- `burner.blood`: the `Burner` service with `Live` (drutil/hdiutil), `Fake` (real images, no drive)
+  and `Sim` (any file system, injected failures) layers.
+- `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
+- `tools.blood`: parsers for drutil, hdiutil and df output, tested against captured output.
+- `sim_tests.blood`: whole runs in memory with injected failures.
+
+Every long step reports progress through `Progress` (`progress.blood`); keep it that way, and keep
+the stall notice. Do not commit real catalogs, drive serials, or personal paths; this repository
+is public. Releases: `Documentation/RELEASING.md`.

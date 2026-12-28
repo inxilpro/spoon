@@ -1,0 +1,178 @@
+# Release: triggered by pushing a tag like v1.2.3.
+#
+# Type-checks and tests the Blood source, builds the spoon binary with scripts/build.sh (signed
+# with the Developer ID certificate imported from secrets, hardened runtime on), notarizes it,
+# and uploads a zip to the GitHub Release for the tag. A bare command-line binary cannot be
+# stapled; Gatekeeper checks its notarization ticket online the first time it runs.
+#
+# Required repository secrets (see Documentation/RELEASING.md):
+#   MACOS_CERTIFICATE_P12       base64-encoded Developer ID Application .p12
+#   MACOS_CERTIFICATE_PASSWORD  password protecting the .p12
+#   KEYCHAIN_PASSWORD           arbitrary password for the throwaway CI keychain
+#   APPLE_TEAM_ID               Apple Developer Team ID; the signature must carry it
+#   ASC_KEY_ID                  App Store Connect API key ID (for notarytool)
+#   ASC_ISSUER_ID               App Store Connect API issuer ID
+#   ASC_PRIVATE_KEY             contents of the App Store Connect API .p8 key
+#
+# Runner image: see the note in ci.yml; keep the two identical.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  ASSET_BASENAME: spoon-macos-arm64
+
+jobs:
+  release:
+    name: Build, notarize, and publish
+    runs-on: macos-26
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Derive version from tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' is not of the form vX.Y.Z"
+            exit 1
+          fi
+          PACKAGE_VERSION=$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
+          if [[ "$PACKAGE_VERSION" != "$VERSION" ]]; then
+            echo "::error::Tag is $VERSION but package.blood says $PACKAGE_VERSION"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        run: |
+          BLOOD_VERSION=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # package.lock pins the Blood packages; a fresh checkout must download them first.
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      # The tag is the release trigger, so gate on the checks here rather than trusting that
+      # main was green when it was tagged.
+      - name: Type-check and test
+        run: |
+          blood --version
+          blood check
+          blood test src/
+
+      - name: Import Developer ID certificate
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/release.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+          echo -n "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          # Allow codesign to use the key without a UI prompt.
+          security set-key-partition-list \
+            -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH" > /dev/null
+
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm "$CERT_PATH"
+
+          # Fail fast if the identity is unusable.
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application"
+
+      - name: Build and sign spoon
+        run: scripts/build.sh --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
+
+      - name: Verify code signature
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          BIN="$RUNNER_TEMP/build/spoon"
+          codesign --verify --strict --verbose=2 "$BIN"
+          # The notary service rejects a binary that lacks our Developer ID, a secure timestamp,
+          # or the hardened runtime; catch that before uploading.
+          INFO=$(codesign --display --verbose=2 "$BIN" 2>&1)
+          grep -q "Authority=Developer ID Application" <<< "$INFO"
+          grep -q "TeamIdentifier=$APPLE_TEAM_ID" <<< "$INFO"
+          grep -q "Timestamp=" <<< "$INFO"
+          grep -q "runtime" <<< "$INFO"
+          "$BIN" --version | grep -q "$VERSION"
+
+      - name: Notarize
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          umask 077
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$KEY_PATH"
+
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          ZIP="$RUNNER_TEMP/artifacts/$ASSET_BASENAME-$VERSION.zip"
+          ditto -c -k "$RUNNER_TEMP/build/spoon" "$ZIP"
+
+          # notarytool exits 0 even when the verdict is Invalid, so check the status ourselves
+          # and surface Apple's log before failing.
+          RESULT=$(xcrun notarytool submit "$ZIP" \
+            --key "$KEY_PATH" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID" \
+            --wait --output-format json)
+          echo "$RESULT"
+          SUBMISSION_ID=$(jq -r .id <<< "$RESULT")
+          STATUS=$(jq -r .status <<< "$RESULT")
+          if [[ "$STATUS" != "Accepted" ]]; then
+            echo "::error::Notarization finished with status '$STATUS'"
+            xcrun notarytool log "$SUBMISSION_ID" \
+              --key "$KEY_PATH" \
+              --key-id "$ASC_KEY_ID" \
+              --issuer "$ASC_ISSUER_ID"
+            exit 1
+          fi
+
+          # The same zip without a version, so the README can link to
+          # releases/latest/download/spoon-macos-arm64.zip.
+          cp "$ZIP" "$RUNNER_TEMP/artifacts/$ASSET_BASENAME.zip"
+          (cd "$RUNNER_TEMP/artifacts" && shasum -a 256 *.zip) > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+          cat "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "spoon $VERSION" \
+            --generate-notes \
+            "$RUNNER_TEMP/artifacts/$ASSET_BASENAME-$VERSION.zip" \
+            "$RUNNER_TEMP/artifacts/$ASSET_BASENAME.zip" \
+            "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+
+      - name: Remove temporary keychain and API key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+          security list-keychains -d user -s login.keychain-db
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8

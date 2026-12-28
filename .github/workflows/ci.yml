@@ -1,0 +1,57 @@
+# CI: type-check, run the tests, and build an ad hoc signed spoon binary.
+#
+# Runner image: Blood needs macOS 15+ on Apple silicon and Clang 16+, which `macos-26` provides.
+# The Blood compiler version comes from `toolchain` in package.blood; keep release.yml identical.
+# https://github.com/actions/runner-images#available-images
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    name: Check, test and build (ad hoc signed)
+    runs-on: macos-26
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Blood
+        run: |
+          BLOOD_VERSION=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # package.lock pins the Blood packages; a fresh checkout must download them first.
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Type-check
+        run: |
+          blood --version
+          blood check
+
+      - name: Test
+        run: blood test src/
+
+      - name: Build spoon
+        run: scripts/build.sh
+
+      # The real hdiutil path with the fake burner: build images, "burn", mount, and check
+      # every file. No drive needed.
+      - name: Dry run with the fake burner
+        run: |
+          export SPOON_HOME="$RUNNER_TEMP/spoon-home"
+          SRC="$RUNNER_TEMP/drive"
+          mkdir -p "$SRC/Photos" "$SRC/Video" "$SRC/.Spotlight-V100"
+          for i in $(seq 1 200); do echo "photo $i" > "$SRC/Photos/IMG_$i.JPG"; done
+          cp "$SRC/Photos/IMG_7.JPG" "$SRC/Photos/IMG_7 copy.JPG"
+          dd if=/dev/urandom of="$SRC/Video/tape.dv" bs=1m count=300 2>/dev/null
+          build/spoon ingest "$SRC" --label CI-001
+          build/spoon burn --fake --disc-bytes 400000000 --finish < /dev/null
+          build/spoon status
+          build/spoon search tape | grep -q DISC-
