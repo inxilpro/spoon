@@ -572,9 +572,10 @@ priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str
 
 /// A file the catalog already holds needs its staged copy until it is on a verified disc. If
 /// that copy is missing or the wrong size, copy it again and check it against the catalog.
-priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, sql.Error, Stop } {
     let meter = m
     meter.done += e.size
+    if k.state == "lost" && !k.stage_path.is_empty() { return rescue_from_drive(label, e, k, m)? }
     if k.stage_path.is_empty() || (k.state != "queued" && k.state != "packed") { return meter }
     let st = try std.sys.Fs.stat(k.stage_path)
     if st is .Ok(s) { if s.len == k.size.to_u64() { return meter } }
@@ -591,6 +592,40 @@ priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMete
         fail Stop { reason: "${e.rel} on the drive no longer matches the catalog, and its staged copy is gone. Copy it again under a new label." }
     }
     got.1
+}
+
+/// A file whose bytes the archive lost (their staged copy went bad before a burn, with the
+/// drive unplugged) is here on its drive again: copies it once more and, when the copy matches
+/// the catalog, queues it for a disc. Otherwise it stays lost and listed.
+priv fn rescue_from_drive(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
+    let meter = m
+    meter.done += e.size
+    // Another name of the same bytes, earlier in this pass, may have brought them back already.
+    let cid = k.content_id
+    if sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? != "lost" { return meter }
+    let dir = std.path.parent(k.stage_path) ?? ""
+    try { std.sys.Fs.make_dir_all(dir)? } catch { err => fail staging_error(dir, err) }
+    let got: Option<(Digest, CopyMeter, str)> = try { .Some(copy_and_hash(label, e.src, k.stage_path, e.size, m, e.rel)?) } catch {
+        Stop { reason } => fail Stop { reason },
+        std.sys.IoError { .. } => .None,
+    }
+    if got is .Some(g) {
+        // A copy with holes has other bytes, so it never matches.
+        if g.0.sha256 == k.sha256 {
+            let tx = sql.Db.begin(sql.TxMode.Immediate)?
+            let done = try { provide { sql.InTx(tx) } { rescue_lost(k.content_id, k.stage_path, disc_safe("$label/${e.store}"))? } }
+            if done is .Err(err) {
+                let _ = try sql.Db.rollback(tx)
+                fail err
+            }
+            sql.Db.commit(tx)?
+            say_err("\n$label: copied ${e.rel} again; the archive had lost its staged copy")
+            return g.1
+        }
+    }
+    let _ = try std.sys.Fs.remove(k.stage_path)
+    say_err("\n$label: ${e.rel} is still not archived: its staged copy went bad, and the drive no longer gives the bytes the catalog recorded")
+    meter
 }
 
 priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, Stop } {
@@ -723,8 +758,11 @@ test "retrying another file cannot clear a lost staging copy" {
         record_skip(d.id, "retry", .Failed, "read error", 1, 4)?
         assert ingest(h, "/src", d.label)?.failed == 1
         let _ = plan_discs(BD100_BYTES, 0, true)?
-        // Both a.jpg and its duplicate depend on this one staged copy.
+        // Both a.jpg and its duplicate depend on this one staged copy, and the drive no longer
+        // gives the bytes the catalog recorded for them, so the retry cannot bring them back.
         lose_piece(1, pieces_of(1)?[0], "staging changed")?
+        std.sys.Fs.write("/src/Photos/2009/a.jpg", b"PHOTO A")?
+        std.sys.Fs.write("/src/Backup/a copy.jpg", b"PHOTO A")?
         std.sys.write_text("/src/retry", "back")?
         assert ingest(h, "/src", d.label)?.failed == 2
         assert problem_count(d.id)? == 2

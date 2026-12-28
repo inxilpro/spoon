@@ -273,13 +273,7 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
             // lost copy wait for it instead of counting it as settled.
             // A hard link brings no staged copy of its own, so it cannot rescue them.
             if !stage_path.is_empty() && sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? == "lost" {
-                let _ = sql"UPDATE contents SET stage_path = $stage_path, disc_path = $disc_path, state = 'queued' WHERE id = $cid".exec()?
-                for f in sql"SELECT drive_id, path, size FROM files WHERE content_id = $cid".query_as<FileOf>()? {
-                    let did = f.drive_id
-                    let p = f.path.clone()
-                    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND reason LIKE 'not archived:%'".exec()?
-                    let _ = sql"UPDATE drives SET state = 'staged', done_at = NULL WHERE id = $did AND state = 'backed_up'".exec()?
-                }
+                rescue_lost(cid, stage_path, disc_path)?
                 result = Recorded.New
             }
             cid
@@ -304,6 +298,18 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
     let _ = sql"INSERT INTO files_fts(rowid, path) VALUES($fid, $path)".exec()?
     let _ = sql"UPDATE drives SET files = files + 1, bytes = bytes + $n WHERE id = $drive_id".exec()?
     result
+}
+
+/// Queues bytes the archive had lost, now that `stage_path` holds a good copy of them. The
+/// drives that held the lost copy drop their note about it and wait for it to be burned.
+pub fn rescue_lost(content_id: i64, stage_path: str, disc_path: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE contents SET stage_path = $stage_path, disc_path = $disc_path, state = 'queued' WHERE id = $content_id".exec()?
+    for f in sql"SELECT drive_id, path, size FROM files WHERE content_id = $content_id".query_as<FileOf>()? {
+        let did = f.drive_id
+        let p = f.path.clone()
+        let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND reason LIKE 'not archived:%'".exec()?
+        let _ = sql"UPDATE drives SET state = 'staged', done_at = NULL WHERE id = $did AND state = 'backed_up'".exec()?
+    }
 }
 
 /// What a `skipped` row records. `Failed`, `Unreadable` and `Damaged` are data spoon could not copy; the

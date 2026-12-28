@@ -510,6 +510,38 @@ test "a good copy on another drive rescues bytes the archive had lost" {
     }
 }
 
+test "retrying a drive copies again a file the archive lost while it was unplugged" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        let _ = ingest(h, "/src", "HDD-001")?
+        // The first pass left one file unread, so the drive is still open.
+        let _ = sql"UPDATE drives SET state = 'ingesting'".exec()?
+        record_skip(d.id, "Photos/c.jpg", .Failed, "could not copy: I/O error", 1, 4)?
+        finish_pass(d.id, 1)?
+        // b.jpg's staged copy goes bad while the drive is unplugged, so the burn leaves it out.
+        std.sys.Fs.write("/home/staging/HDD-001/Photos/b.jpg", b"changed")?
+        std.sys.Fs.rename("/src", "/unplugged")?
+        let o = BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 }
+        assert burn_loop(h, o)?.verified == ["DISC-0001"]
+        assert search("photos b", 5)?[0].state == "lost"
+        // The drive is plugged in again and every file on it reads.
+        std.sys.Fs.rename("/unplugged", "/src")?
+        std.sys.Fs.write("/src/Photos/c.jpg", b"cccc")?
+        let again = ingest(h, "/src", "HDD-001")?
+        assert again.failed == 0
+        assert problem_count(d.id)? == 0
+        assert search("photos b", 5)?[0].state == "queued"
+        let r = burn_loop(h, o)?
+        assert r.verified == ["DISC-0002"]
+        assert r.drives_done == ["HDD-001"]
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0002/HDD-001/Photos/b.jpg")? == "photo b!"
+        assert search("photos b", 5)?[0].state == "verified"
+    }
+}
+
 test "labels that differ only by case are refused, since they would share a staging folder" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
