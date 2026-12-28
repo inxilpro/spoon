@@ -121,7 +121,7 @@ priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.text("label", label, lk.body)
             if p.fraction >= 0.0 { v.text("percent", "${(p.fraction * 100.0).to_u64()}%", lk.muted) }
             v.space()
-            let timing = step_timing(p.detail, elapsed)
+            let timing = step_timing(p.detail, elapsed, frozen_ns(a.line, a.line_ns, a.now_ns))
             v.text("time", timing, if timing.starts_with("(no progress") { lk.bad } else { lk.body })
         }
         if p.fraction >= 0.0 { ui.kit.progress_bar(mut v, "meter", p.fraction, 0.0, .Dark) }
@@ -129,8 +129,10 @@ priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
 }
 
 /// Progress.render separates fields with two spaces. A stall notice wins over the time left,
-/// which it makes stale; without either, how long the step has taken.
-priv fn step_timing(detail: str, elapsed: str) -> str {
+/// which it makes stale; without either, how long the step has taken. `frozen` is how long
+/// the whole line has stood still (see `frozen_ns`), which is a stall the line cannot report.
+priv fn step_timing(detail: str, elapsed: str, frozen: u64) -> str {
+    if frozen > 0 { return "(no progress for ${fmt_duration(frozen)})" }
     let timing = elapsed.clone()
     for field in detail.split("  ") {
         if field.starts_with("(no progress for ") { return field.clone() }
@@ -182,6 +184,10 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
             } else if a.prompt.is_empty() {
                 // Between progress lines: how long since the last step finished (listed below).
                 v.text("pl", "Working$took", lk.body)
+            }
+            let frozen = frozen_ns(a.line, a.line_ns, a.now_ns)
+            if frozen > 0 && a.prompt.is_empty() {
+                v.text("frozen", "No progress for ${fmt_duration(frozen)}. Spoon is waiting for one read or write to finish; a failing drive can take minutes over it.", lk.bad)
             }
             // Pausing is safe until the burn starts; a burn has to run to the end.
             let burning = a.running.starts_with("Burning") || a.phase >= PHASE_PLAN
@@ -470,9 +476,11 @@ priv fn drive_state_text(state: str) -> str {
 }
 
 test "the pinned step shows time left unless stalled or still measuring" {
-    assert step_timing("250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg", "10s elapsed") == "~30s left"
-    assert step_timing("~2h 8m left  (no progress for 1m 3s)  x", "") == "(no progress for 1m 3s)"
-    assert step_timing("25.0 MB/s", "3s elapsed") == "3s elapsed"
+    assert step_timing("250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg", "10s elapsed", 0) == "~30s left"
+    assert step_timing("~2h 8m left  (no progress for 1m 3s)  x", "", 0) == "(no progress for 1m 3s)"
+    assert step_timing("25.0 MB/s", "3s elapsed", 0) == "3s elapsed"
+    // The worker is stuck inside one read, so the line still shows its last time left.
+    assert step_timing("250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg", "4m 10s elapsed", 94_000_000_000) == "(no progress for 1m 34s)"
 }
 
 test "counts and times read naturally" {

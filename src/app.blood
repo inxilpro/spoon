@@ -33,6 +33,8 @@ pub struct App {
     pub step: str = ""
     pub step_ns: u64 = 0
     pub now_ns: u64 = 0
+    /// When the progress line last changed (see `frozen_ns`).
+    pub line_ns: u64 = 0
     /// The phase (see `phase_name`) the running job has reached, or -1.
     pub phase: i64 = -1
     /// The person pressed Pause; the run stops at its next safe point before a burn.
@@ -115,8 +117,10 @@ pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move m {
         .Poll => {
+            let line = a.line.clone()
             let done = a.poll(board)
             a.now_ns = std.sys.Clock.now()
+            if a.line != line || a.line_ns == 0 { a.line_ns = a.now_ns }
             let step = current_step(a.line, a.log)
             if step != a.step {
                 a.step = step
@@ -312,6 +316,15 @@ pub fn phase_of(step: str, prompt: str) -> i64 {
     if step.starts_with("burn ") { return 6 }
     if step.starts_with("verify ") { return 7 }
     -1
+}
+
+/// How long a job's progress line has stood still, once that is long enough to say so (0 until
+/// then, and between progress lines). The worker redraws the line as it works, and adds a
+/// notice of its own when a step it watches stalls. A line that does not change at all means
+/// the worker is waiting inside one call, such as a read from a failing drive, which can take
+/// minutes; the line's time left is then stale, and only the window can say so.
+pub fn frozen_ns(line: str, line_ns: u64, now_ns: u64) -> u64 {
+    if line.is_empty() || now_ns < line_ns + STALL_NS { 0 } else { now_ns - line_ns }
 }
 
 /// The progress line's label, or the job's last log line between progress lines.
@@ -516,6 +529,14 @@ test "progress labels map to the phases the window shows" {
     assert phase_of("burn DISC-0001", "") == 6
     assert phase_of("verify DISC-0001", "") == 7
     assert phase_of("  left out: .Trashes", "") == -1
+}
+
+test "a progress line that stands still for a minute counts as frozen" {
+    let line = "copy HDD-001  [#####...............] 25.0%  250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg"
+    assert frozen_ns(line, 1_000_000_000, 60_000_000_000) == 0
+    assert frozen_ns(line, 1_000_000_000, 95_000_000_000) == 94_000_000_000
+    // Between progress lines the window shows how long the step has taken instead.
+    assert frozen_ns("", 1_000_000_000, 95_000_000_000) == 0
 }
 
 test "folder crumbs" {
