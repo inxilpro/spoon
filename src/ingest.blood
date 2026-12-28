@@ -40,8 +40,12 @@ priv fn join_rel(rel: str, name: str) -> str {
 /// (each linked file is also listed under its real path, which ingest copies), the journal, and
 /// the empty `.file` placeholder of old macOS startup disks. Skipped on every drive, whatever
 /// skip-rules.txt says.
+///
+/// The hard-link store's name starts with four NUL characters, which macOS hands out as four
+/// U+2400 (`␀`): that is the name a scan sees.
 pub fn volume_internal(rel: str) -> bool {
-    rel == ".HFS+ Private Directory Data\r" || rel == "\u{0}\u{0}\u{0}\u{0}HFS+ Private Data" ||
+    rel == ".HFS+ Private Directory Data\r" || rel == "\u{2400}\u{2400}\u{2400}\u{2400}HFS+ Private Data" ||
+        rel == "\u{0}\u{0}\u{0}\u{0}HFS+ Private Data" ||
         rel == ".journal" || rel == ".journal_info_block" || rel == ".file"
 }
 
@@ -665,6 +669,8 @@ SELECT path, kind, reason, files, bytes FROM skipped WHERE id IN (
     }
     for r in earlier {
         if here.contains(r.path) { continue }
+        // 0.0.8 took an HFS+ volume's hard-link store for a folder it could not read.
+        if volume_internal(r.path) { continue }
         // A folder that could not be read before is back if anything under it was found.
         let inside = "${r.path}/"
         let found = false
@@ -746,6 +752,23 @@ test "a retry interrupted after the scan does not forget an unreadable file" {
         assert ingest(h, "/src", d.label)?.failed == 0
         assert problem_count(d.id)? == 0
         assert std.sys.Fs.read_text("/home/staging/HDD-001/retry")? == "back"
+    }
+}
+
+test "an HFS+ volume's hidden hard-link store is not a folder that could not be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        sample_drive("/src")?
+        // As macOS lists it at the volume's root: the name's NUL characters come out as U+2400.
+        let store = "\u{2400}\u{2400}\u{2400}\u{2400}HFS+ Private Data"
+        std.sys.Fs.make_dir_all("/src/$store")?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        // 0.0.8 recorded it as unreadable; the next pass drops that.
+        record_skip(d.id, store, .Unreadable, "unreadable folder: No such file or directory", 0, 0)?
+        assert ingest(h, "/src", d.label)?.failed == 0
+        assert problem_count(d.id)? == 0
+        assert find_drive(d.label)?.get()?.state == "staged"
     }
 }
 

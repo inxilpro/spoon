@@ -263,6 +263,8 @@ test "the 0.0.1 rules file is replaced; an edited one is kept" {
 test "HFS+ bookkeeping at the drive root is skipped; the same names deeper are kept" {
     assert volume_internal(".HFS+ Private Directory Data\r")
     assert volume_internal("\u{0}\u{0}\u{0}\u{0}HFS+ Private Data")
+    // What macOS lists on a real HFS+ volume: `e2 90 80` four times, then the name.
+    assert volume_internal("␀␀␀␀HFS+ Private Data")
     assert volume_internal(".journal")
     assert !volume_internal("My HFS+ Private Data")
     assert !volume_internal(" .journal ")
