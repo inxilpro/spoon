@@ -159,6 +159,7 @@ WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable') ORDER BY path LI
 
 /// Where a file's bytes are, in words.
 pub fn where_text(state: str, discs: str) -> str {
+    if state == "lost" { return "not archived: its staged copy changed" }
     if state == "verified" && !discs.is_empty() { return "on ${discs.replace(",", ", ")}" }
     if state == "queued" { return "waiting for a disc" }
     if !discs.is_empty() { return "$state, ${discs.replace(",", ", ")}" }

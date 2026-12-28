@@ -43,6 +43,10 @@ pub fn volume_internal(rel: str) -> bool {
     t == ".HFS+ Private Directory Data" || t.ends_with("HFS+ Private Data") || t == ".journal" || t == ".journal_info_block" || t == ".file"
 }
 
+/// A `.DS_Store` file: Finder's window and icon settings for a folder. Finder rewrites it
+/// whenever someone opens the folder, so it is left out on every drive.
+pub fn finder_settings(rel: str) -> bool { rel == ".DS_Store" || rel.ends_with("/.DS_Store") }
+
 /// The suffix a resource fork's sidecar file gets in staging and on disc.
 pub const FORK_SUFFIX: str = ".rsrcfork"
 /// Where macOS shows a file's resource fork, after the file's own path.
@@ -99,6 +103,10 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { s
             }
             if volume_internal(child) {
                 out.skipped.push(Skip { rel: child, kind: .Rule, reason: "HFS+ volume bookkeeping (hidden by macOS)", files: 0, bytes: 0 })
+                continue
+            }
+            if finder_settings(child) && e.kind == std.sys.FileKind.File {
+                out.skipped.push(Skip { rel: child, kind: .Rule, reason: "Finder window settings", files: 1, bytes: size_of(try std.sys.Fs.stat(child_abs)) })
                 continue
             }
             if skip_rule(rules, child) is .Some(rule) {
@@ -249,6 +257,33 @@ priv fn copy_and_hash(label: str, src: str, dst: str, m: CopyMeter, file_name: s
     (d, CopyMeter { done: p.done, total: p.total, started_ns: p.started_ns, drawn_ns: p.drawn_ns, moved_ns: p.moved_ns })
 }
 
+/// How many times a file that changes while it is copied is copied before it counts as unreadable.
+const COPY_TRIES: u64 = 3
+
+/// Copies a file and checks that it held still: the bytes read, and its size and date after the
+/// copy, match what the drive listed before it. A file that changed (a document saved, a folder
+/// opened in Finder) is copied again with its new size and date. Returns the digest, the meter,
+/// and the date of the copy that held still.
+priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, CopyMeter, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+    // A resource fork reports the date of its file, which ingest records for it anyway.
+    let fork = e.src.ends_with(FORK_PATH)
+    let size = e.size
+    let mtime = e.mtime_ns
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let r = copy_and_hash(label, e.src, dst, m, e.rel)?
+        let after = std.sys.Fs.stat(e.src)?
+        if r.0.len == size && after.len == size && (fork || after.modified.ns == mtime) { return (r.0, r.1, mtime) }
+        if tries >= COPY_TRIES {
+            fail std.sys.io(std.sys.IoKind.Invalid, "it kept changing while it was copied ($COPY_TRIES tries)")
+        }
+        say_err("\n$label: ${e.rel} changed while it was copied; copying it again")
+        size = after.len
+        mtime = if fork { mtime } else { after.modified.ns }
+    }
+}
+
 priv fn staging_error(dst: str, e: std.sys.IoError) -> Stop {
     Stop { reason: "cannot write to staging (${e.kind.message()}: $dst). Free up space or fix the staging disk, then run the same command again to resume." }
 }
@@ -337,12 +372,8 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
         let parent = std.path.parent(dst) ?? stage_root.clone()
         try { std.sys.Fs.make_dir_all(parent)? } catch { err => fail staging_error(parent, err) }
         let m = meter
-        let tried: Option<(Digest, CopyMeter)> = try {
-            let r = copy_and_hash(label, e.src, dst, m, e.rel)?
-            if r.0.len != e.size {
-                fail std.sys.io(std.sys.IoKind.Invalid, "read ${r.0.len} bytes but the drive listed ${e.size}; the file changed or ended early")
-            }
-            .Some(r)
+        let tried: Option<(Digest, CopyMeter, i64)> = try {
+            .Some(copy_settled(label, e, dst, m)?)
         } catch {
             Stop { reason } => fail Stop { reason },
             std.sys.IoError { kind, path } => {
@@ -353,23 +384,24 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
                     report.duplicates += flush(drive.id, label, mut pending)?
                     fail Stop { reason: "$source disappeared during the copy. Reconnect the drive and run the same command again to resume." }
                 }
-                let why = if path.is_empty() || path == e.src { kind.message() } else { "${kind.message()}: $path" }
+                // copy_settled explains a file that would not hold still in `path`.
+                let why = if path.is_empty() || path == e.src { kind.message() } else if kind is .Invalid { path.clone() } else { "${kind.message()}: $path" }
                 record_skip(drive.id, e.rel, .Failed, "could not copy: $why", 1, e.size)?
                 say_err("\n$label: could not copy ${e.rel}: $why")
                 .None
             },
         }
         if tried is .Some(r) {
-            let (digest, m2) = r
+            let (digest, m2, mtime_ns) = r
             meter = m2
-            let _ = try std.sys.Fs.set_times(dst, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: e.mtime_ns } })
+            let _ = try std.sys.Fs.set_times(dst, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: mtime_ns } })
             report.bytes += digest.len
             let info = if e.src.ends_with(FORK_PATH) {
                 plain_file()
             } else {
                 FileInfo { mode: e.mode, birth_ns: FileMeta.birth_ns(e.src), xattrs: FileMeta.xattrs(e.src) }
             }
-            pending.push(Pending { rel: e.rel.clone(), store: e.store.clone(), size: digest.len, mtime_ns: e.mtime_ns, info, digest, stage: dst })
+            pending.push(Pending { rel: e.rel.clone(), store: e.store.clone(), size: digest.len, mtime_ns, info, digest, stage: dst })
             report.copied += 1
         }
         let t = std.sys.Clock.now()
@@ -423,7 +455,10 @@ priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str
         seen += 1
         if k.size.to_u64() != e.size || k.mtime_ns != e.mtime_ns { differ.push(e.rel.clone()) }
     }
-    let missing = known.len() - seen
+    // Files 0.0.2 copied that scans now leave out are not missing.
+    let left_out: u64 = 0
+    for k in known.keys_view() { if finder_settings(k) { left_out += 1 } }
+    let missing = known.len() - seen - left_out
     if differ.is_empty() && missing == 0 { return }
     let first = if differ.is_empty() { "" } else { " (first: ${differ[0]})" }
     fail Stop { reason: "$source does not match what $label recorded: ${differ.len()} files differ in size or date$first and $missing are gone. Is this the same drive? Use a new label for a different drive." }

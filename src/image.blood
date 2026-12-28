@@ -23,7 +23,9 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
             e => fail Stop { reason: "the staged copy of ${p.disc_path} is missing (${e.kind.message()}: ${p.stage_path})" },
         }
         if staged != p.content_size.to_u64() {
-            fail Stop { reason: "the staged copy of ${p.disc_path} is ${fmt_bytes(staged)}, but the catalog says ${fmt_bytes(p.content_size.to_u64())}: it changed after it was copied. Nothing was burned." }
+            let why = "its staged copy is ${fmt_bytes(staged)}, but ${fmt_bytes(p.content_size.to_u64())} were copied: it changed after it was copied"
+            if p.parts > 1 { fail Stop { reason: "${p.disc_path}: $why. Nothing was burned." } }
+            if !mend_staged(d, p, why)? { continue }
         }
         let dst = std.path.join(src, p.disc_path)
         std.sys.Fs.make_dir_all(std.path.parent(dst) ?? src.clone())?
@@ -64,10 +66,64 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     if !problems.is_empty() {
         let _ = try std.sys.Fs.remove(image)
         for p in problems { say_err("  ${d.label} image: $p") }
-        fail Stop { reason: "${d.label}'s image does not match the catalog (${problems.len()} problems, first: ${problems[0]}). Its staged files may be damaged. Nothing was burned." }
+        // A staged copy can change and keep its size. Find those, mend or drop them, and build
+        // the disc again; each round fixes at least one, so this ends.
+        let mended: u64 = 0
+        for p in pieces_of(d.id)? {
+            if p.parts > 1 { continue }
+            let got = try hash_file(p.stage_path)
+            let ok = match got { .Ok(g) => g.sha256 == p.content_sha256 && g.len == p.content_size.to_u64(), .Err(_) => false }
+            if !ok {
+                let _ = mend_staged(d, p, "its staged copy no longer matches the hash taken when it was copied")?
+                mended += 1
+            }
+        }
+        if mended == 0 {
+            fail Stop { reason: "${d.label}'s image does not match the catalog (${problems.len()} problems, first: ${problems[0]}). Its staged files may be damaged. Nothing was burned." }
+        }
+        return build_disc(h, get_disc(d.id)?)?
     }
     set_image(d.id, image, bytes)?
     .Some(bytes)
+}
+
+@derive(sql.Row)
+priv struct SourceRow {
+    source: str,
+    path: str,
+}
+
+/// A whole file whose staged copy no longer matches the catalog, as when Finder rewrites a
+/// `.DS_Store` in the staging folder. Copies it again from a mounted drive that still holds the
+/// same bytes; otherwise leaves it off the disc and records it like a file that could not be
+/// read, so the rest of the disc still burns. Returns whether the staged copy was mended.
+priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop } {
+    let cid = p.content_id
+    let size = p.content_size.to_u64()
+    for s in sql"SELECT dr.source AS source, f.path AS path FROM files f JOIN drives dr ON dr.id = f.drive_id WHERE f.content_id = $cid".query_as<SourceRow>()? {
+        let src = if s.path.ends_with(FORK_SUFFIX) {
+            let file: str = s.path[..s.path.len() - FORK_SUFFIX.len()].clone()
+            "${std.path.join(s.source, file)}$FORK_PATH"
+        } else {
+            std.path.join(s.source, s.path)
+        }
+        if !(std.sys.Fs.exists(src) ?? false) { continue }
+        // The staged copy is wrong already, so copying over it loses nothing.
+        let again = try {
+            if std.sys.Fs.exists(p.stage_path)? { std.sys.Fs.remove(p.stage_path)? }
+            let _ = std.sys.Fs.copy_file(src, p.stage_path)?
+            hash_file(p.stage_path)?
+        }
+        if again is .Ok(g) {
+            if g.sha256 == p.content_sha256 && g.len == size {
+                say_err("${d.label}: ${p.disc_path}: $why; copied it again from $src")
+                return true
+            }
+        }
+    }
+    lose_piece(d.id, p, why)?
+    say_err("${d.label}: left ${p.disc_path} off the disc: $why, and no mounted drive holds the same file. It is listed with the files that could not be read.")
+    false
 }
 
 /// Before a split file's first part goes into an image, hashes its whole staged copy against

@@ -301,7 +301,7 @@ pub fn close_done_drives() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { s
     let drives: Vec<LabelRow> = []
     for d in sql"SELECT id, label FROM drives WHERE state = 'staged'".query_as<LabelRow>()? {
         let did = d.id
-        let open = sql"SELECT count(*) FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $did AND c.state <> 'verified'".scalar<i64>()?
+        let open = sql"SELECT count(*) FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $did AND c.state NOT IN ('verified', 'lost')".scalar<i64>()?
         if open == 0 { drives.push(d.clone()) }
     }
     let labels: Vec<str> = []
@@ -408,6 +408,39 @@ pub fn unplan(disc_id: i64, why: str) needs { sql.Db, std.sys.Clock } fails { sq
     }
     sql.Db.commit(tx)?
     log_event("disc", "$label unplanned: $why")?
+}
+
+@derive(sql.Row)
+priv struct FileOf {
+    drive_id: i64,
+    path: str,
+    size: i64,
+}
+
+/// Leaves a whole file off a disc that is not burned yet, because its staged copy no longer
+/// matches the catalog and no drive gave the same bytes again. Its files are recorded like files
+/// that could not be read, and its content becomes `lost`: never planned again, and no reason to
+/// keep its drives open.
+pub fn lose_piece(disc_id: i64, p: PieceRow, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let cid = p.content_id
+    let pid = p.id
+    let c = cost(p.length.to_u64()).to_i64()
+    let files = sql"SELECT drive_id, path, size FROM files WHERE content_id = $cid".query_as<FileOf>()?
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            let _ = sql"DELETE FROM pieces WHERE id = $pid".exec()?
+            let _ = sql"UPDATE discs SET used = used - $c WHERE id = $disc_id".exec()?
+            let _ = sql"UPDATE contents SET state = 'lost' WHERE id = $cid".exec()?
+            for f in files { record_skip(f.drive_id, f.path, .Failed, "not archived: $why", 1, f.size.to_u64())? }
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    log_event("lost", "${p.disc_path}: $why")?
 }
 
 /// Marks a disc the person says is unusable (it will not mount, or it was lost) as a coaster.

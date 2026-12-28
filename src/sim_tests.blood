@@ -230,23 +230,27 @@ test "a drive with files that could not be read is never called archived until a
     }
 }
 
-test "a staged file changed after ingest is caught before a disc is burned" {
+test "a staged copy that changed is copied again from its drive, or left off the disc" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
         let _ = ingest(h, "/src", "HDD-001")?
+        // New bytes, same size: only the image check sees it. The drive still has the file.
         std.sys.Fs.write("/home/staging/HDD-001/Photos/a.jpg", b"PHOTO A")?
-        let stopped = try {
-            let _ = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
-            false
-        } catch {
-            Stop { .. } => true,
-            _ => ?,
-        }
-        assert stopped
-        assert totals()?.coasters == 0
-        assert !std.sys.Fs.exists("/sim-drive/DISC-0001")?
+        // A new size, as when Finder rewrites a .DS_Store, and the drive no longer has it.
+        std.sys.Fs.write("/home/staging/HDD-001/Photos/b.jpg", b"changed")?
+        std.sys.Fs.remove("/src/Photos/b.jpg")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.verified == ["DISC-0001"]
+        assert r.coasters.is_empty()
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/a.jpg")? == "photo a"
+        assert !std.sys.Fs.exists("/sim-drive/DISC-0001/HDD-001/Photos/b.jpg")?
+        assert !std.sys.Fs.read_text("/sim-drive/DISC-0001/INVENTORY.tsv")?.contains("b.jpg")
+        // The lost file is listed like an unreadable one and does not hold the drive open.
+        assert r.drives_done == ["HDD-001"]
+        assert problem_count(1)? == 1
+        assert search("photos b", 5)?[0].state == "lost"
     }
 }
 
@@ -299,15 +303,22 @@ test "links, empty folders and names that differ only by case are recorded, not 
         std.sys.Fs.make_dir_all("/src/Docs")?
         std.sys.Fs.write("/src/Docs/Read.me", b"upper")?
         std.sys.Fs.write("/src/Docs/read.me", b"lower")?
+        std.sys.Fs.write("/src/.DS_Store", b"finder")?
+        std.sys.Fs.write("/src/Docs/.DS_Store", b"finder")?
         let h = sim_home()
         let r = ingest(h, "/src", "HDD-003")?
         assert r.copied == 2
+        assert search("DS_Store", 5)?.is_empty()
         assert std.sys.Fs.read_text("/home/staging/HDD-003/Docs/Read.me")? == "upper"
         assert std.sys.Fs.read_text("/home/staging/HDD-003/Docs/read.me~case2")? == "lower"
         let kinds: Vec<str> = []
         for s in skipped_of(1, 10)? { kinds.push(s.kind.clone()) }
         assert kinds.contains("empty folder")
         assert kinds.contains("renamed")
+        let paths: Vec<str> = []
+        for s in skipped_of(1, 10)? { paths.push(s.path.clone()) }
+        assert paths.contains(".DS_Store")
+        assert paths.contains("Docs/.DS_Store")
         // The catalog keeps the original name; the disc path carries the stored one.
         assert search("read", 5)?.len() == 2
     }
