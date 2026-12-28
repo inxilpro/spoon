@@ -271,6 +271,24 @@ test "a staged copy that changed is copied again from its drive, or left off the
     }
 }
 
+test "a staged copy that is gone is copied again from its drive, or left off the disc" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // The drive's staging folder is deleted. The drive is still plugged in, without b.jpg.
+        std.sys.Fs.remove_tree("/home/staging/HDD-001")?
+        std.sys.Fs.remove("/src/Photos/b.jpg")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.verified == ["DISC-0001"]
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/a.jpg")? == "photo a"
+        assert !std.sys.Fs.exists("/sim-drive/DISC-0001/HDD-001/Photos/b.jpg")?
+        assert problem_count(1)? == 1
+        assert search("photos b", 5)?[0].state == "lost"
+    }
+}
+
 test "a split file whose staged copy changed is caught before its first part is built" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?

@@ -20,8 +20,14 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
         if p.stage_path.is_empty() {
             fail Stop { reason: "${p.disc_path} has no staged copy; was its staging folder deleted?" }
         }
-        let staged = try { std.sys.Fs.stat(p.stage_path)?.len } catch {
-            e => fail Stop { reason: "the staged copy of ${p.disc_path} is missing (${e.kind.message()}: ${p.stage_path})" },
+        let staged = match try std.sys.Fs.stat(p.stage_path) {
+            .Ok(st) => st.len,
+            .Err(e) => {
+                // A split file is too much to leave off a disc without the person deciding.
+                if p.parts > 1 { fail Stop { reason: "the staged copy of ${p.disc_path} is missing (${e.kind.message()}: ${p.stage_path})" } }
+                if !mend_staged(d, p, "its staged copy is gone (${e.kind.message()})")? { continue }
+                p.content_size.to_u64()
+            },
         }
         if staged != p.content_size.to_u64() {
             let why = "its staged copy is ${fmt_bytes(staged)}, but ${fmt_bytes(p.content_size.to_u64())} were copied: it changed after it was copied"
@@ -106,10 +112,11 @@ priv struct SourceRow {
     path: str,
 }
 
-/// A whole file whose staged copy no longer matches the catalog, as when Finder rewrites a
-/// `.DS_Store` in the staging folder. Copies it again from a mounted drive that still holds the
-/// same bytes; otherwise leaves it off the disc and records it like a file that could not be
-/// read, so the rest of the disc still burns. Returns whether the staged copy was mended.
+/// A whole file whose staged copy no longer matches the catalog (as when Finder rewrites a
+/// `.DS_Store` in the staging folder) or is gone (as when antivirus software removes it).
+/// Copies it again from a mounted drive that still holds the same bytes; otherwise leaves it
+/// off the disc and records it like a file that could not be read, so the rest of the disc
+/// still burns. Returns whether the staged copy was mended.
 priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop } {
     let cid = p.content_id
     let size = p.content_size.to_u64()
@@ -128,6 +135,7 @@ priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, s
         // The staged copy is wrong already, so copying over it loses nothing.
         let again = try {
             if std.sys.Fs.exists(p.stage_path)? { std.sys.Fs.remove(p.stage_path)? }
+            std.sys.Fs.make_dir_all(std.path.parent(p.stage_path) ?? "")?
             let _ = std.sys.Fs.copy_file(src, p.stage_path)?
             hash_file(p.stage_path)?
         }
