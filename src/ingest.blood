@@ -196,7 +196,7 @@ priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> n
     let wrote = try {
         provide { sql.InTx(id) } {
             for p in pending {
-                let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.info, p.digest, p.stage, "$label/${p.store}")?
+                let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.info, p.digest, p.stage, disc_safe("$label/${p.store}"))?
                 if r == Recorded.Duplicate { dups.push(p.stage.clone()) }
             }
         }

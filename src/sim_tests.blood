@@ -276,6 +276,28 @@ test "a split file whose staged copy changed is caught before its first part is 
     }
 }
 
+test "names hdiutil would drop get disc-safe names, also on a disc planned before they did" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/Docs")?
+        std.sys.Fs.write("/src/Docs/Icon\r", b"icon")?
+        std.sys.Fs.write("/src/Docs/a:b.txt", b"colon")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // A catalog from 0.0.3 kept the raw name, and its disc was planned with it.
+        let _ = sql"UPDATE contents SET disc_path = 'HDD-001/Docs/a:b.txt' WHERE disc_path = 'HDD-001/Docs/a%3Ab.txt'".exec()?
+        assert plan_discs(small_disc(10), 0, true)? == 1
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.verified.len() == 1
+        let disc = "/sim-drive/${r.verified[0]}"
+        assert std.sys.Fs.read_text("$disc/HDD-001/Docs/Icon%0D")? == "icon"
+        assert std.sys.Fs.read_text("$disc/HDD-001/Docs/a%3Ab.txt")? == "colon"
+        let inv = std.sys.Fs.read_text("$disc/INVENTORY.tsv")?
+        assert inv.contains("HDD-001/Docs/a%3Ab.txt\t")
+        assert inv.contains("\tHDD-001\tDocs/a:b.txt\t")
+    }
+}
+
 test "resuming with a different drive at the same path is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
         migrate()?

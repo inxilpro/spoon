@@ -134,6 +134,8 @@ pub fn take_lock(h: Home, role: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fai
 priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let report = BurnReport { verified: [], coasters: [], drives_done: [] }
     for label in close_done_drives()? { drive_done(h, label, mut report)? }
+    let renamed = make_disc_paths_safe()?
+    if renamed > 0 { say_err("gave $renamed files disc-safe names (INVENTORY.tsv keeps their original paths)") }
     let unplanned: u64 = 0
     loop {
         let .Some(d) = next_disc()? else {

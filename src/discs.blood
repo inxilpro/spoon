@@ -411,6 +411,62 @@ pub fn unplan(disc_id: i64, why: str) needs { sql.Db, std.sys.Clock } fails { sq
 }
 
 @derive(sql.Row)
+priv struct PathRow {
+    id: i64,
+    disc_path: str,
+}
+
+/// Gives every file not yet on a verified disc a disc-safe path (see `disc_safe`). Catalogs
+/// from 0.0.3 and before stored names that `hdiutil` leaves out of an image, and a disc planned
+/// with them failed its image check on every run; such a disc is planned again. Returns how
+/// many paths changed.
+pub fn make_disc_paths_safe() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let fixes: Vec<(i64, str, str)> = []
+    let after: i64 = 0
+    loop {
+        let page = sql"SELECT id, disc_path FROM contents WHERE state IN ('queued', 'packed') AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        for r in page {
+            let safe = disc_safe(r.disc_path)
+            if safe != r.disc_path { fixes.push((r.id, r.disc_path.clone(), safe)) }
+        }
+    }
+    if fixes.is_empty() { return 0 }
+    let discs: Set<i64> = Set.new()
+    for f in fixes {
+        let cid = f.0
+        for d in sql"SELECT DISTINCT p.disc_id AS id, '' AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state IN ('planned', 'built')".query_as<PathRow>()? {
+            let _ = discs.insert(d.id)
+        }
+    }
+    for id in discs.items_view() { unplan(id, "file names made safe for the disc")? }
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            for f in fixes {
+                let (cid, old, safe) = f
+                let _ = sql"UPDATE contents SET disc_path = $safe WHERE id = $cid".exec()?
+                // A waiting part's path is the file's path plus its part suffix.
+                for r in sql"SELECT id, disc_path FROM requeued WHERE content_id = $cid".query_as<PathRow>()? {
+                    let rid = r.id
+                    let tail: str = r.disc_path[std.num.min(old.len(), r.disc_path.len())..].clone()
+                    let path = "$safe$tail"
+                    let _ = sql"UPDATE requeued SET disc_path = $path WHERE id = $rid".exec()?
+                }
+            }
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    log_event("disc", "${fixes.len()} file names made safe for the disc")?
+    fixes.len()
+}
+
+@derive(sql.Row)
 priv struct FileOf {
     drive_id: i64,
     path: str,
