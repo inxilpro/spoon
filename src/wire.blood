@@ -1,0 +1,199 @@
+namespace spoon
+
+/// What Spoon.app and `spoon-agent` say to each other over SSH: one request at a time, each a
+/// frame (a 4-byte big-endian length, then JSON). A read's reply is followed by the bytes read,
+/// raw, so file data is never escaped.
+pub const WIRE_VERSION: i64 = 1
+
+/// The largest JSON frame either side accepts. File bytes are not frames.
+pub const MAX_FRAME: u64 = 67_108_864
+
+/// The most one read asks for.
+pub const MAX_READ: u64 = 16_777_216
+
+@derive(std.Json, Eq, Show)
+pub struct Request {
+    /// hello, exists, list, stat, read_link, read, meta, volume, items, devices, mount, unmount
+    pub op: str,
+    pub path: str = "",
+    pub at: u64 = 0,
+    pub len: u64 = 0,
+    /// The file system UUID for mount and unmount.
+    pub uuid: str = "",
+}
+
+/// `std.sys.Stat`, as it crosses the wire.
+@derive(std.Json, Eq, Show)
+pub struct WireStat {
+    pub kind: str = "",
+    pub len: u64 = 0,
+    pub mtime_ns: i64 = 0,
+    pub mode: u64 = 0,
+    pub nlink: u64 = 0,
+    pub dev: u64 = 0,
+    pub inode: u64 = 0,
+    pub inode_hi: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WireEntry {
+    pub name: str,
+    pub kind: str,
+    pub hidden: bool = false,
+    /// Its stat, so a scan needs no round trip per file; `kind` is empty when it could not be read.
+    pub stat: WireStat = WireStat {},
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WireXattr {
+    pub name: str,
+    pub hex: str,
+}
+
+/// A file system on a drive plugged into the companion.
+@derive(std.Json, Eq, Show)
+pub struct Device {
+    /// Its device node, such as /dev/sdb1.
+    pub path: str,
+    /// The file system's label, or the drive's model when it has none.
+    pub name: str = "",
+    pub fstype: str = "",
+    pub uuid: str = "",
+    pub size: u64 = 0,
+    pub model: str = "",
+    /// Where the agent mounted it, or empty.
+    pub root: str = "",
+    /// Why it cannot be archived, or empty when it can.
+    pub problem: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Reply {
+    /// An `IoKind` name when the request failed (see `wire_error`), else empty.
+    pub error: str = "",
+    pub code: i64 = 0,
+    pub message: str = "",
+    pub ok: bool = false,
+    /// Bytes that follow this reply (read), or a count (items).
+    pub n: u64 = 0,
+    pub i: i64 = 0,
+    pub text: str = "",
+    /// BLAKE3 of the bytes that follow, as the agent read them.
+    pub blake3: str = "",
+    pub stat: WireStat = WireStat {},
+    pub entries: Vec<WireEntry> = [],
+    pub xattrs: Vec<WireXattr> = [],
+    pub devices: Vec<Device> = [],
+    pub model: str = "",
+}
+
+pub fn kind_name(k: std.sys.FileKind) -> str {
+    match k { .File => "file", .Dir => "dir", .Symlink => "symlink", .Other => "other" }
+}
+
+pub fn kind_of(name: str) -> std.sys.FileKind {
+    if name == "file" { .File } else if name == "dir" { .Dir } else if name == "symlink" { .Symlink } else { .Other }
+}
+
+pub fn wire_stat(s: std.sys.Stat) -> WireStat {
+    WireStat { kind: kind_name(s.kind), len: s.len, mtime_ns: s.modified.ns, mode: s.mode.to_u64(), nlink: s.nlink, dev: s.dev, inode: s.inode, inode_hi: s.inode_hi }
+}
+
+pub fn stat_of(w: WireStat) -> std.sys.Stat {
+    std.sys.Stat {
+        kind: kind_of(w.kind), len: w.len, modified: std.time.Timestamp { ns: w.mtime_ns },
+        inode: w.inode, inode_hi: w.inode_hi, mode: (w.mode % 65536).to_u16(), dev: w.dev, nlink: w.nlink,
+    }
+}
+
+/// A failed request's reply.
+pub fn wire_error(e: std.sys.IoError) -> Reply {
+    let (name, code): (str, i64) = match e.kind {
+        .NotFound => ("NotFound", 0),
+        .Denied => ("Denied", 0),
+        .Exists => ("Exists", 0),
+        .NotDir => ("NotDir", 0),
+        .IsDir => ("IsDir", 0),
+        .Invalid => ("Invalid", 0),
+        .Other { code } => ("Other", code.to_i64()),
+        .NotEmpty => ("NotEmpty", 0),
+        .TimedOut => ("TimedOut", 0),
+        .BrokenPipe => ("BrokenPipe", 0),
+        .UnexpectedEof => ("UnexpectedEof", 0),
+        .WouldBlock => ("WouldBlock", 0),
+        .NotPermitted => ("NotPermitted", 0),
+    }
+    Reply { error: name, code, message: e.path.clone() }
+}
+
+/// The error a failed reply stands for.
+pub fn reply_error(r: Reply) -> std.sys.IoError {
+    let kind: std.sys.IoKind = if r.error == "NotFound" { .NotFound }
+        else if r.error == "Denied" { .Denied }
+        else if r.error == "Exists" { .Exists }
+        else if r.error == "NotDir" { .NotDir }
+        else if r.error == "IsDir" { .IsDir }
+        else if r.error == "Invalid" { .Invalid }
+        else if r.error == "NotEmpty" { .NotEmpty }
+        else if r.error == "TimedOut" { .TimedOut }
+        else if r.error == "BrokenPipe" { .BrokenPipe }
+        else if r.error == "UnexpectedEof" { .UnexpectedEof }
+        else if r.error == "WouldBlock" { .WouldBlock }
+        else if r.error == "NotPermitted" { .NotPermitted }
+        else { .Other { code: (std.num.max(r.code, 0i64) % 2147483648).to_u64().to_i32() } }
+    std.sys.io(kind, r.message)
+}
+
+/// Appends one frame holding `json`.
+pub fn push_frame(mut out: std.bytes.Bytes, json: str) {
+    out.push_u32_be(json.len().to_u32())
+    out.push_str(json)
+}
+
+/// The length of the frame at the front of `buf` once all of it has arrived, or `.None` while
+/// more is coming. Fails on a frame bigger than `MAX_FRAME`.
+pub fn frame_ready(buf: std.bytes.Bytes) -> Option<u64> fails { std.sys.IoError } {
+    if buf.len() < 4 { return .None }
+    let n = (buf.byte(0).to_u64() << 24) | (buf.byte(1).to_u64() << 16) | (buf.byte(2).to_u64() << 8) | buf.byte(3).to_u64()
+    if n > MAX_FRAME { fail std.sys.io(std.sys.IoKind.Invalid, "a frame of $n bytes is too big") }
+    if buf.len() < 4 + n { .None } else { .Some(n) }
+}
+
+/// Takes the frame `frame_ready` found off the front of `buf`.
+pub fn take_frame(mut buf: std.bytes.Bytes, n: u64) -> str fails { std.sys.IoError } {
+    let text = try { buf.to_str_range(4, 4 + n)? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "a frame that is not UTF-8") }
+    buf.consume(4 + n)
+    text
+}
+
+test "a frame survives being cut anywhere" {
+    let r = Request { op: "read", path: "/run/spoon/ab/Photos/\u{2400}x.jpg", at: 4_194_304, len: 65_536 }
+    let wire = std.bytes.Bytes.new()
+    push_frame(mut wire, std.json.encode(r.clone()))
+    push_frame(mut wire, std.json.encode(Request { op: "hello" }))
+    let all = wire.view_of()
+    let buf = std.bytes.Bytes.new()
+    let got: Vec<Request> = []
+    for i in 0..all.len() {
+        buf.push_byte(all[i])
+        if frame_ready(buf)? is .Some(n) { got.push(std.json.decode<Request>(take_frame(mut buf, n)?)?) }
+    }
+    assert got.len() == 2
+    assert got[0] == r
+    assert got[1].op == "hello"
+    assert buf.is_empty()
+}
+
+test "an error crosses the wire with its kind and code" {
+    let eio = std.sys.io(std.sys.IoKind.Other { code: 5 }, "/run/spoon/ab/bad.bin")
+    let back = reply_error(std.json.decode<Reply>(std.json.encode(wire_error(eio.clone())))?)
+    assert back == eio
+    assert reply_error(wire_error(std.sys.io(std.sys.IoKind.Denied, "x"))).kind == std.sys.IoKind.Denied
+}
+
+test "an oversized frame is refused before it is read" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_be(4_000_000_000u32)
+    let refused = try { let _ = frame_ready(buf)?; false } catch { std.sys.IoError { .. } => true }
+    assert refused
+}

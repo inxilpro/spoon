@@ -1,0 +1,168 @@
+namespace spoon
+
+/// A companion is another machine, such as a Linux box, that runs `spoon-agent` and has drives
+/// plugged in that this Mac cannot read. Its drives' sources read `HOST:/run/spoon/UUID`: the
+/// companion's host name, then the folder the agent mounted the drive on.
+pub fn companion_host(source: str) -> Option<str> {
+    if source.starts_with("/") { return .None }
+    let i = source.find(":/") ?? std.u64.MAX
+    if i == std.u64.MAX || i == 0 { return .None }
+    .Some(source[..i].clone())
+}
+
+/// The path on the companion for a path in a companion source.
+pub fn remote_path(path: str) -> str {
+    let i = path.find(":/") ?? std.u64.MAX
+    if i == std.u64.MAX { path.clone() } else { path[i + 1..].clone() }
+}
+
+/// One request to the agent and its reply. A read's bytes arrive in `data`; a reply that
+/// reports a failure comes back as one, so callers only see `IoError`.
+pub service Link {
+    fn call(req: Request, mut data: std.bytes.Bytes) -> Reply fails { std.sys.IoError };
+}
+
+/// The agent's code run in this process, for tests: the companion's drive is this machine's
+/// own `std.sys.Fs`.
+pub layer Link.Direct: Link needs { std.sys.Fs, std.sys.Process, FileMeta } {
+    fn call(req: Request, mut data: std.bytes.Bytes) -> Reply fails { std.sys.IoError } {
+        let names = Names {}
+        let r = agent_answer(req, mut data, mut names)
+        if !r.error.is_empty() { fail reply_error(r) }
+        r
+    }
+}
+
+/// What the last listing and metadata request told us ahead of time, so a scan makes one
+/// request per folder rather than one per file. Each entry is used once: a later stat, such as
+/// the check that a file held still while it was copied, asks the agent again.
+pub struct Seen {
+    pub stats: Map<str, WireStat> = Map.new(),
+    pub xattrs: Map<str, Vec<Xattr>> = Map.new(),
+}
+
+/// A drive on a companion, through `Link`.
+pub layer Source.Companion(seen: std.sync.Shared<std.sync.Mutex<Seen>>): Source needs { Link } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        let data = std.bytes.Bytes.new()
+        Link.call(Request { op: "exists", path: remote_path(path) }, mut data)?.ok
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let data = std.bytes.Bytes.new()
+        let r = Link.call(Request { op: "list", path: remote_path(dir) }, mut data)?
+        let out: Vec<std.sys.DirEntry> = []
+        let stats: Vec<(str, WireStat)> = []
+        for e in r.entries {
+            out.push(std.sys.DirEntry { name: e.name.clone(), kind: kind_of(e.kind), hidden: e.hidden })
+            if !e.stat.kind.is_empty() { stats.push((std.path.join(dir, e.name), e.stat.clone())) }
+        }
+        std.sync.Shared.with_mutex<Seen, ()>(seen, |mut s: Seen| {
+            s.stats.clear()
+            for (k, v) in stats { s.stats.insert(k.clone(), v.clone()) }
+        })
+        out
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let early = std.sync.Shared.with_mutex<Seen, Option<WireStat>>(seen, |mut s: Seen| -> Option<WireStat> { s.stats.remove(path) })
+        if early is .Some(w) { return stat_of(w) }
+        let data = std.bytes.Bytes.new()
+        stat_of(Link.call(Request { op: "stat", path: remote_path(path) }, mut data)?.stat)
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        let data = std.bytes.Bytes.new()
+        Link.call(Request { op: "read_link", path: remote_path(path) }, mut data)?.text
+    }
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let r = Link.call(Request { op: "read", path: remote_path(path), at, len }, mut into)?
+        // The agent hashed the bytes as it read them; these are the ones that arrived.
+        let b3 = std.hash.Blake3.new()
+        b3.update(into.view_of())
+        if into.len() != r.n || std.enc.hex_32(b3.finish()) != r.blake3 {
+            into.clear()
+            fail std.sys.io(std.sys.IoKind.Invalid, "the bytes from the companion did not match what it read")
+        }
+        r.n
+    }
+    fn birth_ns(path: str) -> i64 {
+        let data = std.bytes.Bytes.new()
+        let .Ok(r) = try Link.call(Request { op: "meta", path: remote_path(path) }, mut data) else { return 0 }
+        let xs: Vec<Xattr> = []
+        for x in r.xattrs { xs.push(Xattr { name: x.name.clone(), hex: x.hex.clone() }) }
+        std.sync.Shared.with_mutex<Seen, ()>(seen, |mut s: Seen| {
+            s.xattrs.clear()
+            s.xattrs.insert(path.clone(), xs.clone())
+        })
+        r.i
+    }
+    fn xattrs(path: str) -> Vec<Xattr> {
+        let early = std.sync.Shared.with_mutex<Seen, Option<Vec<Xattr>>>(seen, |mut s: Seen| -> Option<Vec<Xattr>> { s.xattrs.remove(path) })
+        if early is .Some(xs) { return xs }
+        let data = std.bytes.Bytes.new()
+        let .Ok(r) = try Link.call(Request { op: "meta", path: remote_path(path) }, mut data) else { return [] }
+        let xs: Vec<Xattr> = []
+        for x in r.xattrs { xs.push(Xattr { name: x.name.clone(), hex: x.hex.clone() }) }
+        xs
+    }
+    fn forks() -> bool { false }
+    fn volume(root: str) -> VolumeId {
+        let data = std.bytes.Bytes.new()
+        match try Link.call(Request { op: "volume", path: remote_path(root) }, mut data) {
+            .Ok(r) => VolumeId { volume_uuid: r.text.clone(), model: r.model.clone(), capacity: r.n },
+            .Err(_) => no_volume_id(),
+        }
+    }
+    fn items(root: str) -> u64 {
+        let data = std.bytes.Bytes.new()
+        match try Link.call(Request { op: "items", path: remote_path(root) }, mut data) { .Ok(r) => r.n, .Err(_) => 0 }
+    }
+}
+
+test "a companion source names its host" {
+    assert companion_host("mini.local:/run/spoon/5a1e") == .Some("mini.local")
+    assert companion_host("/Volumes/Old: Drive") is .None
+    assert companion_host("/Volumes/a:/b") is .None
+    assert remote_path("mini.local:/run/spoon/5a1e/Photos/a:b.jpg") == "/run/spoon/5a1e/Photos/a:b.jpg"
+}
+
+test "a drive on a companion is archived like a local one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory, Link.Direct } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/run/spoon/5a1e/Photos/2009")?
+        std.sys.Fs.make_dir_all("/run/spoon/5a1e/Backup")?
+        std.sys.Fs.write("/run/spoon/5a1e/Photos/2009/a.jpg", b"photo a")?
+        std.sys.Fs.write("/run/spoon/5a1e/Backup/a copy.jpg", b"photo a")?
+        let big: Vec<u8> = Vec.filled(5_000_000, 0)
+        for i in 0..big.len() { big[i] = (i * 13 % 251).to_u8() }
+        std.sys.Fs.write("/run/spoon/5a1e/tape.dv", big)?
+        let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+        defer std.sync.Shared.release_mutex(move seen)
+        let r = provide { Source.Companion(seen) } { ingest(Home { root: "/home" }, "mini:/run/spoon/5a1e", "LNX-001")? }
+        assert r.failed == 0
+        assert r.copied == 3
+        assert r.duplicates == 1
+        assert std.sys.Fs.read("/home/staging/LNX-001/tape.dv")? == big
+        assert std.sys.Fs.read_text("/home/staging/LNX-001/Photos/2009/a.jpg")? == "photo a"
+        assert find_drive("LNX-001")?.get()?.source == "mini:/run/spoon/5a1e"
+        assert search("a copy", 5)?.len() == 1
+    }
+}
+
+test "a bad spot on a companion's drive is salvaged as on a local one" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory, Link.Direct } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(5_000_000, 0)
+        for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
+        std.sys.Fs.make_dir_all("/run/spoon/5a1e/Video")?
+        std.sys.Fs.write("/run/spoon/5a1e/Video/tape.dv", big)?
+        // The agent's second read of the file fails, after the first 4 MiB arrived.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 3 })
+        let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+        defer std.sync.Shared.release_mutex(move seen)
+        let r = provide { Source.Companion(seen) } { ingest(Home { root: "/home" }, "mini:/run/spoon/5a1e", "LNX-001")? }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("read error in Video/tape.dv after 4.1 MB")
+        assert err.contains("reading the rest in small pieces")
+        assert r.failed == 0
+        assert std.sys.Fs.read("/home/staging/LNX-001/Video/tape.dv")? == big
+    }
+}

@@ -1,0 +1,25 @@
+namespace spoon.agent
+
+/// `spoon-agent`, Spoon's companion for a Linux machine: answers Spoon.app's requests about the
+/// drives plugged into it, on stdin and stdout. SSH starts it with `--stdio` (see
+/// `spoon.serve`); `--version` prints its version.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, spoon.LinuxSys, spoon.FileMeta.Linux } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.eprintln("spoon-agent ${spoon.AGENT_VERSION}")
+            return 0
+        }
+        if args.len() != 1 || args[0] != "--stdio" {
+            std.sys.Stdio.eprintln("usage: spoon-agent --stdio | --version (Spoon.app runs it over SSH)")
+            return 2
+        }
+        match try spoon.serve() {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("spoon-agent: ${e.kind.message()}: ${e.path}")
+                1
+            },
+        }
+    }
+}

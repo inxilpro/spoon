@@ -1,0 +1,492 @@
+namespace spoon
+
+/// `spoon-agent`: answers Spoon.app's requests about drives plugged into a Linux machine (see
+/// `wire.blood`). It only reads: drives are mounted read-only, with their device set read-only
+/// first, under `AGENT_ROOT`. `spoon.agent.main` runs it on stdin and stdout, which SSH carries.
+pub const AGENT_VERSION: str = "0.0.20"
+
+/// Where the agent mounts drives, one folder per file system UUID.
+pub const AGENT_ROOT: str = "/run/spoon"
+
+/// Names on the drive that are not UTF-8, which Spoon sees under their Latin-1 reading: the
+/// path Spoon uses, and the path's bytes on the drive. Filled in as folders are listed.
+pub struct Names {
+    pub raw: Map<str, Vec<u8>> = Map.new(),
+}
+
+/// Reads a name that is not UTF-8 as Latin-1, where every byte is a character: what old Linux
+/// and Windows drives in Western Europe and the Americas mostly hold.
+pub fn latin1(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() { out = "$out${std.text.from_scalar(bytes[i].to_u32())}" }
+    out
+}
+
+/// Answers one request. A read's bytes go in `data`; every other reply leaves it empty.
+pub fn agent_answer(req: Request, mut data: std.bytes.Bytes, mut names: Names) -> Reply needs { std.sys.Fs, std.sys.Process, FileMeta } {
+    data.clear()
+    let r = try { answer_or_fail(req, mut data, mut names)? } catch { e => wire_error(e) }
+    if !r.error.is_empty() { data.clear() }
+    r
+}
+
+/// A file whose name is not UTF-8, by the bytes of its path.
+priv fn answer_raw(req: Request, raw: Vec<u8>, mut data: std.bytes.Bytes) -> Reply needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.OsPath.from_bytes(raw.view_of())
+    if req.op == "exists" { return Reply { ok: std.sys.Fs.exists_os(p)? } }
+    if req.op == "stat" { return Reply { ok: true, stat: wire_stat(std.sys.Fs.stat_os(p)?) } }
+    if req.op == "read" {
+        let fd = std.sys.Fs.open_os(p, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let n = std.sys.Fs.read_at(fd, req.at, std.num.min(req.len, MAX_READ), mut data)?
+        let b3 = std.hash.Blake3.new()
+        b3.update(data.view_of())
+        return Reply { ok: true, n, blake3: std.enc.hex_32(b3.finish()) }
+    }
+    // Creation time and xattrs are read by name, which these files do not have in UTF-8.
+    if req.op == "meta" { return Reply { ok: true } }
+    fail std.sys.io(std.sys.IoKind.Invalid, "${req.path}: its name on the drive is not UTF-8, so the companion cannot open it as a folder yet")
+}
+
+priv fn answer_or_fail(req: Request, mut data: std.bytes.Bytes, mut names: Names) -> Reply needs { std.sys.Fs, std.sys.Process, FileMeta } fails { std.sys.IoError } {
+    let p = req.path.clone()
+    if req.op == "hello" { return Reply { ok: true, i: WIRE_VERSION, text: AGENT_VERSION } }
+    if names.raw.lookup(p) is .Some(raw) { return answer_raw(req, raw, mut data)? }
+    if req.op == "exists" { return Reply { ok: std.sys.Fs.exists(p)? } }
+    if req.op == "stat" { return Reply { ok: true, stat: wire_stat(std.sys.Fs.stat(p)?) } }
+    if req.op == "read_link" { return Reply { ok: true, text: std.sys.Fs.read_link(p)? } }
+    if req.op == "list" {
+        let listing = std.sys.Fs.list_lossless(p)?
+        let entries: Vec<WireEntry> = []
+        let taken: Set<str> = Set.new()
+        for e in listing.entries {
+            taken.insert(e.name.clone())
+            let st = if e.kind == std.sys.FileKind.Symlink { WireStat {} } else {
+                match try std.sys.Fs.stat(std.path.join(p, e.name)) { .Ok(s) => wire_stat(s), .Err(_) => WireStat {} }
+            }
+            entries.push(WireEntry { name: e.name.clone(), kind: kind_name(e.kind), hidden: e.hidden, stat: st })
+        }
+        for bad in listing.invalid {
+            let name = latin1(bad.view_of())
+            // Never the name of a file that is really called that.
+            while !taken.insert(name.clone()) { name = "$name~latin1" }
+            let raw = std.bytes.Bytes.new()
+            raw.push_str(p)
+            raw.push_byte(47)
+            raw.push_bytes(bad.view_of())
+            let path = std.path.OsPath.from_bytes(raw.view_of())
+            let st = match try std.sys.Fs.stat_os(path) { .Ok(s) => wire_stat(s), .Err(_) => WireStat {} }
+            entries.push(WireEntry { name: name.clone(), kind: if st.kind.is_empty() { "other" } else { st.kind.clone() }, hidden: bad.view_of()[0] == 46, stat: st })
+            names.raw.insert(std.path.join(p, name), raw.into_vec())
+        }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        return Reply { ok: true, entries }
+    }
+    if req.op == "read" {
+        let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let n = std.sys.Fs.read_at(fd, req.at, std.num.min(req.len, MAX_READ), mut data)?
+        let b3 = std.hash.Blake3.new()
+        b3.update(data.view_of())
+        return Reply { ok: true, n, blake3: std.enc.hex_32(b3.finish()) }
+    }
+    if req.op == "meta" {
+        let xs: Vec<WireXattr> = []
+        for x in FileMeta.xattrs(p) { xs.push(WireXattr { name: x.name.clone(), hex: x.hex.clone() }) }
+        return Reply { ok: true, i: FileMeta.birth_ns(p), xattrs: xs }
+    }
+    if req.op == "items" { return Reply { ok: true, n: inodes_used(p) } }
+    if req.op == "devices" { return Reply { ok: true, devices: devices()? } }
+    if req.op == "volume" {
+        for d in devices()? {
+            if d.root == p { return Reply { ok: true, text: d.uuid.clone(), model: d.model.clone(), n: d.size } }
+        }
+        return Reply { ok: true }
+    }
+    if req.op == "mount" { return Reply { ok: true, text: mount_drive(req.uuid)? } }
+    if req.op == "unmount" {
+        unmount_drive(req.uuid)?
+        return Reply { ok: true }
+    }
+    fail std.sys.io(std.sys.IoKind.Invalid, "unknown request ${req.op}")
+}
+
+/// Reads requests from stdin and answers each on stdout until stdin closes.
+pub fn serve() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, FileMeta } fails { std.sys.IoError } {
+    let inbox = std.bytes.Bytes.with_capacity(65_536)
+    let data = std.bytes.Bytes.with_capacity(MAX_READ)
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    let names = Names {}
+    loop {
+        if frame_ready(inbox)? is .Some(n) {
+            let text = take_frame(mut inbox, n)?
+            let reply = match try std.json.decode<Request>(text) {
+                .Ok(req) => agent_answer(req, mut data, mut names),
+                .Err(_) => wire_error(std.sys.io(std.sys.IoKind.Invalid, "a request that is not JSON")),
+            }
+            out.clear()
+            push_frame(mut out, std.json.encode(reply))
+            std.sys.Stdio.write_out(out.view_of())?
+            if !data.is_empty() { std.sys.Stdio.write_out(data.view_of())? }
+            continue
+        }
+        let chunk = std.bytes.Bytes.with_capacity(65_536)
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { return }
+        inbox.push_bytes(chunk.view_of())
+    }
+}
+
+/// Files and folders in use on the file system at `root`, from `df`; 0 when it does not say.
+priv fn inodes_used(root: str) -> u64 needs { std.sys.Process } {
+    let out = (try run_ok("df", ["--output=iused", root.clone()])).ok() ?? ""
+    let lines = out.trim().lines()
+    if lines.len() < 2 { return 0 }
+    std.num.parse_u64(lines[1].trim()) ?? 0
+}
+
+/// One node of `lsblk -J` output.
+@derive(std.Json, Eq, Show)
+pub struct Lsblk {
+    pub path: str = "",
+    pub fstype: Option<str> = .None,
+    pub label: Option<str> = .None,
+    pub uuid: Option<str> = .None,
+    pub size: u64 = 0,
+    pub model: Option<str> = .None,
+    pub mountpoints: Vec<Option<str>> = [],
+    pub children: Vec<Lsblk> = [],
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LsblkOut {
+    pub blockdevices: Vec<Lsblk> = [],
+}
+
+/// File systems that hold other ones, which appear as their children.
+priv fn container(fstype: str) -> bool {
+    fstype == "LVM2_member" || fstype == "linux_raid_member" || fstype == "crypto_LUKS" || fstype == "zfs_member" || fstype == "swap"
+}
+
+/// Whether anything on this drive is mounted outside `AGENT_ROOT`: the machine's own disk,
+/// which is never offered.
+priv fn in_use(d: Lsblk) -> bool {
+    for m in d.mountpoints {
+        if m is .Some(at) { if !at.starts_with("$AGENT_ROOT/") { return true } }
+    }
+    for c in d.children { if in_use(c) { return true } }
+    false
+}
+
+priv fn collect(d: Lsblk, model: str, mut out: Vec<Device>) {
+    let fstype = d.fstype.clone() ?? ""
+    let seen = false
+    for o in out { if o.path == d.path { seen = true } }
+    if !seen && !container(fstype) && (!fstype.is_empty() || d.children.is_empty()) {
+        let root = ""
+        for m in d.mountpoints { if m is .Some(at) { root = at.clone() } }
+        let uuid = d.uuid.clone() ?? ""
+        let label = d.label.clone() ?? ""
+        let problem = if fstype.is_empty() { "the companion cannot tell what file system this is" }
+            else if uuid.is_empty() { "this file system has no UUID" }
+            else { "" }
+        out.push(Device { path: d.path.clone(), name: if label.is_empty() { model.clone() } else { label }, fstype, uuid, size: d.size, model: model.clone(), root, problem })
+    }
+    for c in d.children { collect(c, model, mut out) }
+}
+
+/// The file systems on drives that are not the machine's own, from `lsblk -J` output.
+pub fn parse_devices(json: str) -> Vec<Device> fails { std.json.Bad } {
+    let out: Vec<Device> = []
+    for d in std.json.decode<LsblkOut>(json)?.blockdevices {
+        if in_use(d) { continue }
+        collect(d, (d.model.clone() ?? "").trim(), mut out)
+    }
+    out
+}
+
+priv fn devices() -> Vec<Device> needs { std.sys.Process } fails { std.sys.IoError } {
+    let json = try { run_ok("lsblk", ["-J", "-b", "-o", "PATH,TYPE,FSTYPE,LABEL,UUID,SIZE,MODEL,MOUNTPOINTS"])? } catch {
+        ToolError { tool, detail } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "$tool: $detail"),
+    }
+    let ds = try { parse_devices(json)? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "lsblk printed something unexpected") }
+    // lsblk reads what udev found; a drive udev has not probed yet gets read directly.
+    for i in 0..ds.len() {
+        if ds[i].fstype.is_empty() || ds[i].uuid.is_empty() {
+            if (try run_ok("blkid", ["-p", "-o", "export", ds[i].path.clone()])).ok() is .Some(out) { apply_blkid(mut ds[i], out) }
+        }
+    }
+    ds
+}
+
+/// Fills in what `blkid -p -o export` says about a device lsblk could not identify.
+pub fn apply_blkid(mut d: Device, out: str) {
+    let label = ""
+    for line in out.lines() {
+        let eq = line.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let (k, v) = (line[..eq].clone(), line[eq + 1..].clone())
+        if k == "TYPE" && d.fstype.is_empty() { d.fstype = v } else if k == "UUID" && d.uuid.is_empty() { d.uuid = v } else if k == "LABEL" { label = v }
+    }
+    if container(d.fstype) { d.problem = "${d.fstype} holds other file systems; Debian has not opened it" }
+    else if d.fstype.is_empty() { d.problem = "the companion cannot tell what file system this is" }
+    else if d.uuid.is_empty() { d.problem = "this file system has no UUID" }
+    else { d.problem = "" }
+    if !label.is_empty() && d.name == d.model { d.name = label }
+}
+
+/// Mount options that never write to the drive, even to replay a journal.
+pub fn mount_options(fstype: str) -> (str, str) {
+    if fstype == "ext3" || fstype == "ext4" { (fstype.clone(), "ro,noload") }
+    else if fstype == "xfs" { ("xfs", "ro,norecovery") }
+    else if fstype == "btrfs" { ("btrfs", "ro,rescue=nologreplay") }
+    else if fstype == "ntfs" { ("ntfs3", "ro") }
+    else { (fstype.clone(), "ro") }
+}
+
+priv fn uuid_ok(uuid: str) -> bool {
+    if uuid.is_empty() || uuid.len() > 64 { return false }
+    for i in 0..uuid.len() {
+        let c = uuid.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn tool_io(e: ToolError) -> std.sys.IoError { std.sys.io(std.sys.IoKind.Other { code: 0 }, "${e.tool}: ${e.detail}") }
+
+/// Mounts the file system with `uuid` read-only and returns where.
+priv fn mount_drive(uuid: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !uuid_ok(uuid) { fail std.sys.io(std.sys.IoKind.Invalid, "not a file system UUID: $uuid") }
+    let dir = "$AGENT_ROOT/$uuid"
+    for d in devices()? {
+        if d.uuid != uuid { continue }
+        if d.root == dir { return dir }
+        if !d.problem.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, d.problem) }
+        std.sys.Fs.make_dir_all(dir)?
+        try { let _ = run_ok("blockdev", ["--setro", d.path.clone()])? } catch { e => fail tool_io(e) }
+        let (t, o) = mount_options(d.fstype)
+        try { let _ = run_ok("mount", ["-t", t, "-o", o, d.path.clone(), dir.clone()])? } catch { e => {
+            let _ = try std.sys.Fs.remove(dir)
+            fail tool_io(e)
+        } }
+        return dir
+    }
+    fail std.sys.io(std.sys.IoKind.NotFound, "no drive with file system $uuid is plugged in")
+}
+
+priv fn unmount_drive(uuid: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !uuid_ok(uuid) { fail std.sys.io(std.sys.IoKind.Invalid, "not a file system UUID: $uuid") }
+    let dir = "$AGENT_ROOT/$uuid"
+    if !std.sys.Fs.exists(dir)? { return }
+    try { let _ = run_ok("umount", [dir.clone()])? } catch { e => fail tool_io(e) }
+    std.sys.Fs.remove(dir)?
+}
+
+/// Linux's `llistxattr`, `lgetxattr` and `statx`. A `[u8]` argument passes as a pointer and a
+/// length, which is how each of them takes its buffer.
+pub shareable extern service LinuxSys {
+    @target(os = "linux") fn llistxattr(path: std.ffi.CStr, mut names: [u8]) -> i64 fails { std.os.Errno } = "llistxattr";
+    @target(os = "linux") fn lgetxattr(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8]) -> i64 fails { std.os.Errno } = "lgetxattr";
+    @target(os = "linux") fn statx(dirfd: i32, path: std.ffi.CStr, flags: i32, mask: u32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "statx";
+}
+
+const AT_FDCWD: i32 = -100
+const AT_SYMLINK_NOFOLLOW: i32 = 256
+const STATX_BTIME: u32 = 2048
+/// `struct statx` is 256 bytes, with `stx_mask` first and `stx_btime` at byte 80.
+const STATX_SIZE: u64 = 256
+
+priv fn le(bs: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v | (bs[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+/// Reads metadata from a Linux file system.
+pub layer FileMeta.Linux: FileMeta needs { LinuxSys } {
+    fn birth_ns(path: str) -> i64 {
+        let r: i64 = provide { Arena } {
+            try {
+                let c = std.ffi.CStr.from_str(path)?
+                let buf = std.bytes.Bytes.zeroed(STATX_SIZE)
+                let s: [u8] = buf.slice_mut(0u64, STATX_SIZE)
+                let _ = LinuxSys.statx(AT_FDCWD, c, AT_SYMLINK_NOFOLLOW, STATX_BTIME, mut s)?
+                if le(s, 0, 4) & STATX_BTIME.to_u64() == 0 { 0 } else {
+                    le(s, 80, 8).to_i64() * 1_000_000_000 + le(s, 88, 4).to_i64()
+                }
+            } catch { _ => 0 }
+        }
+        r
+    }
+    fn xattrs(path: str) -> Vec<Xattr> {
+        let out: Vec<Xattr> = []
+        for name in linux_xattr_names(path) {
+            if linux_xattr(path, name) is .Some(v) { out.push(Xattr { name: name.clone(), hex: std.enc.hex_str(v) }) }
+        }
+        out
+    }
+}
+
+/// `ERANGE`: the buffer was too small.
+const LINUX_ERANGE: i32 = 34
+
+priv fn linux_xattr_names(path: str) -> Vec<str> needs { LinuxSys } {
+    let names: Vec<str> = []
+    let cap: u64 = 4096
+    loop {
+        let r: Result<i64, i32> = provide { Arena } {
+            try {
+                let c = std.ffi.CStr.from_str(path)?
+                let buf = std.bytes.Bytes.zeroed(cap)
+                let s: [u8] = buf.slice_mut(0u64, cap)
+                let n = LinuxSys.llistxattr(c, mut s)?
+                let start: u64 = 0
+                for i in 0..std.num.max(n, 0i64).to_u64() {
+                    if s[i] == 0 {
+                        if i > start { names.push(std.text.from_utf8_lossy(s[start..i])) }
+                        start = i + 1
+                    }
+                }
+                .Ok(n)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+                _ => .Err(0),
+            }
+        }
+        match r {
+            .Err(code) => if code == LINUX_ERANGE && cap < XATTR_MAX { cap *= 16 } else { return names },
+            .Ok(_) => return names,
+        }
+    }
+}
+
+priv fn linux_xattr(path: str, name: str) -> Option<Vec<u8>> needs { LinuxSys } {
+    let cap: u64 = 4096
+    loop {
+        let r: Result<Vec<u8>, i32> = provide { Arena } {
+            try {
+                let c = std.ffi.CStr.from_str(path)?
+                let cn = std.ffi.CStr.from_str(name)?
+                let buf = std.bytes.Bytes.zeroed(cap)
+                let s: [u8] = buf.slice_mut(0u64, cap)
+                let n = LinuxSys.lgetxattr(c, cn, mut s)?
+                let v: Vec<u8> = []
+                for i in 0..std.num.max(n, 0i64).to_u64() { v.push(s[i]) }
+                .Ok(v)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+                _ => .Err(0),
+            }
+        }
+        match move r {
+            .Ok(v) => return .Some(v),
+            .Err(code) => if code == LINUX_ERANGE && cap < XATTR_MAX { cap *= 16 } else { return .None },
+        }
+    }
+}
+
+test "the machine's own disk and volume containers are never offered" {
+    // Captured from `lsblk -J -b -o PATH,TYPE,FSTYPE,LABEL,UUID,SIZE,MODEL,MOUNTPOINTS` on Debian
+    // 13 with the system disk, a USB drive with an ext4 and an unknown partition, and a NAS
+    // disk in an md array with LVM on it.
+    let json = """
+{"blockdevices":[
+ {"path":"/dev/sda","type":"disk","fstype":null,"label":null,"uuid":null,"size":250059350016,"model":"APPLE HDD","mountpoints":[null],"children":[
+   {"path":"/dev/sda1","type":"part","fstype":"vfat","label":"EFI","uuid":"67E3-17ED","size":209715200,"model":null,"mountpoints":["/boot/efi"]},
+   {"path":"/dev/sda2","type":"part","fstype":"ext4","label":null,"uuid":"0f3c","size":249000000000,"model":null,"mountpoints":["/"]}]},
+ {"path":"/dev/sdb","type":"disk","fstype":null,"label":null,"uuid":null,"size":1000204886016,"model":"WDC WD10EARS  ","mountpoints":[null],"children":[
+   {"path":"/dev/sdb1","type":"part","fstype":"ext4","label":"media","uuid":"5a1e-77","size":900000000000,"model":null,"mountpoints":["/run/spoon/5a1e-77"]},
+   {"path":"/dev/sdb2","type":"part","fstype":null,"label":null,"uuid":null,"size":100000000000,"model":null,"mountpoints":[null]}]},
+ {"path":"/dev/sdc","type":"disk","fstype":null,"label":null,"uuid":null,"size":2000398934016,"model":"ST2000DM001","mountpoints":[null],"children":[
+   {"path":"/dev/sdc1","type":"part","fstype":"linux_raid_member","label":"nas:2","uuid":"r1","size":2000000000000,"model":null,"mountpoints":[null],"children":[
+     {"path":"/dev/md127","type":"raid1","fstype":"LVM2_member","label":null,"uuid":"pv1","size":1999000000000,"model":null,"mountpoints":[null],"children":[
+       {"path":"/dev/mapper/vg1-volume_1","type":"lvm","fstype":"btrfs","label":"2015.08.31-14:21:05 v5644","uuid":"b7c2-9e","size":1990000000000,"model":null,"mountpoints":[null]}]}]}]}
+]}
+"""
+    let ds = parse_devices(json)?
+    let paths: Vec<str> = []
+    for d in ds { paths.push(d.path.clone()) }
+    assert paths == ["/dev/sdb1", "/dev/sdb2", "/dev/mapper/vg1-volume_1"]
+    assert ds[0].name == "media"
+    assert ds[0].model == "WDC WD10EARS"
+    assert ds[0].root == "/run/spoon/5a1e-77"
+    assert ds[0].problem.is_empty()
+    assert !ds[1].problem.is_empty()
+    assert ds[2].fstype == "btrfs"
+    assert ds[2].model == "ST2000DM001"
+}
+
+test "a device udev has not probed is identified with blkid" {
+    let d = Device { path: "/dev/loop0", size: 67108864, problem: "the companion cannot tell what file system this is" }
+    apply_blkid(mut d, "DEVNAME=/dev/loop0\nLABEL=testdrive\nUUID=f1ef0a26-4df6\nVERSION=1.0\nTYPE=ext4\nUSAGE=filesystem\n")
+    assert d.fstype == "ext4"
+    assert d.uuid == "f1ef0a26-4df6"
+    assert d.name == "testdrive"
+    assert d.problem.is_empty()
+    let raid = Device { path: "/dev/sdc1" }
+    apply_blkid(mut raid, "TYPE=linux_raid_member\nUUID=r1\n")
+    assert !raid.problem.is_empty()
+}
+
+test "journaled file systems are mounted without replaying their journal" {
+    assert mount_options("ext4") == ("ext4", "ro,noload")
+    assert mount_options("xfs") == ("xfs", "ro,norecovery")
+    assert mount_options("hfs") == ("hfs", "ro")
+    assert !uuid_ok("../../etc")
+    assert uuid_ok("5a1e-77AB")
+}
+
+test "the agent lists, stats and reads a drive, hashing what it read" {
+    provide { std.sys.MemFs, std.sys.Process.Test, FileMeta.None } {
+        std.sys.Fs.make_dir_all("/run/spoon/u1/Photos")?
+        std.sys.Fs.write("/run/spoon/u1/Photos/a.jpg", b"photo a")?
+        let data = std.bytes.Bytes.new()
+        let names = Names {}
+        let l = agent_answer(Request { op: "list", path: "/run/spoon/u1/Photos" }, mut data, mut names)
+        assert l.error.is_empty()
+        assert l.entries.len() == 1
+        assert l.entries[0].name == "a.jpg"
+        assert l.entries[0].stat.len == 7
+        let r = agent_answer(Request { op: "read", path: "/run/spoon/u1/Photos/a.jpg", at: 2, len: 100 }, mut data, mut names)
+        assert r.n == 5
+        assert data.to_str()? == "oto a"
+        let b3 = std.hash.Blake3.new()
+        b3.update(b"oto a")
+        assert r.blake3 == std.enc.hex_32(b3.finish())
+        let gone = agent_answer(Request { op: "read", path: "/run/spoon/u1/nope", len: 1 }, mut data, mut names)
+        assert gone.error == "NotFound"
+        assert data.is_empty()
+        assert agent_answer(Request { op: "frobnicate" }, mut data, mut names).error == "Invalid"
+    }
+}
+
+test "a file whose name is not UTF-8 is listed and read under its Latin-1 reading" {
+    // A real folder: a file system in memory does not keep such names as they are.
+    provide { std.sys.Host, FileMeta.None } {
+        let t = std.r#test.TempDir.with_prefix("spoon-names")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.write(std.path.join(dir, "café.txt"), b"utf-8")?
+        // caf\xe9.txt, as an old Latin-1 system wrote it, beside a real café.txt.
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("$dir/caf")
+        raw.push_byte(233)
+        raw.push_str(".txt")
+        // APFS refuses names that are not UTF-8, so this only runs where they can exist.
+        if (try std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw.view_of()), b"latin-1")).is_err() { return }
+        let data = std.bytes.Bytes.new()
+        let names = Names {}
+        let l = agent_answer(Request { op: "list", path: dir.clone() }, mut data, mut names)
+        assert l.entries.len() == 2
+        assert l.entries[0].name == "café.txt"
+        assert l.entries[1].name == "café.txt~latin1"
+        assert l.entries[1].kind == "file"
+        assert l.entries[1].stat.len == 7
+        let r = agent_answer(Request { op: "read", path: std.path.join(dir, "café.txt~latin1"), len: 100 }, mut data, mut names)
+        assert r.n == 7
+        assert data.to_str()? == "latin-1"
+        let _ = agent_answer(Request { op: "read", path: std.path.join(dir, "café.txt"), len: 100 }, mut data, mut names)
+        assert data.to_str()? == "utf-8"
+    }
+}
