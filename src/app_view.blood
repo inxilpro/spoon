@@ -223,7 +223,9 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 if a.pausing {
                     v.text("pause", "Pausing at the next safe point…", lk.muted)
                 } else {
-                    let note = if archiving {
+                    let note = if a.running.starts_with("Restoring") {
+                        "Stops this restore. Start a new restore to try again."
+                    } else if archiving {
                         "Stops within seconds. Files copied so far are kept; archive the drive again to go on."
                     } else {
                         "Stops before the next disc is burned. Burn again to pick up where it stopped."
@@ -533,7 +535,10 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
             }
             ui.kit.button(mut v, "finish", "Burn a disc now", secondary(busy), .Dark, Msg.Burn(true))
         }
-        ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy), .Dark, Msg.Doctor)
+        v.row("tools", ui.Box { gap: 10.0 }) { mut v =>
+            ui.kit.button(mut v, "verify", "Verify existing disc", secondary(busy), .Dark, Msg.CheckDisc(""))
+            ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy), .Dark, Msg.Doctor)
+        }
     }
 }
 
@@ -549,13 +554,20 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("u", fmt_bytes(d.used.to_u64()), lk.muted)
                 v.text("a", short_time(d.at), lk.muted)
                 if d.state == "verified" {
+                    if !d.recheck.is_empty() { v.text("check", d.recheck, if d.recheck.starts_with("Check failed") { lk.bad } else { lk.good }) }
                     v.space()
+                    ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() }, .Dark, Msg.CheckDisc(d.label.clone()))
                     print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
                 }
             }
             if d.state == "coaster" && !d.note.is_empty() { v.text("n-${d.label}", d.note, lk.mono) }
         }
     }
+}
+
+priv fn restore_button(a: App, mut v: ui.View<Msg>, title: str, drive: str, path: str) {
+    let style = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() }
+    ui.kit.button(mut v, "restore", title, style, .Dark, Msg.Restore(drive.clone(), path.clone()))
 }
 
 priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
@@ -583,6 +595,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                         let when = if h.mtime_ns == 0 { "" } else { " · modified ${day_text(h.mtime_ns)}" }
                         v.text("w", "${fmt_bytes(h.size.to_u64())}$when · ${where_text(h.state, h.discs)}", lk.muted)
                     }
+                    if h.state == "verified" { restore_button(a, mut v, "Restore…", h.drive, h.path) }
                 }
                 v.on_click(Msg.OpenHit(i))
             }
@@ -641,6 +654,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.on_click(Msg.Crumb(depth))
         }
         v.space()
+        restore_button(a, mut v, if a.folder.is_empty() { "Restore drive…" } else { "Restore folder…" }, a.drive_label, a.folder)
         print_button(a, mut v, "print", Msg.PrintLabel(a.drive_label.clone()))
     }
     let l = a.listing
@@ -694,6 +708,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("n", f.name, lk.body)
                 v.space()
                 v.text("s", "${fmt_bytes(f.size.to_u64())} · ${where_text(f.state, f.discs)}", lk.muted)
+                if f.state == "verified" { restore_button(a, mut v, "Restore…", a.drive_label, "${a.folder}${f.name}") }
             }
         }
         for s in l.skipped {

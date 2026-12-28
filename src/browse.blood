@@ -40,6 +40,7 @@ pub struct DiscInfo {
     pub used: i64,
     pub at: str,
     pub note: str,
+    pub recheck: str,
 }
 
 /// A folder inside the folder being browsed, with what it holds.
@@ -91,7 +92,12 @@ pub const LIST_MAX: i64 = 2000
 
 pub fn overview() -> Overview needs { sql.Db } fails { sql.Error } {
     let drives = sql"SELECT id, label, source, state, files, bytes, volume_uuid FROM drives ORDER BY label".query_as<DriveRow>()?
-    let discs = sql"SELECT label, state, used, COALESCE(verified_at, burned_at, created_at) AS at, note FROM discs ORDER BY id DESC".query_as<DiscInfo>()?
+    let discs = sql"""
+SELECT label, state, used, COALESCE(verified_at, burned_at, created_at) AS at, note,
+  COALESCE((SELECT CASE WHEN kind = 'checked' THEN 'Checked ' ELSE 'Check failed ' END || substr(at, 1, 10)
+            FROM events WHERE detail = discs.label AND kind IN ('checked', 'check-failed') ORDER BY id DESC LIMIT 1), '') AS recheck
+FROM discs ORDER BY id DESC
+""".query_as<DiscInfo>()?
     let pending = match next_disc()? { .Some(d) => d.label, .None => "" }
     let waiting = sql"""
 SELECT d.id AS id, d.label AS label, d.source AS source, count(*) AS problems

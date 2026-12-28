@@ -57,3 +57,13 @@ jobs:
           build/spoon burn --fake --disc-bytes 400000000 --finish < /dev/null
           build/spoon status
           build/spoon search tape | grep -q DISC-
+          for image in "$SPOON_HOME"/fake-discs/*.dmg; do
+            hdiutil attach -readonly -nobrowse "$image"
+            label=$(basename "$image" .dmg)
+            build/spoon check-disc "$label" </dev/null
+          done
+          SPOON_HOME="$RUNNER_TEMP/empty" build/spoon check-disc DISC-0001 </dev/null
+          mkdir "$RUNNER_TEMP/restored"
+          build/spoon restore CI-001 . --to "$RUNNER_TEMP/restored" </dev/null
+          diff -r "$SRC/Photos" "$RUNNER_TEMP/restored/Spoon Restore/Photos"
+          cmp "$SRC/Video/tape.dv" "$RUNNER_TEMP/restored/Spoon Restore/Video/tape.dv"

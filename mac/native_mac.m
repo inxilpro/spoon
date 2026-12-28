@@ -28,6 +28,20 @@ static atomic_int g_show_ignored = 0;
 
 static SpoonMenuTarget *g_menu_target = nil;
 
+int32_t spoon_restore_folder(uint8_t *out, size_t cap) {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.canCreateDirectories = YES;
+    panel.prompt = @"Restore Here";
+    panel.message = @"Spoon will create a new folder here and verify the restored files.";
+    if ([panel runModal] != NSModalResponseOK) return 0;
+    NSData *path = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+    if (path.length > cap) return 0;
+    [path getBytes:out length:path.length];
+    return (int32_t)path.length;
+}
+
 // ---- spoon:// links -----------------------------------------------------------------------
 //
 // Labels carry a QR code of spoon://drive/HDD-001 or spoon://disc/DISC-0001. Info.plist claims
