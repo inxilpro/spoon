@@ -3,7 +3,7 @@
 Releases are cut by pushing a `vX.Y.Z` tag that matches `version` in `package.blood` and in
 `src/main.blood`. `.github/workflows/release.yml` type-checks and tests the Blood source (skipped when CI already
 passed on the tagged commit), builds `spoon` with `scripts/build.sh` and Spoon.app with
-`scripts/build-app.sh` side by side, signs both with the Developer ID certificate (hardened
+`scripts/build-app.sh`, signs both with the Developer ID certificate (hardened
 runtime, secure timestamp), notarizes both at once, staples the app, signs a Sparkle appcast,
 and publishes everything to the GitHub Release for that tag.
 

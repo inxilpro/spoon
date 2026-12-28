@@ -133,12 +133,9 @@ jobs:
 
       - name: Build and sign spoon and Spoon.app
         run: |
-          # Both builds at once: each spends most of its time compiling on its own cores.
-          scripts/build.sh --sign "Developer ID Application" --out "$RUNNER_TEMP/build" > "$RUNNER_TEMP/build-cli.log" 2>&1 &
-          CLI_PID=$!
+          # One after the other: two `blood build` runs in one package fight over its build cache.
+          scripts/build.sh --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
           scripts/build-app.sh --version "$VERSION" --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
-          if ! wait "$CLI_PID"; then cat "$RUNNER_TEMP/build-cli.log"; exit 1; fi
-          cat "$RUNNER_TEMP/build-cli.log"
 
       - name: Verify code signatures
         env:
