@@ -406,9 +406,19 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
     if a.drive_id == 0 {
         v.col("drives", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
-            v.text("h", "Drives", lk.heading)
+            if a.disc.is_empty() {
+                v.text("h", "Drives", lk.heading)
+            } else {
+                v.row("h", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.text("t", "Drives with files on ${a.disc}", lk.heading)
+                    v.space()
+                    v.text("all", "Show all drives", lk.link)
+                    v.on_click(Msg.AllDrives)
+                }
+            }
             if a.ov.drives.is_empty() { v.text("none", "No drives yet. Archive one from the Archive tab.", lk.muted) }
             for d in a.ov.drives {
+                if !a.disc.is_empty() && !a.disc_drives.contains(d.id) { continue }
                 v.row("d${d.id}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                         v.text("l", d.label, lk.body)

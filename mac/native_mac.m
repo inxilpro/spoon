@@ -28,6 +28,47 @@ static atomic_int g_show_ignored = 0;
 
 static SpoonMenuTarget *g_menu_target = nil;
 
+// ---- spoon:// links -----------------------------------------------------------------------
+//
+// Labels carry a QR code of spoon://drive/HDD-001 or spoon://disc/DISC-0001. Info.plist claims
+// the scheme; macOS hands an opened link to Spoon as a GetURL Apple event, which waits here
+// until the window takes it (spoon_take_link).
+
+static NSLock *g_link_lock = nil;
+static NSString *g_link = nil;
+
+@interface SpoonLinkHandler : NSObject
+- (void)getURL:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply;
+@end
+
+@implementation SpoonLinkHandler
+- (void)getURL:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply {
+    NSString *url = [event paramDescriptorForKeyword:keyDirectObject].stringValue;
+    if (url == nil) return;
+    [g_link_lock lock];
+    g_link = [url copy];
+    [g_link_lock unlock];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+@end
+
+static SpoonLinkHandler *g_link_handler = nil;
+
+/// The spoon:// link opened since the last call, copied into `out` (UTF-8, NUL-terminated);
+/// returns its length, or 0 when none came.
+int32_t spoon_take_link(uint8_t *out, size_t cap) {
+    if (g_link_lock == nil || cap == 0) return 0;
+    [g_link_lock lock];
+    NSString *link = g_link;
+    g_link = nil;
+    [g_link_lock unlock];
+    if (link == nil) return 0;
+    NSUInteger used = 0;
+    [link getBytes:out maxLength:cap - 1 usedLength:&used encoding:NSUTF8StringEncoding options:0 range:NSMakeRange(0, link.length) remainingRange:NULL];
+    out[used] = 0;
+    return (int32_t)used;
+}
+
 // pkg/ui builds the menu bar when its window opens, after main() has asked for these items,
 // so wait for it to exist.
 static void add_items(int attempts_left) {
@@ -66,10 +107,18 @@ static void add_items(int attempts_left) {
     [view insertItem:ignored atIndex:0];
 }
 
-/// Adds About Spoon and View > Show Ignored Items once pkg/ui has built the menu bar.
+/// Adds About Spoon and View > Show Ignored Items once pkg/ui has built the menu bar, and starts
+/// taking spoon:// links.
 int32_t spoon_install_menus(void) {
     [NSApplication sharedApplication];
     g_menu_target = [[SpoonMenuTarget alloc] init];
+    // Before the app finishes launching, so a link that launched Spoon is not lost.
+    g_link_lock = [[NSLock alloc] init];
+    g_link_handler = [[SpoonLinkHandler alloc] init];
+    [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_link_handler
+                                                     andSelector:@selector(getURL:withReplyEvent:)
+                                                   forEventClass:kInternetEventClass
+                                                      andEventID:kAEGetURL];
     dispatch_async(dispatch_get_main_queue(), ^{
         add_items(50);
     });

@@ -3,8 +3,9 @@ namespace spoon
 /// Labels for drives and discs, printed on a NIIMBOT D11 over Bluetooth by `mac/native_mac.m`,
 /// which draws the label and talks to the printer on a queue of its own.
 ///
-/// A label reads lengthwise on the roll: a QR code of the drive's or disc's label on the left
-/// (search for it in the catalog), the label in bold, and up to three short lines.
+/// A label reads lengthwise on the roll: a QR code on the left whose spoon:// link opens the
+/// drive or disc in Spoon's catalog (see `link_target`), the label in bold, and up to three
+/// short lines.
 @derive(Eq, Show)
 pub struct LabelText {
     pub code: str,
@@ -38,7 +39,39 @@ priv fn one_line(s: str) -> str { s.replace("\n", " ").replace("\r", " ") }
 
 /// A drive named in the app before it is copied: the label, the day, and the volume's name.
 pub fn new_drive_label(label: str, volume: str, now: str) -> LabelText {
-    LabelText { code: label.clone(), title: label.clone(), lines: [day_of(now), volume.clone()] }
+    LabelText { code: "spoon://drive/$label", title: label.clone(), lines: [day_of(now), volume.clone()] }
+}
+
+/// What a spoon:// link opens: `.Some((true, label))` for `spoon://drive/LABEL`, `.Some((false,
+/// label))` for `spoon://disc/LABEL`, `.None` for anything else. Labels are letters, digits and
+/// `-_.`, so they need no escaping.
+pub fn link_target(link: str) -> Option<(bool, str)> {
+    let t = link.trim()
+    let drive = t.starts_with("spoon://drive/")
+    if !drive && !t.starts_with("spoon://disc/") { return .None }
+    let at = if drive { "spoon://drive/".len() } else { "spoon://disc/".len() }
+    let rest: str = t[at..]
+    let label: str = if rest.ends_with("/") { rest[..rest.len() - 1] } else { rest }
+    if !valid_label(label) { return .None }
+    .Some((drive, label.clone()))
+}
+
+/// The catalog ids of the drives with files on the disc `label`.
+pub fn drives_on_disc(label: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for r in sql"""
+SELECT DISTINCT f.drive_id AS drive_id, 0 AS n FROM pieces p JOIN files f ON f.content_id = p.content_id
+WHERE p.disc_id = (SELECT id FROM discs WHERE label = $label)
+""".query_as<DriveUnread>()? { ids.push(r.drive_id) }
+    ids
+}
+
+/// A spoon:// link opened since the last call, or empty.
+pub fn take_link() -> str needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(512)
+    let n = Native.take_link(mut buf.slice_mut(0, 512))
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
 }
 
 @derive(sql.Row, Eq, Show)
@@ -57,7 +90,7 @@ pub fn drive_label_text(d: DriveLabelRow) -> LabelText {
     let lines: Vec<str> = [day_of(d.added_at)]
     if d.state != "ingesting" || d.files > 0 { lines.push("${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())}") }
     lines.push(std.path.file_name(d.source) ?? d.source.clone())
-    LabelText { code: d.label.clone(), title: d.label.clone(), lines }
+    LabelText { code: "spoon://drive/${d.label}", title: d.label.clone(), lines }
 }
 
 @derive(sql.Row, Eq, Show)
@@ -74,7 +107,7 @@ pub struct DiscLabelRow {
 pub fn disc_label_text(d: DiscLabelRow) -> LabelText {
     let lines: Vec<str> = [day_of(d.at), "${fmt_bytes(d.used.to_u64())} · ${count(d.files, "file")}"]
     if !d.drives.is_empty() { lines.push(d.drives.replace(",", " ")) }
-    LabelText { code: d.label.clone(), title: d.label.clone(), lines }
+    LabelText { code: "spoon://disc/${d.label}", title: d.label.clone(), lines }
 }
 
 /// What the label for the drive or disc `label` says, or `.None` when the catalog has neither.
@@ -140,7 +173,7 @@ pub fn label_status() -> (i32, str) needs { Native } {
 test "a drive's label says when it was added, what it holds and where it came from" {
     let d = DriveLabelRow { label: "HDD-001", source: "/Volumes/Old Disk", state: "backed_up", files: 12345, bytes: 45_600_000_000, added_at: "2026-12-28T03:14:07.98Z" }
     let l = drive_label_text(d)
-    assert l.code == "HDD-001"
+    assert l.code == "spoon://drive/HDD-001"
     assert l.title == "HDD-001"
     assert l.lines.len() == 3
     assert l.lines[0] == "2026-12-28"
@@ -157,10 +190,21 @@ test "a disc's label lists the drives on it" {
     assert l.lines[0] == "2027-01-02"
     assert l.lines[1].ends_with(" · 1 file")
     assert l.lines[2] == "HDD-001 HDD-004"
-    assert l.fields() == "DISC-0003\nDISC-0003\n2027-01-02\n${l.lines[1]}\nHDD-001 HDD-004"
+    assert l.fields() == "spoon://disc/DISC-0003\nDISC-0003\n2027-01-02\n${l.lines[1]}\nHDD-001 HDD-004"
+}
+
+test "a label's link opens its drive or disc, and nothing else does" {
+    assert link_target("spoon://drive/HDD-001") == .Some((true, "HDD-001"))
+    assert link_target("spoon://disc/DISC-0003/") == .Some((false, "DISC-0003"))
+    assert link_target("spoon://drive/") == .None
+    assert link_target("spoon://drive/a b") == .None
+    assert link_target("spoon://file/HDD-001") == .None
+    assert link_target("https://example.com/drive/HDD-001") == .None
+    let d = new_drive_label("HDD-007", "X", "2026-12-28T00:00:00Z")
+    assert link_target(d.code) == .Some((true, "HDD-007"))
 }
 
 test "a line break in a name cannot add a field" {
     let l = new_drive_label("HDD-009", "Two\nLines", "2026-12-28T00:00:00Z")
-    assert l.fields() == "HDD-009\nHDD-009\n2026-12-28\nTwo Lines"
+    assert l.fields() == "spoon://drive/HDD-009\nHDD-009\n2026-12-28\nTwo Lines"
 }

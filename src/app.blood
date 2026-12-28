@@ -14,6 +14,8 @@ pub extern service Native {
     pub fn label_status(mut out: [u8]) -> i32 = "spoon_label_status"
     /// Writes a label as it would print to a PNG file; 1 when it did.
     pub fn label_png(fields: [u8], length_mm: i32, path: [u8]) -> i32 = "spoon_label_png"
+    /// The spoon:// link opened since the last call (see `take_link`).
+    pub fn take_link(mut out: [u8]) -> i32 = "spoon_take_link"
 }
 
 /// Everything the window shows.
@@ -72,6 +74,9 @@ pub struct App {
     pub print_state: i32 = LABEL_IDLE
     pub print_note: str = ""
     pub print_seen: bool = false
+    /// A disc opened from its label's link: the Catalog lists only the drives with files on it.
+    pub disc: str = ""
+    pub disc_drives: Vec<i64> = []
 }
 
 /// A volume mounted under /Volumes, and what the catalog knows about it.
@@ -123,6 +128,8 @@ pub enum Msg {
     PrintNewLabel,
     LabelLength(u64),
     DismissPrint,
+    /// Stop listing only one disc's drives.
+    AllDrives,
 }
 
 pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -154,6 +161,8 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             let (ps, pn) = label_status()
             a.print_state = ps
             a.print_note = pn
+            let link = take_link()
+            if !link.is_empty() { a.open_link(link) }
             let ignored = Native.show_ignored() == 1
             if ignored != a.show_ignored {
                 a.show_ignored = ignored
@@ -272,6 +281,10 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             save_label_length(mm)
         },
         .DismissPrint => a.print_seen = true,
+        .AllDrives => {
+            a.disc = ""
+            a.disc_drives = []
+        },
     }
 }
 
@@ -298,6 +311,38 @@ pub fn parent_prefix(path: str) -> str {
         }
     }
     ""
+}
+
+/// Opens a label's spoon:// link: a drive's folders, or the drives on a disc, in the Catalog.
+priv fn App.open_link(mut a: App, link: str) needs { sql.Db } {
+    let .Some(target) = link_target(link) else {
+        a.problem = "Spoon cannot open $link."
+        return
+    }
+    let (drive, label) = target
+    a.tab = 1
+    a.query = ""
+    a.hits = []
+    if drive {
+        for d in a.ov.drives {
+            if d.label.lower() == label.lower() {
+                a.disc = ""
+                a.open_drive(d.id)
+                return
+            }
+        }
+        a.problem = "This catalog has no drive called $label.${if a.practice { " Practice mode is on." } else { "" }}"
+        return
+    }
+    for d in a.ov.discs {
+        if d.label.lower() == label.lower() {
+            a.drive_id = 0
+            a.disc = d.label.clone()
+            a.disc_drives = drives_on_disc(d.label) ?? []
+            return
+        }
+    }
+    a.problem = "This catalog has no disc called $label.${if a.practice { " Practice mode is on." } else { "" }}"
 }
 
 priv fn App.print(mut a: App, l: LabelText) needs { Native } {
