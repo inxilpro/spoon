@@ -103,7 +103,11 @@ priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, s
     let cid = p.content_id
     let size = p.content_size.to_u64()
     for s in sql"SELECT dr.source AS source, f.path AS path FROM files f JOIN drives dr ON dr.id = f.drive_id WHERE f.content_id = $cid".query_as<SourceRow>()? {
-        let src = if s.path.ends_with(FORK_SUFFIX) {
+        // A real file named NAME.rsrcfork is itself; otherwise that name is NAME's fork.
+        let plain = std.path.join(s.source, s.path)
+        let src = if std.sys.Fs.exists(plain) ?? false {
+            plain
+        } else if s.path.ends_with(FORK_SUFFIX) {
             let file: str = s.path[..s.path.len() - FORK_SUFFIX.len()].clone()
             "${std.path.join(s.source, file)}$FORK_PATH"
         } else {

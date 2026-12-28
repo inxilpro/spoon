@@ -145,8 +145,16 @@ priv fn add_fork(mut out: Scan, mut taken: Set<str>, rel: str, store: str, abs: 
     let .Ok(st) = try std.sys.Fs.stat(fork) else { return }
     if st.len == 0 { return }
     out.bytes += st.len
-    let s = unique_store(mut taken, "$store$FORK_SUFFIX")
-    out.files.push(Entry { rel: "$rel$FORK_SUFFIX", store: s, src: fork, size: st.len, mtime_ns, mode: 0 })
+    // A real file may already be called NAME.rsrcfork; the fork then takes NAME.rsrcfork~fork2
+    // (or the next free number), so the catalog never holds one path twice.
+    let suffix = FORK_SUFFIX.clone()
+    let n: u64 = 2
+    while std.sys.Fs.exists("$abs$suffix") ?? false {
+        suffix = "$FORK_SUFFIX~fork$n"
+        n += 1
+    }
+    let s = unique_store(mut taken, "$store$suffix")
+    out.files.push(Entry { rel: "$rel$suffix", store: s, src: fork, size: st.len, mtime_ns, mode: 0 })
 }
 
 priv fn size_of(st: Result<std.sys.Stat, std.sys.IoError>) -> u64 {
