@@ -12,6 +12,11 @@ pub const PER_FILE_COST: u64 = 2048
 /// Space reserved per file for its line in INVENTORY.tsv.
 pub const PER_FILE_INVENTORY: u64 = 400
 
+/// Room a folder takes: a file entry block and at least one block for its list of names.
+/// `hdiutil makehybrid` images grow by 4,096 to 4,288 bytes per folder (20,000 folders with
+/// names of 7 to 200 characters, macOS 27), and a folder-heavy drive has hundreds of thousands.
+pub const PER_FOLDER_COST: u64 = 4352
+
 /// One queued content to place on a disc.
 @derive(Eq, Show, sql.Row)
 pub struct Item {
@@ -77,10 +82,36 @@ pub fn expand(items: [Item], budget: u64) -> Vec<Placed> {
     out
 }
 
+/// The folder holding `path`, or empty for a path with no folder.
+priv fn folder_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[..i].clone() }
+    }
+    ""
+}
+
+/// How many of `dir` and the folders above it `on_disc` lacks. A folder on a disc has every
+/// folder above it there too, so the walk up stops at the first one found.
+priv fn new_folders(on_disc: Set<str>, dir: str) -> u64 {
+    let n: u64 = 0
+    let d = dir.clone()
+    while !d.is_empty() && !on_disc.contains(d) {
+        n += 1
+        d = folder_of(d)
+    }
+    n
+}
+
 /// Fills discs in path order. Each disc takes every remaining piece that still fits, so small
 /// files fill the gaps a large one leaves while folders mostly stay together. With
 /// `keep_partial` false, a last disc filled below `min_fill_pct` percent is left unplanned so
 /// it can fill up with the next drive's files.
+///
+/// Besides `cost`, a piece takes room for each folder it is the first on its disc to need, and
+/// for its path, which INVENTORY.tsv holds twice (as stored, and as it was on the drive).
+/// Without these, a disc of many small folders is planned fuller than its image can be.
 pub fn pack(pieces: Vec<Placed>, budget: u64, keep_partial: bool, min_fill_pct: u64) -> Vec<Vec<Placed>> {
     let discs: Vec<Vec<Placed>> = []
     let used: Vec<bool> = Vec.filled(pieces.len(), false)
@@ -90,21 +121,38 @@ pub fn pack(pieces: Vec<Placed>, budget: u64, keep_partial: bool, min_fill_pct: 
         while used[start] { start += 1 }
         let disc: Vec<Placed> = []
         let free = budget
+        // What the pieces take by themselves, which is how full the disc counts as.
+        let filled: u64 = 0
         let smallest = std.u64.MAX
+        let folders: Set<str> = Set.new()
+        // Neighbours mostly share a folder, so the last answer is kept.
+        let dir = ""
+        let fresh: u64 = 0
         for i in start..pieces.len() {
             if used[i] { continue }
-            let c = cost(pieces[i].length)
-            if c <= free {
-                free -= c
+            let d = folder_of(pieces[i].disc_path)
+            if d != dir {
+                fresh = new_folders(folders, d)
+                dir = d
+            }
+            let c = cost(pieces[i].length) + 2 * pieces[i].disc_path.len() + fresh * PER_FOLDER_COST
+            // The first piece of a disc always goes on it: a part cut to fill a disc may pass
+            // the budget by its folders, which the fixed reserve covers.
+            if c <= free || disc.is_empty() {
+                free -= std.num.min(c, free)
+                filled += cost(pieces[i].length)
                 used[i] = true
                 left -= 1
                 disc.push(pieces[i].clone())
+                let up = dir.clone()
+                while !up.is_empty() && folders.insert(up.clone()) { up = folder_of(up) }
+                fresh = 0
             } else if c < smallest {
                 smallest = c
             }
             if free < cost(0) { break }
         }
-        let fill_pct = (budget - free) * 100 / budget
+        let fill_pct = filled * 100 / budget
         if left == 0 && !keep_partial && fill_pct < min_fill_pct {
             break
         }
@@ -202,6 +250,42 @@ test "a mostly empty last disc waits for more files unless told to finish" {
     let all = pack(expand(its, budget), budget, true, 90)
     assert all.len() == 2
     assert all[1].len() == 3
+}
+
+test "a folder takes room on its disc, once however many files it holds" {
+    // By the files alone 20 fit on one disc, but each sits in a folder of its own.
+    let budget: u64 = 20 * cost(16)
+    let apart: Vec<Item> = []
+    let together: Vec<Item> = []
+    for i in 0..10 {
+        apart.push(Item { content_id: i.to_i64() + 1, size: 16, disc_path: "D/dir$i/f" })
+        together.push(Item { content_id: i.to_i64() + 1, size: 16, disc_path: "D/dir0/f$i" })
+    }
+    let discs = pack(expand(apart, budget), budget, true, 0)
+    assert discs.len() == 2
+    let placed: u64 = 0
+    for d in discs {
+        let folders: Set<str> = Set.new()
+        let room: u64 = 0
+        for p in d {
+            room += cost(p.length)
+            let _ = folders.insert(folder_of(p.disc_path))
+        }
+        // Each disc holds D itself as well as the folders of its files.
+        assert room + (folders.len() + 1) * PER_FOLDER_COST <= budget
+        placed += d.len()
+    }
+    assert placed == 10
+    assert pack(expand(together, budget), budget, true, 0).len() == 1
+}
+
+test "a piece that passes the budget with its folders still gets a disc" {
+    let budget: u64 = 10_000_000
+    let deep = Item { content_id: 1, size: 25_000_000, disc_path: "D/a/b/c/d/e/f/movie.mkv" }
+    let discs = pack(expand([deep, Item { content_id: 2, size: 16, disc_path: "D/a/note.txt" }], budget), budget, true, 0)
+    assert discs.len() == 3
+    assert discs[0].len() == 1
+    assert discs[2].len() == 2
 }
 
 test "part names sort" {
