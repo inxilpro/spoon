@@ -349,22 +349,28 @@ priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, C
     }
 }
 
-/// A file an earlier pass copied with holes is read again on a retry, into a copy beside the
-/// staged one. Only a copy with no holes replaces it, so a retry never makes a file worse; the
-/// catalog then records the new bytes and the damage note goes. Once the file is on a disc
-/// that has been built, its bytes are settled and the note stays.
-priv fn retry_damaged(label: str, drive_id: i64, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
+/// A file an earlier pass copied with holes is read again on a retry, into a copy in
+/// `retry_dir`, a folder no drive label can name. Only a copy with no holes replaces the
+/// staged one, so a retry never makes a file worse; the catalog then records the new bytes and
+/// the damage note goes. Once the file is on a disc that has been built, its bytes are settled
+/// and the note stays.
+priv fn retry_damaged(label: str, retry_dir: str, drive_id: i64, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
     let meter = m
     meter.done += e.size
     let cid = k.content_id
     let state = sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()?
-    let built = sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state <> 'planned'".scalar<i64>()?
+    // Lost bytes are on no disc, whatever discs their pieces were planned for.
+    let built = if state == "lost" { 0 } else { sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state <> 'planned'".scalar<i64>()? }
     let waiting = sql"SELECT count(*) FROM requeued WHERE content_id = $cid".scalar<i64>()?
-    if k.stage_path.is_empty() || (state != "queued" && state != "packed") || built > 0 || waiting > 0 {
+    if k.stage_path.is_empty() || (state != "queued" && state != "packed" && state != "lost") {
+        return meter
+    }
+    if built > 0 || waiting > 0 {
         say_err("\n$label: ${e.rel} stays partly unreadable: its copy is already on a disc")
         return meter
     }
-    let tmp = "${k.stage_path}.retry"
+    try { std.sys.Fs.make_dir_all(retry_dir)? } catch { err => fail staging_error(retry_dir, err) }
+    let tmp = std.path.join(retry_dir, "$cid")
     let got: Option<(Digest, CopyMeter, str)> = try { .Some(copy_and_hash(label, e.src, tmp, e.size, m, e.rel)?) } catch {
         Stop { reason } => fail Stop { reason },
         std.sys.IoError { .. } => .None,
@@ -381,27 +387,38 @@ priv fn retry_damaged(label: str, drive_id: i64, e: Entry, k: Known, m: CopyMete
     }
     let sha = g.0.sha256.clone()
     let b3 = g.0.blake3.clone()
-    let same = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
-    if same is .Some(r) && r.id != cid && state != "queued" {
-        let _ = try std.sys.Fs.remove(tmp)
-        say_err("\n$label: ${e.rel} read cleanly, but its earlier copy is already planned for a disc; it stays noted")
-        return g.1
+    // The content that holds the clean bytes from now on, and whether those bytes still need
+    // this copy: they do unless another content already has them staged or archived.
+    let to = cid
+    let keep = true
+    if sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()? is .Some(r) {
+        if r.id != cid {
+            if state != "queued" && state != "lost" {
+                let _ = try std.sys.Fs.remove(tmp)
+                say_err("\n$label: ${e.rel} read cleanly, but its earlier copy is already planned for a disc; it stays noted")
+                return g.1
+            }
+            to = r.id
+            let other = to
+            keep = sql"SELECT state FROM contents WHERE id = $other".scalar<str>()? == "lost"
+        }
     }
+    let lost = sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? == "lost"
+    let disc_path = sql"SELECT disc_path FROM contents WHERE id = $cid".scalar<str>()?
+    let stage = k.stage_path.clone()
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     let done = try {
         provide { sql.InTx(tx) } {
-            match same {
-                // The clean bytes are already archived: every name of the damaged copy points
-                // at them, and the damaged copy goes.
-                .Some(r) => {
-                    if r.id != cid {
-                        let to = r.id
-                        let _ = sql"UPDATE files SET content_id = $to WHERE content_id = $cid".exec()?
-                        let _ = sql"DELETE FROM contents WHERE id = $cid".exec()?
-                    }
-                },
-                .None => { let _ = sql"UPDATE contents SET sha256 = $sha, blake3 = $b3 WHERE id = $cid".exec()? },
+            if to == cid {
+                let _ = sql"UPDATE contents SET sha256 = $sha, blake3 = $b3 WHERE id = $cid".exec()?
+            } else {
+                // Every name of the damaged copy points at the clean bytes, and it goes.
+                let _ = sql"UPDATE files SET content_id = $to WHERE content_id = $cid".exec()?
+                let _ = sql"DELETE FROM pieces WHERE content_id = $cid".exec()?
+                let _ = sql"DELETE FROM contents WHERE id = $cid".exec()?
             }
+            // Bytes the archive had lost come back with this copy.
+            if lost { rescue_lost(to, stage, disc_path)? }
             clear_damage(drive_id, e.rel)?
         }
     }
@@ -412,11 +429,11 @@ priv fn retry_damaged(label: str, drive_id: i64, e: Entry, k: Known, m: CopyMete
     }
     // A crash between the swap and the commit leaves a staged copy that no longer matches
     // the catalog, which the image check catches and mends from the drive.
-    let swapped = if same is .Some(r) && r.id != cid {
+    let swapped = if keep {
+        try std.sys.Fs.rename(tmp, k.stage_path)
+    } else {
         let _ = try std.sys.Fs.remove(tmp)
         try std.sys.Fs.remove(k.stage_path)
-    } else {
-        try std.sys.Fs.rename(tmp, k.stage_path)
     }
     if swapped is .Err(err) {
         sql.Db.rollback(tx)?
@@ -531,7 +548,7 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     for e in sc.files {
         if known.lookup(e.rel) is .Some(k) {
             report.already += 1
-            meter = if damaged_before.contains(e.rel) { retry_damaged(label, did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
+            meter = if damaged_before.contains(e.rel) { retry_damaged(label, std.path.join(h.staging(), ".retry"), did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
             continue
         }
         // Another name for a file this pass already read: the same bytes, recorded without
@@ -971,6 +988,43 @@ test "a retry reads a damaged file again and keeps the clean copy" {
         assert std.sys.Fs.read_text("/home/staging/HDD-001/Photos/2009/a.jpg")? == "photo a"
         assert sql"SELECT count(*) FROM contents WHERE sha256 = $gsha".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM contents WHERE sha256 = $hsha".scalar<i64>()? == 0
-        assert !std.sys.Fs.exists("/home/staging/HDD-001/Photos/2009/a.jpg.retry")?
+        assert std.sys.Fs.list("/home/staging/.retry")?.is_empty()
+    }
+}
+
+test "a clean retry of a damaged file brings back the same bytes another drive lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        // HDD-002's copy of y.bin has holes, and a read failure keeps the drive open.
+        std.sys.Fs.make_dir_all("/src1")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.write_text("/src2/y.bin", "same bytes")?
+        let two = begin_drive("HDD-002", "/src2", no_volume_id(), "")?
+        record_skip(two.id, "retry", .Failed, "read error", 1, 4)?
+        assert ingest(h, "/src2", "HDD-002")?.failed == 1
+        let holed = hash_bytes(b"same \x00ytes")
+        let hsha = holed.sha256.clone()
+        let hb3 = holed.blake3.clone()
+        std.sys.Fs.write("/home/staging/HDD-002/y.bin", b"same \x00ytes")?
+        let _ = sql"UPDATE contents SET sha256 = $hsha, blake3 = $hb3".exec()?
+        record_skip(two.id, "y.bin", .Damaged, "partly unreadable", 1, 10)?
+        // HDD-001 has the clean bytes, and their staged copy went bad before a burn.
+        std.sys.write_text("/src1/x.bin", "same bytes")?
+        let _ = ingest(h, "/src1", "HDD-001")?
+        let _ = plan_discs(BD100_BYTES, 0, true)?
+        let good = hash_bytes(b"same bytes").sha256
+        let xid = sql"SELECT id FROM contents WHERE sha256 = $good".scalar<i64>()?
+        for p in pieces_of(1)? { if p.content_id == xid { lose_piece(1, p, "staging changed")? } }
+        unplan(1, "test")?
+        let _ = try std.sys.Fs.remove("/home/staging/HDD-001/x.bin")
+        std.sys.write_text("/src2/retry", "back")?
+        assert ingest(h, "/src2", "HDD-002")?.failed == 0
+        assert sql"SELECT state FROM contents WHERE sha256 = $good".scalar<str>()? == "queued"
+        let staged = sql"SELECT stage_path FROM contents WHERE sha256 = $good".scalar<str>()?
+        assert std.sys.Fs.read_text(staged)? == "same bytes"
+        assert problem_count(two.id)? == 0
+        // HDD-001 no longer counts x.bin as not archived: its bytes are queued again.
+        assert problem_count(find_drive("HDD-001")?.get()?.id)? == 0
     }
 }
