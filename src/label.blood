@@ -22,8 +22,8 @@ pub const LABEL_FAILED: i32 = 3
 /// Label lengths the D11's rolls come in, in millimetres. Every roll is 12 to 15 mm wide, and
 /// the print head covers 12 mm of it.
 pub const LABEL_LENGTHS: [u64; 4] = [22, 30, 40, 50]
-/// A 30 mm label also fits on a longer roll; a longer one would run onto the next label.
-pub const LABEL_LENGTH_DEFAULT: u64 = 30
+/// The 12 × 40 mm roll the D11 usually ships with. A saved choice in Spoon.app wins.
+pub const LABEL_LENGTH_DEFAULT: u64 = 40
 /// Print density, 1 to 3; niimbluelib's default for the D11.
 pub const LABEL_DENSITY: i32 = 2
 
