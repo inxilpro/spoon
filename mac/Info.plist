@@ -32,6 +32,8 @@
 	<string>NSApplication</string>
 	<key>NSRemovableVolumesUsageDescription</key>
 	<string>Spoon copies your old drives so it can archive them to discs.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Spoon prints labels for your drives and discs on a NIIMBOT label printer over Bluetooth.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>Spoon copies drives mounted over the network so it can archive them to discs.</string>
 	<key>SUFeedURL</key>

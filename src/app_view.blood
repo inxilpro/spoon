@@ -88,6 +88,7 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
             }
         }
         if !a.problem.is_empty() { v.text("problem", a.problem, lk.bad) }
+        draw_print_note(a, mut v, lk)
         // The current step stays in sight beside the tabs while browsing the catalog or
         // scrolling past the job log.
         v.row("navigation", ui.Box { gap: 24.0, align: .Center }) { mut v =>
@@ -139,6 +140,26 @@ priv fn step_timing(detail: str, elapsed: str, frozen: u64) -> str {
         if field.starts_with("~") && field.ends_with(" left") { timing = field.clone() }
     }
     timing
+}
+
+/// How the last label went, until the person dismisses it: printing runs beside everything else.
+priv fn draw_print_note(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    if a.print_state == LABEL_IDLE || (a.print_seen && a.print_state != LABEL_WORKING) { return }
+    v.row("print-note", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if a.print_state == LABEL_WORKING { ui.kit.spinner(mut v, "spin", 14.0, rgb(BLUE)) }
+        let st = if a.print_state == LABEL_FAILED { lk.bad } else if a.print_state == LABEL_PRINTED { lk.good } else { lk.body }
+        v.text("t", a.print_note, st)
+        if a.print_state != LABEL_WORKING {
+            v.text("x", "Dismiss", lk.link)
+            v.on_click(Msg.DismissPrint)
+        }
+    }
+}
+
+/// The small button that prints a label; off while another label prints.
+priv fn print_button(a: App, mut v: ui.View<Msg>, key: str, move msg: Msg) {
+    let style = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.print_state == LABEL_WORKING }
+    ui.kit.button(mut v, key, "Print label", style, .Dark, move msg)
 }
 
 priv fn primary(disabled: bool) -> ui.kit.ButtonStyle { ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, disabled } }
@@ -214,6 +235,26 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     draw_drives(a, mut v, lk, busy)
     draw_queue(a, mut v, lk, busy)
     draw_discs(a, mut v, lk)
+    draw_labels(a, mut v, lk)
+}
+
+/// The label printer's one setting: the length of the labels on its roll.
+priv fn draw_labels(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    v.col("labels", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
+        v.text("h", "Labels", lk.heading)
+        v.text("b", "Print labels on a NIIMBOT D11 over Bluetooth: a drive's label when you name it, and a disc's once it is verified. Put disc labels on the case or sleeve, never on the disc: an adhesive label can unbalance a disc or harm it over the years.", lk.body)
+        v.row("len", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text("l", "Label length", lk.body)
+            let names: Vec<str> = []
+            let at: u64 = 0
+            for i in 0..LABEL_LENGTHS.len() {
+                names.push("${LABEL_LENGTHS[i]} mm")
+                if LABEL_LENGTHS[i] == a.label_mm { at = i }
+            }
+            ui.kit.segments(mut v, "mm", names, at, 300.0, .Dark, { i => Msg.LabelLength(LABEL_LENGTHS[i]) })
+        }
+        v.text("n", "Pick the length on your roll's box (12 × 40 mm is 40 mm). Turn the printer on, and disconnect it from the NIIMBOT app on your phone first: it talks to one device at a time.", lk.muted)
+    }
 }
 
 /// The job's phases as one labeled bar: done ones full, the current one as far as it has got,
@@ -276,16 +317,18 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                     v.text("state", note, lk.muted)
                 }
                 let again = vol.state != "" && vol.state != "ingesting"
+                if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
                 if a.picked != vol.path && !again {
                     ui.kit.button(mut v, "pick", "Archive…", secondary(busy), .Dark, Msg.Pick(vol.path.clone()))
                 }
             }
             if a.picked == vol.path {
                 v.col("pick", ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
-                    v.text("ph", "Spoon copies everything on ${vol.name} to your Mac, records every file in the catalog, and then asks for discs when it has a full one. Write this label on the drive:", lk.body)
+                    v.text("ph", "Spoon copies everything on ${vol.name} to your Mac, records every file in the catalog, and then asks for discs when it has a full one. Print this label, or write it on the drive:", lk.body)
                     v.row("pr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                         v.field("label", "Label", a.label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: lk.field }, { move s => Msg.Label(s) })
                         ui.kit.button(mut v, "go", "Start copying", primary(busy), .Dark, Msg.Start)
+                        ui.kit.button(mut v, "print", "Print label", secondary(a.print_state == LABEL_WORKING), .Dark, Msg.PrintNewLabel)
                         ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.Unpick)
                     }
                     if !a.label_note.is_empty() { v.text("pn", a.label_note, lk.bad) }
@@ -334,6 +377,10 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("s", if d.state == "coaster" { "set aside" } else { d.state }, st)
                 v.text("u", fmt_bytes(d.used.to_u64()), lk.muted)
                 v.text("a", short_time(d.at), lk.muted)
+                if d.state == "verified" {
+                    v.space()
+                    print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
+                }
             }
             if d.state == "coaster" && !d.note.is_empty() { v.text("n-${d.label}", d.note, lk.mono) }
         }
@@ -390,6 +437,8 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.text("c$depth", part, lk.link)
             v.on_click(Msg.Crumb(depth))
         }
+        v.space()
+        print_button(a, mut v, "print", Msg.PrintLabel(a.drive_label.clone()))
     }
     let l = a.listing
     if !l.unread.is_empty() {

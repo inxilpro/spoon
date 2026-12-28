@@ -46,6 +46,15 @@ pub enum Cmd {
         @cli.Command(short: "n", help: "Most results to show", default: "50")
         limit: u64,
     },
+    @cli.Command(help: "Print a drive's or disc's label on a NIIMBOT D11 label printer, over Bluetooth.")
+    Label {
+        @cli.Command(positional: true, help: "The drive's or disc's label, such as HDD-017 or DISC-0003")
+        label: str,
+        @cli.Command(help: "Label length in mm: 22, 30, 40 or 50 (0: the length chosen in Spoon.app)", default: "0")
+        length_mm: u64,
+        @cli.Command(help: "Write the label to this PNG file instead of printing it")
+        png: Option<str>,
+    },
     @cli.Command(help: "Print SHA-256 and BLAKE3 of files, with throughput.")
     Hash {
         @cli.Command(positional: true, help: "Files to hash")
@@ -58,7 +67,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         u => { return cli.report(u) },
     }
     try {
-        provide { std.tasks.PoolTasks, std.os.Libc, XattrSys } { run(cmd)? }
+        provide { std.tasks.PoolTasks, std.os.Libc, XattrSys, Native } { run(cmd)? }
         0
     } catch {
         std.sys.IoError { kind, path } => {
@@ -90,7 +99,7 @@ pub struct Stop {
     pub reason: str,
 }
 
-pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, XattrSys } fails { std.sys.IoError, std.Malformed, ToolError, Stop, sql.Error } {
+pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, XattrSys, Native } fails { std.sys.IoError, std.Malformed, ToolError, Stop, sql.Error } {
     match cmd {
         .Doctor => {
             let h = home_from_env()
@@ -177,7 +186,41 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 search_report(std.text.join(words, " "), limit)?
             }
         },
+        .Label { label, length_mm, png } => {
+            let h = home_from_env()
+            let l = provide { sql.sqlite.Open(h.catalog(), .{}) } {
+                prepare_catalog()?
+                label_text_for(label)?
+            }
+            let .Some(text) = l else { fail Stop { reason: "the catalog has no drive or disc called $label" } }
+            let mm = if length_mm == 0 { load_label_length() } else { length_mm }
+            let known = false
+            for n in LABEL_LENGTHS { if n == mm { known = true } }
+            if !known { fail Stop { reason: "--length-mm must be 22, 30, 40 or 50" } }
+            print_label_cmd(text, mm, png)?
+        },
         .Hash { files } => hash_cmd(files)?,
+    }
+}
+
+/// Prints a label and waits for it, or writes it to a PNG file.
+priv fn print_label_cmd(l: LabelText, mm: u64, png: Option<str>) needs { Native, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Stop } {
+    if png is .Some(path) {
+        if Native.label_png(l.fields(), mm.to_i32(), path) != 1 { fail Stop { reason: "could not write $path" } }
+        say("wrote ${l.title}'s $mm mm label to $path")?
+        return
+    }
+    if !start_label(l, mm) { fail Stop { reason: "another label is printing" } }
+    let last = ""
+    loop {
+        let (state, note) = label_status()
+        if note != last {
+            say(note)?
+            last = note
+        }
+        if state == LABEL_FAILED { fail Stop { reason: "the label did not print" } }
+        if state != LABEL_WORKING { return }
+        let _ = try std.tasks.sleep(std.time.millis(200))
     }
 }
 

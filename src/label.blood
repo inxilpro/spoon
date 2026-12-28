@@ -1,0 +1,166 @@
+namespace spoon
+
+/// Labels for drives and discs, printed on a NIIMBOT D11 over Bluetooth by `mac/native_mac.m`,
+/// which draws the label and talks to the printer on a queue of its own.
+///
+/// A label reads lengthwise on the roll: a QR code of the drive's or disc's label on the left
+/// (search for it in the catalog), the label in bold, and up to three short lines.
+@derive(Eq, Show)
+pub struct LabelText {
+    pub code: str,
+    pub title: str,
+    pub lines: Vec<str>,
+}
+
+/// How the last label went (`spoon_label_status` in mac/native_mac.m).
+pub const LABEL_IDLE: i32 = 0
+pub const LABEL_WORKING: i32 = 1
+pub const LABEL_PRINTED: i32 = 2
+pub const LABEL_FAILED: i32 = 3
+
+/// Label lengths the D11's rolls come in, in millimetres. Every roll is 12 to 15 mm wide, and
+/// the print head covers 12 mm of it.
+pub const LABEL_LENGTHS: [u64; 4] = [22, 30, 40, 50]
+/// A 30 mm label also fits on a longer roll; a longer one would run onto the next label.
+pub const LABEL_LENGTH_DEFAULT: u64 = 30
+/// Print density, 1 to 3; niimbluelib's default for the D11.
+pub const LABEL_DENSITY: i32 = 2
+
+/// The newline-separated fields `spoon_label_print` and `spoon_label_png` take.
+pub fn LabelText.fields(l: LabelText) -> str {
+    let out = one_line(l.code)
+    out.push("\n${one_line(l.title)}")
+    for line in l.lines { out.push("\n${one_line(line)}") }
+    out
+}
+
+priv fn one_line(s: str) -> str { s.replace("\n", " ").replace("\r", " ") }
+
+/// A drive named in the app before it is copied: the label, the day, and the volume's name.
+pub fn new_drive_label(label: str, volume: str, now: str) -> LabelText {
+    LabelText { code: label.clone(), title: label.clone(), lines: [day_of(now), volume.clone()] }
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct DriveLabelRow {
+    pub label: str,
+    pub source: str,
+    pub state: str,
+    pub files: i64,
+    pub bytes: i64,
+    pub added_at: str,
+}
+
+/// A drive in the catalog: when it was added, its files and size once copied, and where it was
+/// mounted.
+pub fn drive_label_text(d: DriveLabelRow) -> LabelText {
+    let lines: Vec<str> = [day_of(d.added_at)]
+    if d.state != "ingesting" || d.files > 0 { lines.push("${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())}") }
+    lines.push(std.path.file_name(d.source) ?? d.source.clone())
+    LabelText { code: d.label.clone(), title: d.label.clone(), lines }
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct DiscLabelRow {
+    pub label: str,
+    pub state: str,
+    pub used: i64,
+    pub at: str,
+    pub files: i64,
+    pub drives: str,
+}
+
+/// A disc: the day it was verified, what it holds, and the drives its files came from.
+pub fn disc_label_text(d: DiscLabelRow) -> LabelText {
+    let lines: Vec<str> = [day_of(d.at), "${fmt_bytes(d.used.to_u64())} · ${count(d.files, "file")}"]
+    if !d.drives.is_empty() { lines.push(d.drives.replace(",", " ")) }
+    LabelText { code: d.label.clone(), title: d.label.clone(), lines }
+}
+
+/// What the label for the drive or disc `label` says, or `.None` when the catalog has neither.
+pub fn label_text_for(label: str) -> Option<LabelText> needs { sql.Db } fails { sql.Error } {
+    let drives = sql"SELECT label, source, state, files, bytes, added_at FROM drives WHERE label = $label".query_as<DriveLabelRow>()?
+    if !drives.is_empty() { return .Some(drive_label_text(drives[0])) }
+    let discs = sql"""
+SELECT d.label AS label, d.state AS state, d.used AS used,
+  COALESCE(d.verified_at, d.burned_at, d.created_at) AS at,
+  (SELECT count(DISTINCT f.id) FROM pieces p JOIN files f ON f.content_id = p.content_id
+   WHERE p.disc_id = d.id) AS files,
+  COALESCE((SELECT group_concat(label) FROM (
+    SELECT DISTINCT dr.label AS label FROM pieces p
+    JOIN files f ON f.content_id = p.content_id JOIN drives dr ON dr.id = f.drive_id
+    WHERE p.disc_id = d.id ORDER BY dr.label)), '') AS drives
+FROM discs d WHERE d.label = $label
+""".query_as<DiscLabelRow>()?
+    if !discs.is_empty() { return .Some(disc_label_text(discs[0])) }
+    .None
+}
+
+/// `2026-12-28T03:14:07Z` as `2026-12-28`.
+priv fn day_of(at: str) -> str {
+    if at.len() < 10 { return at.clone() }
+    let s: str = at[..10].clone()
+    s
+}
+
+/// Where the chosen label length is kept, beside the catalog.
+pub fn label_length_path() -> str needs { std.sys.Env } {
+    std.path.join(home_from_env().root, "label-length.txt")
+}
+
+/// The label length chosen in the app, or the default.
+pub fn load_label_length() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(label_length_path())
+    let mm = match text { .Some(t) => std.num.parse_u64(t.trim()) ?? 0, .None => 0 }
+    for l in LABEL_LENGTHS { if l == mm { return mm } }
+    LABEL_LENGTH_DEFAULT
+}
+
+pub fn save_label_length(mm: u64) needs { std.sys.Env, std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(home_from_env().root)?
+        std.sys.write_text(label_length_path(), "$mm\n")?
+    }
+}
+
+/// Starts printing `l`. Returns false while another label is still printing.
+pub fn start_label(l: LabelText, mm: u64) -> bool needs { Native } {
+    Native.print_label(l.fields(), mm.to_i32(), LABEL_DENSITY) == 1
+}
+
+/// How the last label went: one of the LABEL_ states and a sentence about it.
+pub fn label_status() -> (i32, str) needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(512)
+    let state = Native.label_status(mut buf.slice_mut(0, 512))
+    let end: u64 = 0
+    while end < buf.len() && buf.byte(end) != 0 { end += 1 }
+    (state, std.text.from_utf8_lossy(buf.view_of()[..end]))
+}
+
+test "a drive's label says when it was added, what it holds and where it came from" {
+    let d = DriveLabelRow { label: "HDD-001", source: "/Volumes/Old Disk", state: "backed_up", files: 12345, bytes: 45_600_000_000, added_at: "2026-12-28T03:14:07.98Z" }
+    let l = drive_label_text(d)
+    assert l.code == "HDD-001"
+    assert l.title == "HDD-001"
+    assert l.lines.len() == 3
+    assert l.lines[0] == "2026-12-28"
+    assert l.lines[1].starts_with("12,345 files · ")
+    assert l.lines[2] == "Old Disk"
+    // A drive still being copied has no count worth printing yet.
+    let started = DriveLabelRow { label: "HDD-002", source: "/Volumes/X", state: "ingesting", files: 0, bytes: 0, added_at: "2026-12-29T00:00:00Z" }
+    assert drive_label_text(started).lines == ["2026-12-29", "X"]
+}
+
+test "a disc's label lists the drives on it" {
+    let d = DiscLabelRow { label: "DISC-0003", state: "verified", used: 93_000_000_000, at: "2027-01-02T10:00:00Z", files: 1, drives: "HDD-001,HDD-004" }
+    let l = disc_label_text(d)
+    assert l.lines[0] == "2027-01-02"
+    assert l.lines[1].ends_with(" · 1 file")
+    assert l.lines[2] == "HDD-001 HDD-004"
+    assert l.fields() == "DISC-0003\nDISC-0003\n2027-01-02\n${l.lines[1]}\nHDD-001 HDD-004"
+}
+
+test "a line break in a name cannot add a field" {
+    let l = new_drive_label("HDD-009", "Two\nLines", "2026-12-28T00:00:00Z")
+    assert l.fields() == "HDD-009\nHDD-009\n2026-12-28\nTwo Lines"
+}

@@ -21,6 +21,8 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `filemeta.blood`: the `FileMeta` service (creation time, extended attributes) over `lstat` and
   `listxattr`/`getxattr`; `main` provides the C services, tests use `FileMeta.None`.
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
+- `label.blood`: what drive and disc labels say, for the NIIMBOT D11 label printer; `mac/native_mac.m`
+  draws them and prints over Bluetooth LE on a queue of its own, so printing never waits on a job.
 - `tools.blood`: parsers for drutil, hdiutil and df output, tested against captured output.
 - `sim_tests.blood`: whole runs in memory with injected failures.
 - `worker.blood`: the app's worker thread. It runs ingest and `burn_loop` unchanged, with its

@@ -1,6 +1,6 @@
 namespace spoon
 
-/// The Mac services in `mac/native_mac.m`: Spoon's own menu items and Sparkle.
+/// The Mac services in `mac/native_mac.m`: Spoon's own menu items, Sparkle, and the label printer.
 pub extern service Native {
     /// Starts Sparkle; 0 when the app runs outside a bundle that embeds it.
     pub fn start_updater() -> i32 = "spoon_updater_start"
@@ -8,6 +8,12 @@ pub extern service Native {
     pub fn install_menus() -> i32 = "spoon_install_menus"
     /// 1 while View > Show Ignored Items is checked.
     pub fn show_ignored() -> i32 = "spoon_show_ignored"
+    /// Starts printing a label (see `start_label`); 0 while another one is printing.
+    pub fn print_label(fields: [u8], length_mm: i32, density: i32) -> i32 = "spoon_label_print"
+    /// How the last label went (see `label_status`).
+    pub fn label_status(mut out: [u8]) -> i32 = "spoon_label_status"
+    /// Writes a label as it would print to a PNG file; 1 when it did.
+    pub fn label_png(fields: [u8], length_mm: i32, path: [u8]) -> i32 = "spoon_label_png"
 }
 
 /// Everything the window shows.
@@ -60,6 +66,12 @@ pub struct App {
     /// List what skip rules and notes left out (links, empty folders, caches), not only what
     /// could not be read: View > Show Ignored Items.
     pub show_ignored: bool = false
+    /// The label printer: how long a label the roll takes (mm), and how the last label went
+    /// (LABEL_ states and a sentence). `print_seen` hides a finished label's note.
+    pub label_mm: u64 = LABEL_LENGTH_DEFAULT
+    pub print_state: i32 = LABEL_IDLE
+    pub print_note: str = ""
+    pub print_seen: bool = false
 }
 
 /// A volume mounted under /Volumes, and what the catalog knows about it.
@@ -105,6 +117,12 @@ pub enum Msg {
     /// Back to the folder `n` levels deep (0: the drive's root; -1: the list of drives).
     Crumb(i64),
     Reveal(str),
+    /// Print the label for a drive or disc in the catalog.
+    PrintLabel(str),
+    /// Print the label being typed for the picked drive, before it is copied.
+    PrintNewLabel,
+    LabelLength(u64),
+    DismissPrint,
 }
 
 pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -133,6 +151,9 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
                 let ph = phase_of(a.step, a.prompt)
                 if ph >= 0 { a.phase = ph }
             }
+            let (ps, pn) = label_status()
+            a.print_state = ps
+            a.print_note = pn
             let ignored = Native.show_ignored() == 1
             if ignored != a.show_ignored {
                 a.show_ignored = ignored
@@ -225,6 +246,32 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.relist()
         },
         .Reveal(path) => { let _ = try run_tool("/usr/bin/open", ["-R", path]) },
+        .PrintLabel(label) => {
+            let found: Option<Option<LabelText>> = try label_text_for(label)
+            match found {
+                .Some(.Some(l)) => a.print(l),
+                _ => {
+                    a.print_state = LABEL_FAILED
+                    a.print_note = "The catalog has no drive or disc called $label."
+                    a.print_seen = false
+                },
+            }
+        },
+        .PrintNewLabel => {
+            let label = a.label.trim().clone()
+            if !valid_label(label) {
+                a.label_note = "Use letters, digits, - _ or . (up to 32), such as HDD-017."
+                return
+            }
+            let name = ""
+            for v in a.volumes { if v.path == a.picked { name = v.name.clone() } }
+            a.print(new_drive_label(label, name, now_text()))
+        },
+        .LabelLength(mm) => {
+            a.label_mm = mm
+            save_label_length(mm)
+        },
+        .DismissPrint => a.print_seen = true,
     }
 }
 
@@ -251,6 +298,15 @@ pub fn parent_prefix(path: str) -> str {
         }
     }
     ""
+}
+
+priv fn App.print(mut a: App, l: LabelText) needs { Native } {
+    if start_label(l, a.label_mm) {
+        a.print_seen = false
+        let (ps, pn) = label_status()
+        a.print_state = ps
+        a.print_note = pn
+    }
 }
 
 priv fn answer(board: std.sync.Shared<std.sync.Mutex<Board>>, a: Answer) {
@@ -408,6 +464,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
 
 priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let keep = app.problem.clone()
+    app.label_mm = load_label_length()
     app.reload()
     if !keep.is_empty() { app.problem = keep }
     app.scan_volumes()
