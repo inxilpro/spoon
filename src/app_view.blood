@@ -88,13 +88,47 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
             }
         }
         if !a.problem.is_empty() { v.text("problem", a.problem, lk.bad) }
-        ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
+        v.row("navigation", ui.Box { gap: 24.0, align: .Center }) { mut v =>
+            ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
+            if !a.running.is_empty() { draw_step(a, mut v, lk) }
+        }
         v.scroll("page", ui.Box { h: .Fill }) { mut v =>
             v.col("inner", ui.Box { gap: 14.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
                 if a.tab == 0 { draw_archive(a, mut v, lk) } else { draw_catalog(a, mut v, lk) }
             }
         }
     }
+}
+
+/// Keep the worker's estimate in sight when browsing or scrolling past the job log.
+priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    if !a.prompt.is_empty() {
+        v.text("attention", "Spoon needs you on the Archive tab", lk.heading)
+        return
+    }
+    let p = progress_parts(a.line)
+    let elapsed = if a.step_ns != 0 && a.now_ns > a.step_ns { "${fmt_duration(a.now_ns - a.step_ns)} elapsed" } else { "" }
+    v.col("step", ui.Box { gap: 5.0 }) { mut v =>
+        v.row("summary", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let label = if p.label.is_empty() { a.running } else { p.label }
+            v.text("label", label, lk.body)
+            if p.fraction >= 0.0 { v.text("percent", "${(p.fraction * 100.0).to_u64()}%", lk.muted) }
+            v.space()
+            let timing = step_timing(p.detail, elapsed)
+            v.text("time", timing, if timing.starts_with("(no progress") { lk.bad } else { lk.body })
+        }
+        if p.fraction >= 0.0 { ui.kit.progress_bar(mut v, "meter", p.fraction, 0.0, .Dark) }
+    }
+}
+
+/// Progress.render separates fields with two spaces. A stall supersedes its rate estimate.
+priv fn step_timing(detail: str, elapsed: str) -> str {
+    let timing = elapsed.clone()
+    for field in detail.split("  ") {
+        if field.starts_with("(no progress for ") { return field.clone() }
+        if field.starts_with("~") && field.ends_with(" left") { timing = field.clone() }
+    }
+    timing
 }
 
 priv fn primary(disabled: bool) -> ui.kit.ButtonStyle { ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, disabled } }
@@ -258,6 +292,41 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
 }
 
+/// Each drive counts once, regardless of its size or how many discs it spans.
+priv fn draw_drive_summary(drives: [DriveRow], mut v: ui.View<Msg>, lk: Looks) {
+    let verified: u64 = 0
+    let staged: u64 = 0
+    for d in drives {
+        if d.state == "backed_up" { verified += 1 }
+        if d.state == "staged" { staged += 1 }
+    }
+    let partial = drives.len() - verified - staged
+    let sizes = [verified, staged, partial]
+    let colors = [GREEN, BLUE, AMBER]
+    let labels = ["$verified on verified discs", "$staged waiting for discs", "$partial partly copied"]
+    let tracks: Vec<ui.GridTrack> = []
+    for n in sizes { if n > 0 { tracks.push(.Fr { n: n.to_f32() }) } }
+    v.col("summary", ui.Box { gap: 10.0, pad: ui.Insets.xy(8.0, 10.0) }) { mut v =>
+        v.grid("distribution", ui.Box { h: .Fixed { pt: 8.0 }, gap: 3.0 }, tracks) { mut v =>
+            for i in 0..sizes.len() {
+                if sizes[i] == 0 { continue }
+                let st = v.style(ui.Style { bg: .Some(rgb(colors[i])), radius: 3.0 })
+                v.rect("part$i", ui.Box { h: .Fixed { pt: 8.0 }, style: st })
+            }
+        }
+        v.row("key", ui.Box { gap: 20.0 }) { mut v =>
+            for i in 0..sizes.len() {
+                if sizes[i] == 0 { continue }
+                v.row("group$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let dot = v.style(ui.Style { bg: .Some(rgb(colors[i])), corners: .Capsule })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+                    v.text("label", labels[i], lk.body)
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.field("search", "Search every drive by file or folder name", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
     if !a.query.trim().is_empty() {
@@ -279,15 +348,17 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         v.col("drives", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
             v.text("h", "Drives", lk.heading)
             if a.ov.drives.is_empty() { v.text("none", "No drives yet. Archive one from the Archive tab.", lk.muted) }
+            else { draw_drive_summary(a.ov.drives, mut v, lk) }
             for d in a.ov.drives {
                 v.row("d${d.id}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                         v.text("l", d.label, lk.body)
-                        v.text("s", "${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())} · from ${d.source} · ${drive_state_text(d.state)}", lk.muted)
+                        v.text("s", "${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())} · from ${d.source}", lk.muted)
                         for u in a.ov.unread {
                             if u.drive_id == d.id { v.text("u", "${count(u.n, "item")} could not be read", lk.bad) }
                         }
                     }
+                    v.text("state", drive_state_text(d.state), if d.state == "backed_up" { lk.good } else { lk.body })
                 }
                 v.on_click(Msg.OpenDrive(d.id))
             }
@@ -330,11 +401,25 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
     v.col("list", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
         if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() { v.text("none", "This folder is empty.", lk.muted) }
+        let largest: i64 = 0
+        for f in l.folders { largest = std.num.max(largest, f.bytes) }
+        let compare = largest > 0 && l.folders.len() > 1
+        let track = v.style(ui.Style { bg: .Some(ui.Theme.dark().border), corners: .Capsule })
+        let fill = v.style(ui.Style { bg: .Some(rgb(BLUE)), corners: .Capsule })
+        if compare {
+            v.text("scale", "Folder sizes relative to the largest shown (${fmt_bytes(largest.to_u64())})", lk.muted)
+        }
         for f in l.folders {
             v.row("f-${f.name}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                 v.text("n", "📁  ${f.name}", lk.body)
                 v.space()
                 v.text("s", "${count(f.files, "file")} · ${fmt_bytes(f.bytes.to_u64())}", lk.muted)
+                if compare {
+                    let width = 140.0 * f.bytes.to_f32() / largest.to_f32()
+                    v.row("size", ui.Box { w: .Fixed { pt: 140.0 }, h: .Fixed { pt: 6.0 }, style: track }) { mut v =>
+                        v.rect("fill", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: fill })
+                    }
+                }
             }
             v.on_click(Msg.Into(f.name.clone()))
         }
@@ -391,6 +476,12 @@ priv fn drive_state_text(state: str) -> str {
         "backed_up" => "on verified discs",
         _ => state.clone(),
     }
+}
+
+test "the pinned step shows time left unless stalled or still measuring" {
+    assert step_timing("250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg", "10s elapsed") == "~30s left"
+    assert step_timing("~2h 8m left  (no progress for 1m 3s)  x", "") == "(no progress for 1m 3s)"
+    assert step_timing("25.0 MB/s", "3s elapsed") == "3s elapsed"
 }
 
 test "counts and times read naturally" {
