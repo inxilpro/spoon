@@ -17,11 +17,16 @@ You need a Mac with Apple silicon and macOS 15 or later. Download
 drag Spoon to Applications. It is signed and notarized.
 
 - **Archive** lists the drives mounted under `/Volumes`. Pick one, give it a label (Spoon
-  suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start copying. Spoon
-  copies and hashes everything, then burns any disc that is full. When a disc needs you, the
-  window says what to do (insert a blank, put a disc back for checking) with Continue and Stop
-  buttons, and macOS shows a notification. Burn a disc now burns what is waiting even if the
-  disc will not be full.
+  suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start scanning. After the
+  scan, Spoon shows the drive's folders and files biggest first, the way DaisyDisk does: open
+  folders, tick anything you don't need (old video, render files), see how much that saves, and
+  press Start copying, or Copy everything to skip nothing. Nothing is skipped unless you tick it.
+  Untick "let me choose" on the form to copy without stopping. Spoon copies and hashes the rest,
+  then burns any disc that is full. What you skipped stays listed in the catalog with its size;
+  Archive again on a copied drive shows it still ticked, and copies whatever you untick. When a
+  disc needs you, the window says what to do (insert a blank, put a disc back for checking)
+  with Continue and Stop buttons, and macOS shows a notification. Burn a disc now burns what
+  is waiting even if the disc will not be full.
 - **Catalog** searches every drive by file and folder names, and browses each drive folder by
   folder, showing where every file is (which disc, or waiting for one) and what was skipped.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which

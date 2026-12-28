@@ -10,6 +10,10 @@ pub service Operator {
     /// at most the file being copied, and never once a burn has started; the next run picks
     /// up from there.
     fn check_pause() fails { Stop };
+    /// After a drive's scan and before its copy: lets the person choose what to leave out of
+    /// `tree` (see `pick.blood`), which holds the earlier passes' picks, and returns it with
+    /// their choice. Fails `Stop` if they stop the run.
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop };
 }
 
 /// Prompts in the terminal, plus a macOS notification and sound when the run needs a hand.
@@ -29,6 +33,13 @@ pub layer Operator.Live: Operator needs { std.sys.Stdio, std.sys.Process } {
     }
     // In the terminal, the prompts and Control-C stop a run.
     fn check_pause() fails { Stop } {}
+    // The terminal keeps what was chosen in Spoon.app.
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } {
+        if tree.picks > 0 {
+            std.sys.Stdio.eprintln("${tree.label}: leaving out the ${tree.picks} items chosen earlier (${fmt_bytes(tree.saved_bytes)}); change them in Spoon.app")
+        }
+        tree
+    }
 }
 
 priv fn applescript_text(s: str) -> str {
@@ -49,6 +60,7 @@ pub layer Operator.Auto: Operator needs { std.sys.Stdio } {
         std.sys.Stdio.eprintln("[notify] $title: $message")
     }
     fn check_pause() fails { Stop } {}
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } { tree }
 }
 
 /// Reads every piece back from the mounted disc or image and compares it with the catalog,

@@ -25,6 +25,13 @@ pub struct Board {
     /// The person asked the run to pause at its next safe point: between files or folders
     /// while archiving, or before a burn.
     pub pause: bool = false
+    /// The running job lets the person choose what to skip after the scan (`Job.Ingest.choose`).
+    pub offer_picks: bool = false
+    /// The pick step: the drive's tree while the person chooses (see `Operator.choose_skips`).
+    pub picking: bool = false
+    pub pick: PickTree = PickTree {}
+    /// Counts trees handed to the window, so it knows to show a new one.
+    pub pick_rev: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -40,8 +47,9 @@ pub struct Work {
 
 @derive(Eq, Show)
 pub enum Job {
-    /// Copy a drive into staging, then burn any discs that are full.
-    Ingest { source: str, label: str },
+    /// Copy a drive into staging, then burn any discs that are full. With `choose`, the person
+    /// chooses what to skip between the scan and the copy.
+    Ingest { source: str, label: str, choose: bool },
     /// Burn and verify queued discs; `finish` also burns a last disc that is not full.
     Burn { finish: bool },
     /// Check the burner, the disc in it, the tools and free space.
@@ -59,7 +67,7 @@ pub fn home_for(practice: bool) -> Home needs { std.sys.Env } {
 
 pub fn Work.title(w: Work) -> str {
     let t = match w.job {
-        .Ingest { source, label } => "Copying $label from $source",
+        .Ingest { source, label, .. } => "Copying $label from $source",
         .Burn { finish } => if finish { "Burning the queued files" } else { "Burning full discs" },
         .Doctor => "Checking the burner",
         .Accept { label } => "Archiving $label without the files it could not read",
@@ -85,6 +93,8 @@ pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, s
                 b.outcome = ""
                 b.failed = false
                 b.pause = false
+                b.picking = false
+                b.offer_picks = match w { .Some(x) => match x.job { .Ingest { choose, .. } => choose, _ => false }, .None => false }
             }
             w
         })
@@ -114,12 +124,13 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
             say_err("${now_text()}  ${w.title()}")
             prepare_catalog()?
             let summary = match w.job {
-                .Ingest { source, label } => {
+                .Ingest { source, label, .. } => {
                     let rep = ingest(h, source, label)?
                     let copied = "$label: ${count(rep.copied.to_i64(), "file")} copied (${fmt_bytes(rep.bytes)}), ${count(rep.duplicates.to_i64(), "duplicate")}"
+                    let left = if rep.picked == 0 { "" } else { " You left out ${count(rep.picked.to_i64(), "item")} (${fmt_bytes(rep.picked_bytes)}); the catalog lists them." }
                     let unread = if rep.failed == 0 { "" } else { " ${count(rep.failed.to_i64(), "item")} could not be read, so $label waits: plug it in and archive it again to retry them, or archive it without them." }
                     let b = burn_discs(h, false, w.practice)?
-                    "$copied.$unread $b"
+                    "$copied.$left$unread $b"
                 },
                 .Burn { finish } => burn_discs(h, finish, w.practice)?,
                 .Doctor => {
@@ -241,6 +252,39 @@ pub layer Operator.Window(board: std.sync.Shared<std.sync.Mutex<Board>>): Operat
             p
         })
         if asked { fail Stop { reason: "Paused. Start it again to pick up where it stopped; nothing finished so far is lost." } }
+    }
+    /// Hands the tree to the window and waits for Start copying (the person's choice comes
+    /// back) or Stop. A job that did not offer the step keeps the earlier picks.
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } {
+        let offer = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.offer_picks })
+        if !offer { return tree }
+        let label = tree.label.clone()
+        mac_notify("Spoon needs you", "$label is scanned. Choose anything to skip, or start copying.")
+        let slot = tree
+        std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+            b.pick = std.mem.replace(mut slot, PickTree {})
+            b.picking = true
+            b.pick_rev += 1
+            b.answer = .Waiting
+        })
+        loop {
+            let a = std.sync.Shared.with_mutex<Board, Answer>(board, |mut b: Board| -> Answer {
+                let a = if b.quit { Answer.Stop } else { b.answer }
+                if a != .Waiting {
+                    b.picking = false
+                    b.answer = .Waiting
+                }
+                a
+            })
+            match a {
+                .Continue => return std.sync.Shared.with_mutex<Board, PickTree>(board, |mut b: Board| -> PickTree { std.mem.replace(mut b.pick, PickTree {}) }),
+                .Stop => {
+                    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.pick = PickTree {} })
+                    fail Stop { reason: "Stopped before copying $label. Nothing was copied; archive it again to choose again." }
+                },
+                .Waiting => { let _ = try std.tasks.sleep(std.time.millis(150)) },
+            }
+        }
     }
 }
 

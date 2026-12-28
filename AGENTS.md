@@ -11,6 +11,9 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
   bsqlite caps one query's result at 128 MiB, so read big tables in pages (`PAGE_ROWS`).
+- `pick.blood`: the pick step between scan and copy: the drive as a size tree, the person's
+  picks, and the scan without them. Picks are `skipped` rows of kind `picked`; the next pass
+  (including Archive again on a staged drive) starts with them chosen. Pure; tested directly.
 - `pack.blood`: placing contents on discs and splitting files bigger than a disc. Pure; tested directly.
 - `discs.blood`: disc and piece records: planning, settling a verified disc, coasters. A split
   file keeps its first cut: parts waiting for a disc sit in `requeued`, and a file is verified

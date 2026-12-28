@@ -14,6 +14,8 @@ pub struct Overview {
     pub waiting: Vec<Unread> = []
     /// How many items each drive could not read, for drives with any.
     pub unread: Vec<DriveUnread> = []
+    /// How many items the person left out of each drive, for drives with any.
+    pub picked: Vec<DriveUnread> = []
 }
 
 @derive(sql.Row, Eq, Show)
@@ -70,10 +72,13 @@ pub struct SkippedRow {
 pub struct Listing {
     pub folders: Vec<FolderRow> = []
     pub files: Vec<FileRow> = []
-    /// What was left out of this folder: only what could not be read, unless ignored items show.
+    /// What was left out of this folder: what could not be read and what the person left out,
+    /// and the rest only while ignored items show.
     pub skipped: Vec<SkippedRow> = []
     /// Everything on the drive that could not be read, wherever it is.
     pub unread: Vec<SkippedRow> = []
+    /// Everything the person chose to leave out of the drive, biggest first.
+    pub picked: Vec<SkippedRow> = []
     /// How many items the drive's skip rules and notes left out (links, empty folders, caches).
     pub ignored: i64 = 0
 }
@@ -95,7 +100,8 @@ WHERE d.state = 'ingesting' AND d.pass_done = 1 AND s.kind IN ('failed', 'unread
 GROUP BY d.id ORDER BY d.label
 """.query_as<Unread>()?
     let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable', 'damaged') GROUP BY drive_id".query_as<DriveUnread>()?
-    Overview { totals: totals()?, drives, discs, pending, waiting, unread }
+    let picked = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind = 'picked' GROUP BY drive_id".query_as<DriveUnread>()?
+    Overview { totals: totals()?, drives, discs, pending, waiting, unread, picked }
 }
 
 /// The paths under `prefix` sort between these two strings.
@@ -118,7 +124,8 @@ priv fn char_len(s: str) -> i64 {
 
 /// The files query picks the folder's files through the (drive_id, path) index first and joins
 /// only those; joining first makes the engine scan every content row.
-/// With `ignored` false, the items skip rules and notes left out are counted but not listed.
+/// With `ignored` false, the items skip rules and notes left out are counted but not listed;
+/// what the person left out always shows.
 pub fn list_folder(drive_id: i64, prefix: str, ignored: bool) -> Listing needs { sql.Db } fails { sql.Error } {
     let (lo, hi) = prefix_range(prefix)
     let all: i64 = if ignored { 1 } else { 0 }
@@ -146,15 +153,19 @@ GROUP BY f.id ORDER BY f.path
     let skipped = sql"""
 SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
-  AND (kind IN ('failed', 'unreadable', 'damaged') OR $all = 1)
+  AND (kind IN ('failed', 'unreadable', 'damaged', 'picked') OR $all = 1)
 ORDER BY path LIMIT $max
 """.query_as<SkippedRow>()?
     let unread = sql"""
 SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged') ORDER BY path LIMIT $max
 """.query_as<SkippedRow>()?
-    let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged')".scalar<i64>()?
-    Listing { folders, files, skipped, unread, ignored }
+    let picked = sql"""
+SELECT path, kind, reason, files, bytes FROM skipped
+WHERE drive_id = $drive_id AND kind = 'picked' ORDER BY bytes DESC, path LIMIT $max
+""".query_as<SkippedRow>()?
+    let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged', 'picked')".scalar<i64>()?
+    Listing { folders, files, skipped, unread, picked, ignored }
 }
 
 /// Where a file's bytes are, in words.

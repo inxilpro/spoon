@@ -42,6 +42,7 @@ priv struct Looks {
     row: ui.StyleId
     link: ui.StyleId
     field: ui.StyleId
+    skip: ui.StyleId
 }
 
 priv const GREEN: u32 = 0x4ADE80
@@ -67,6 +68,7 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
         row: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), hover_bg: .Some(t.border) }),
         link: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(BLUE)) }),
         field: v.style(ui.Style { radius: 6.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(10.0, 0.0) }),
+        skip: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(AMBER)) }),
     }
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 24.0, top: 38.0, right: 24.0, bottom: 20.0 } })
     v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
@@ -98,7 +100,8 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
         // A new key starts the Archive page at the top, so a job's progress (or its outcome)
         // shows when the job starts or ends, even if the page was scrolled down to its button.
         // `jobs_seen` counts finished jobs, so each job gets keys of its own.
-        let page = if a.tab != 0 { "page" } else if !a.running.is_empty() { "page-job-${a.jobs_seen}" } else if !a.outcome.is_empty() { "page-done-${a.jobs_seen}" } else { "page" }
+        // The pick step starts each folder it opens at the top, where its path and totals are.
+        let page = if a.tab != 0 { "page" } else if a.picking { "page-pick-${a.pick_rev}-${a.pick_folder}" } else if !a.running.is_empty() { "page-job-${a.jobs_seen}" } else if !a.outcome.is_empty() { "page-done-${a.jobs_seen}" } else { "page" }
         v.scroll(page, ui.Box { h: .Fill }) { mut v =>
             v.col("inner", ui.Box { gap: 14.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
                 if a.tab == 0 { draw_archive(a, mut v, lk) } else { draw_catalog(a, mut v, lk) }
@@ -110,7 +113,7 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
 /// The running job's step, how far along it is, and its time left (or how long it has taken,
 /// or the stall notice). A prompt points back to the Archive tab instead.
 priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    if !a.prompt.is_empty() {
+    if !a.prompt.is_empty() || a.picking {
         v.text("attention", "Spoon needs you on the Archive tab", lk.heading)
         return
     }
@@ -187,6 +190,7 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
             }
         }
     }
+    if a.picking { draw_picker(a, mut v, lk) }
     if busy {
         v.col("job", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
             v.row("j0", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
@@ -196,7 +200,9 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
             draw_phases(a, mut v, lk)
             let p = progress_parts(a.line)
             let took = if a.step_ns != 0 && a.now_ns > a.step_ns { " · ${fmt_duration(a.now_ns - a.step_ns)}" } else { "" }
-            if p.fraction >= 0.0 {
+            if a.picking {
+                v.text("pl", "Waiting for you to choose what to skip, above.", lk.body)
+            } else if p.fraction >= 0.0 {
                 v.text("pl", "${p.label} · ${(p.fraction * 100.0).to_u64()}%$took", lk.body)
                 ui.kit.progress_bar(mut v, "bar", p.fraction, 0.0, .Dark)
                 v.text("pd", p.detail, lk.mono)
@@ -207,13 +213,13 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("pl", "Working$took", lk.body)
             }
             let frozen = frozen_ns(a.line, a.line_ns, a.now_ns)
-            if frozen > 0 && a.prompt.is_empty() {
+            if frozen > 0 && a.prompt.is_empty() && !a.picking {
                 v.text("frozen", "No progress for ${fmt_duration(frozen)}. Spoon is waiting for one read or write to finish; a failing drive can take minutes over it.", lk.bad)
             }
             // Pausing is safe while archiving and until the burn starts; a burn has to run to
             // the end.
             let archiving = a.phase < PHASE_PLAN && !a.running.starts_with("Checking")
-            if a.phase < PHASE_BURN && !a.running.starts_with("Checking") && a.prompt.is_empty() {
+            if a.phase < PHASE_BURN && !a.running.starts_with("Checking") && a.prompt.is_empty() && !a.picking {
                 if a.pausing {
                     v.text("pause", "Pausing at the next safe point…", lk.muted)
                 } else {
@@ -244,6 +250,125 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     draw_queue(a, mut v, lk, busy)
     draw_discs(a, mut v, lk)
     draw_labels(a, mut v, lk)
+}
+
+/// Most picks the review list shows; the rest are summed.
+priv const CHOSEN_SHOWN: u64 = 40
+/// Width of the size bars, in points.
+priv const BAR_W: f32 = 120.0
+
+/// The pick step: what the scan found, biggest first, to choose what to skip. Nothing is
+/// skipped until the person ticks it, every pick is listed with a Keep button, and the copy
+/// starts only on Start copying.
+priv fn draw_picker(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let p = a.picks
+    let t = ui.Theme.dark()
+    let track = v.style(ui.Style { radius: 3.0, bg: .Some(t.border) })
+    let fill = v.style(ui.Style { radius: 3.0, bg: .Some(rgb(BLUE)) })
+    let fill_skip = v.style(ui.Style { radius: 3.0, bg: .Some(rgb(AMBER)) })
+    v.col("picker", ui.Box { gap: 12.0, style: lk.ask }) { mut v =>
+        v.text("p0", "Spoon needs you", lk.muted)
+        v.text("p1", "Choose anything on ${p.label} you don't want to keep", lk.big)
+        v.text("p2", "Nothing is skipped unless you tick it. The biggest folders and files come first; open a folder to look inside. Skipped items stay listed in the catalog, and archiving the drive again lets you change your mind.", lk.body)
+        if p.copied > 0 {
+            v.text("p3", "${fmt_bytes(p.copied)} was copied on an earlier pass and stays archived, whatever you skip now.", lk.muted)
+        }
+        let to_copy = p.bytes - p.copied - p.saved_bytes
+        let to_copy_files = (p.files - p.copied_files - p.saved_files).to_i64()
+        if p.picks == 0 {
+            v.text("sum", "Copying everything: ${fmt_bytes(to_copy)} (${count(to_copy_files, "file")})", lk.heading)
+        } else {
+            v.row("sum", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("a", "Skipping ${count(p.picks.to_i64(), "item")} saves ${fmt_bytes(p.saved_bytes)}", lk.skip)
+                v.text("b", "·  copying ${fmt_bytes(to_copy)} (${count(to_copy_files, "file")})", lk.heading)
+            }
+        }
+        v.row("go", ui.Box { gap: 10.0 }) { mut v =>
+            ui.kit.button(mut v, "copy", if p.picks == 0 { "Copy everything" } else { "Start copying" }, primary(false), .Dark, Msg.Continue)
+            if p.picks > 0 { ui.kit.button(mut v, "keep", "Keep everything", secondary(false), .Dark, Msg.PickClear) }
+            ui.kit.button(mut v, "stop", "Stop", secondary(false), .Dark, Msg.StopRun)
+        }
+        v.row("crumbs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            for i in 0..p.crumbs.len() {
+                let c = p.crumbs[i]
+                if i > 0 { v.text("s$i", "›", lk.muted) }
+                if i + 1 == p.crumbs.len() {
+                    v.text("c$i", c.name, lk.heading)
+                } else {
+                    v.text("c$i", c.name, lk.link)
+                    v.on_click(Msg.PickOpen(c.node))
+                }
+            }
+            v.space()
+            v.text("total", fmt_bytes(p.folder_bytes), lk.muted)
+        }
+        if p.folder_inside { v.text("inside", "This whole folder is skipped. Untick it, or the folder it is in, to keep what is here.", lk.skip) }
+        v.col("rows", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
+            if p.rows.is_empty() { v.text("none", "No files here.", lk.muted) }
+            let biggest = if p.rows.is_empty() { 1 } else { std.num.max(p.rows[0].bytes, 1) }
+            for r in p.rows {
+                let skipped = r.mark == PickMark.Picked || r.mark == PickMark.Inside
+                v.row("r${r.node}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.col("tick", ui.Box { w: .Fixed { pt: 26.0 } }) { mut v =>
+                        let st = match r.mark { .Kept => ui.kit.CheckState.Unchecked, .Partly => ui.kit.CheckState.Indeterminate, _ => ui.kit.CheckState.Checked }
+                        ui.kit.checkbox(mut v, "c", "", st, Msg.PickToggle(r.node), .Dark)
+                    }
+                    let name_st = if skipped { lk.muted } else { lk.body }
+                    if r.dir {
+                        v.row("name", ui.Box { gap: 8.0, align: .Center, style: lk.row }) { mut v =>
+                            v.text("t", "📁  ${r.name}", name_st)
+                            v.text("go", "›", lk.muted)
+                        }
+                        v.on_click(Msg.PickOpen(r.node))
+                    } else {
+                        v.row("name", ui.Box { style: lk.row }) { mut v => v.text("t", "📄  ${r.name}", name_st) }
+                    }
+                    v.col("note", ui.Box { w: .Fixed { pt: 150.0 }, align: .End }) { mut v =>
+                        let note = if r.mark == PickMark.Inside { "skipped with its folder" } else if r.mark == PickMark.Picked { "skipped" } else if r.mark == PickMark.Partly { "some skipped" } else if r.copied >= r.bytes && r.bytes > 0 { "copied before" } else if r.copied > 0 { "partly copied before" } else { "" }
+                        v.text("t", note, if skipped || r.mark == PickMark.Partly { lk.skip } else { lk.muted })
+                    }
+                    v.stack("bar", ui.Box { w: .Fixed { pt: BAR_W }, h: .Fixed { pt: 6.0 }, style: track }) { mut v =>
+                        let w = (r.bytes.to_f64() / biggest.to_f64() * BAR_W.to_f64()).to_f32()
+                        v.rect("f", ui.Box { w: .Fixed { pt: std.num.max(w, 2.0) }, h: .Fill, style: if skipped { fill_skip } else { fill } })
+                    }
+                    v.col("size", ui.Box { w: .Fixed { pt: 150.0 }, align: .End }) { mut v =>
+                        v.text("t", if r.dir { "${fmt_bytes(r.bytes)} · ${count(r.files.to_i64(), "file")}" } else { fmt_bytes(r.bytes) }, lk.body)
+                    }
+                    v.col("show", ui.Box { w: .Fixed { pt: 96.0 }, align: .End }) { mut v =>
+                        v.text("t", "Show in Finder", lk.link)
+                        v.on_click(Msg.Reveal(std.path.join(a.pick_source, r.path)))
+                    }
+                }
+            }
+            if p.more > 0 {
+                v.text("more", "and ${count(p.more.to_i64(), "smaller item")} (${fmt_bytes(p.more_bytes)})", lk.muted)
+            }
+        }
+        // Below the list, so ticking the first item does not move the rows under the pointer.
+        if !p.chosen.is_empty() {
+            v.col("chosen", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
+                v.text("h", "Skipping", lk.heading)
+                let more: u64 = 0
+                let more_bytes: u64 = 0
+                for i in 0..p.chosen.len() {
+                    let c = p.chosen[i]
+                    if i >= CHOSEN_SHOWN {
+                        more += 1
+                        more_bytes += c.bytes
+                        continue
+                    }
+                    v.row("c${c.node}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                        v.text("n", if c.dir { "📁  ${c.path}" } else { "📄  ${c.path}" }, lk.body)
+                        v.space()
+                        let saved = c.bytes - c.copied
+                        v.text("s", if c.dir { "${count(c.files.to_i64(), "file")} · ${fmt_bytes(saved)}" } else { fmt_bytes(saved) }, lk.muted)
+                        ui.kit.button(mut v, "keep", "Keep", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, Msg.PickToggle(c.node))
+                    }
+                }
+                if more > 0 { v.text("more", "and ${count(more.to_i64(), "more item")} (${fmt_bytes(more_bytes)})", lk.muted) }
+            }
+        }
+    }
 }
 
 /// The label printer's one setting: the length of the labels on its roll.
@@ -322,20 +447,30 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                         "backed_up" => "${vol.label}: every copied file is on verified discs",
                         _ => "${vol.label}: copied, waiting for discs",
                     }
-                    v.text("state", note, lk.muted)
+                    let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
+                    v.text("state", if left > 0 { "$note · ${count(left, "item")} you skipped" } else { note.clone() }, lk.muted)
                 }
+                // A copied drive can be archived again to copy what was skipped.
                 let again = vol.state != "" && vol.state != "ingesting"
+                let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
                 if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
-                if a.picked != vol.path && !again {
-                    ui.kit.button(mut v, "pick", "Archive…", secondary(busy), .Dark, Msg.Pick(vol.path.clone()))
+                if a.picked != vol.path && (!again || left > 0) {
+                    ui.kit.button(mut v, "pick", if again { "Archive again…" } else { "Archive…" }, secondary(busy), .Dark, Msg.Pick(vol.path.clone()))
                 }
             }
             if a.picked == vol.path {
                 v.col("pick", ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
-                    v.text("ph", "Spoon copies everything on ${vol.name} to your Mac, records every file in the catalog, and then asks for discs when it has a full one. Print this label, or write it on the drive:", lk.body)
+                    let again = vol.state != "" && vol.state != "ingesting"
+                    if again {
+                        v.text("ph", "Spoon scans ${vol.name} again and shows what you skipped last time, still ticked. Untick anything you want after all, and Spoon copies just that.", lk.body)
+                    } else {
+                        v.text("ph", "Spoon copies ${vol.name} to your Mac, records every file in the catalog, and then asks for discs when it has a full one. Print this label, or write it on the drive:", lk.body)
+                    }
+                    let st = if a.choose || again { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }
+                    if !again { ui.kit.checkbox(mut v, "choose", "After the scan, let me choose files and folders to skip", st, Msg.Choose, .Dark) }
                     v.row("pr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                         v.field("label", "Label", a.label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: lk.field }, { move s => Msg.Label(s) })
-                        ui.kit.button(mut v, "go", "Start copying", primary(busy), .Dark, Msg.Start)
+                        ui.kit.button(mut v, "go", if again { "Scan again" } else if a.choose { "Start scanning" } else { "Start copying" }, primary(busy), .Dark, Msg.Start)
                         ui.kit.button(mut v, "print", "Print label", secondary(a.print_state == LABEL_WORKING), .Dark, Msg.PrintNewLabel)
                         ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.Unpick)
                     }
@@ -434,6 +569,9 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                         for u in a.ov.unread {
                             if u.drive_id == d.id { v.text("u", "${count(u.n, "item")} could not be read", lk.bad) }
                         }
+                        for p in a.ov.picked {
+                            if p.drive_id == d.id { v.text("p", "${count(p.n, "item")} you left out", lk.skip) }
+                        }
                     }
                 }
                 v.on_click(Msg.OpenDrive(d.id))
@@ -473,6 +611,23 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             }
         }
     }
+    if !l.picked.is_empty() && a.folder.is_empty() {
+        // What the person chose not to copy, so it is easy to find and bring back.
+        v.col("picked", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
+            let total: u64 = 0
+            for s in l.picked { total += s.bytes.to_u64() }
+            v.text("h", "You left out ${count(l.picked.len().to_i64(), "item")} (${fmt_bytes(total)})", lk.heading)
+            v.text("b", "Spoon did not copy these because you chose to skip them. To copy any of them after all, plug the drive in, archive it again, and untick them.", lk.muted)
+            for s in l.picked {
+                v.row("p-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                    v.text("n", s.path, lk.body)
+                    v.space()
+                    v.text("s", "${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.skip)
+                }
+                v.on_click(Msg.Goto(parent_prefix(s.path)))
+            }
+        }
+    }
     if l.ignored > 0 {
         let what = "${count(l.ignored, "ignored item")} (skip rules, links, empty folders)"
         v.text("ignored", if a.show_ignored { "Showing $what. View › Show Ignored Items hides them." } else { "$what hidden. View › Show Ignored Items lists them." }, lk.muted)
@@ -502,6 +657,8 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.space()
                 if bad {
                     v.text("s", s.reason, lk.bad)
+                } else if s.kind == "picked" {
+                    v.text("s", "${s.reason} · ${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.skip)
                 } else {
                     v.text("s", "left out: ${s.reason} · ${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.muted)
                 }

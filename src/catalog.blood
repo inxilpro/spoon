@@ -332,6 +332,8 @@ pub enum SkipKind {
     Special,
     /// Stored under another name because its name differs from another only by case.
     Renamed,
+    /// The person chose to leave it out before the copy (see `pick.blood`).
+    Picked,
 }
 
 pub fn SkipKind.text(k: SkipKind) -> str {
@@ -344,6 +346,7 @@ pub fn SkipKind.text(k: SkipKind) -> str {
         .EmptyFolder => "empty folder",
         .Special => "special",
         .Renamed => "renamed",
+        .Picked => "picked",
     }
 }
 
@@ -365,6 +368,20 @@ pub fn finish_pass(drive_id: i64, failed: u64) needs { sql.Db, std.sys.Clock } f
     }
     let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $drive_id AND state = 'ingesting'".exec()?
     log_event("drive", "staged drive $drive_id")?
+}
+
+/// What the person chose to leave out of a drive on its last pass.
+pub fn picked_paths(drive_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id AND kind = 'picked' ORDER BY id".query_as<SkipRow>()? { out.push(r.path.clone()) }
+    out
+}
+
+/// Opens a copied drive for another pass, which copies items the person had left out and then
+/// stages it again.
+pub fn reopen_drive(drive_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"UPDATE drives SET state = 'ingesting', done_at = NULL, pass_done = 0 WHERE id = $drive_id".exec()?
+    log_event("drive", "reopened drive $drive_id to copy items left out before")?
 }
 
 pub fn start_pass(drive_id: i64) needs { sql.Db } fails { sql.Error } {
