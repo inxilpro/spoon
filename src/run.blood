@@ -158,10 +158,12 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
     let renamed = make_disc_paths_safe()?
     if renamed > 0 { say_err("gave $renamed files disc-safe names (INVENTORY.tsv keeps their original paths)") }
     let unplanned: u64 = 0
+    // Room left free on top of the reserve, once an image has come out bigger than its disc.
+    let squeeze: u64 = 0
     loop {
         Operator.check_pause()?
         let .Some(d) = next_disc()? else {
-            let planned = plan_discs(o.capacity, catalog_reserve(h)?, o.finish)?
+            let planned = plan_discs(o.capacity, catalog_reserve(h)? + squeeze, o.finish)?
             if planned == 0 { break }
             say_err("planned $planned disc(s)")
             continue
@@ -170,6 +172,10 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
             if build_disc(h, d)? is .None {
                 unplanned += 1
                 if unplanned > 3 { fail Stop { reason: "${d.label} keeps coming out bigger than the disc; try a smaller --disc-gb budget or report this" } }
+                // The plan's estimate fell short (extended attributes and files found on many
+                // drives are not in it), and the same plan would fall short again: plan with
+                // 1% less on each disc, then 3%, then 7%.
+                squeeze = squeeze * 2 + (d.capacity.to_u64() - FIXED_RESERVE) / 100
             }
             continue
         }

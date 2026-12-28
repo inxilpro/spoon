@@ -289,6 +289,48 @@ test "a staged copy that is gone is copied again from its drive, or left off the
     }
 }
 
+/// A burner whose image comes out bigger than the disc whenever it holds `limit` files or more,
+/// as when a plan's estimate of the file system and the disc's own files falls short.
+priv layer Tight(limit: u64, capacity: u64): Burner needs { Burner, std.sys.Fs } {
+    fn status() -> DriveStatus fails { ToolError } { Burner.status()? }
+    fn make_image(dir: str, volume: str, image: str, expect_bytes: u64) -> u64 fails { ToolError } {
+        let bytes = Burner.make_image(dir, volume, image, expect_bytes)?
+        let files: u64 = 0
+        let dirs: Vec<str> = [dir.clone()]
+        while (try dirs.pop()).ok() is .Some(at) {
+            for e in std.sys.Fs.list(at) ?? [] {
+                if e.kind == std.sys.FileKind.Dir { dirs.push(std.path.join(at, e.name)) } else { files += 1 }
+            }
+        }
+        if files >= limit { capacity + 1 } else { bytes }
+    }
+    fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } { Burner.burn(image, volume, image_bytes)? }
+    fn mount_disc(volume: str) -> Mounted fails { ToolError } { Burner.mount_disc(volume)? }
+    fn eject(m: Mounted) fails { ToolError } { Burner.eject(m)? }
+    fn mount_image(image: str) -> Mounted fails { ToolError } { Burner.mount_image(image)? }
+    fn unmount_image(m: Mounted) fails { ToolError } { Burner.unmount_image(m)? }
+    fn check_catalog(gz: str) fails { ToolError } { Burner.check_catalog(gz)? }
+    fn read_raw(label: str, m: Mounted, bytes: u64) -> str fails { ToolError } { Burner.read_raw(label, m, bytes)? }
+}
+
+test "an image that comes out bigger than its disc is planned again with less on it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src")?
+        for i in 0..10 { std.sys.write_text("/src/f$i", "file number $i")? }
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // The plan puts all ten files on one disc, but an image with ten (plus README.txt and
+        // INVENTORY.tsv) does not fit. The same plan again would never fit.
+        let capacity = small_disc(10) + PER_FOLDER_COST + 512
+        let r = provide { Tight(12, capacity) } { burn_loop(h, BurnOptions { capacity, finish: true, max_discs: 0 })? }
+        assert r.verified.len() == 2
+        assert r.coasters.is_empty()
+        assert r.drives_done == ["HDD-001"]
+        assert totals()?.verified == 10
+    }
+}
+
 test "a split file whose staged copy changed is caught before its first part is built" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
