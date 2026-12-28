@@ -27,6 +27,16 @@ pub enum Cmd {
         @cli.Command(help: "Stop after this many discs (0: no limit)", default: "0")
         max_discs: u64,
     },
+    @cli.Command(help: "Archive a drive without the files ingest could not read (they stay listed).")
+    AcceptFailures {
+        @cli.Command(positional: true, help: "The drive's label, such as HDD-017")
+        label: str,
+    },
+    @cli.Command(help: "Mark a burned disc as unusable (it will not mount, or it is lost); its files are burned again.")
+    Coaster {
+        @cli.Command(positional: true, help: "The disc's label, such as DISC-0007")
+        label: str,
+    },
     @cli.Command(help: "Show what is archived, queued, and waiting.")
     Status,
     @cli.Command(help: "Find files by name across every drive.")
@@ -48,7 +58,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         u => { return cli.report(u) },
     }
     try {
-        provide { std.tasks.PoolTasks } { run(cmd)? }
+        provide { std.tasks.PoolTasks, std.os.Libc, XattrSys } { run(cmd)? }
         0
     } catch {
         std.sys.IoError { kind, path } => {
@@ -80,7 +90,7 @@ pub struct Stop {
     pub reason: str,
 }
 
-pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, ToolError, Stop, sql.Error } {
+pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, XattrSys } fails { std.sys.IoError, std.Malformed, ToolError, Stop, sql.Error } {
     match cmd {
         .Doctor => {
             let h = home_from_env()
@@ -90,7 +100,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         .Ingest { source, label } => {
             let h = home_from_env()
             std.sys.Fs.make_dir_all(h.root)?
-            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            provide { sql.sqlite.Open(h.catalog(), .{}), FileMeta.Live } {
                 prepare_catalog()?
                 let _ = ingest(h, source, label)?
             }
@@ -112,11 +122,27 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 }
                 say("verified: ${std.text.join(r.verified, " ")}")?
                 if !r.coasters.is_empty() { say("coasters: ${std.text.join(r.coasters, " ")}")? }
-                if !r.drives_done.is_empty() { say("drives fully archived: ${std.text.join(r.drives_done, " ")}")? }
+                if !r.drives_done.is_empty() { say("drives with every copied file on verified discs: ${std.text.join(r.drives_done, " ")}")? }
                 let t = totals()?
                 if t.queued > 0 {
                     say("${t.queued} files (${fmt_bytes(t.queued_bytes.to_u64())}) still queued: not enough for a full disc. Ingest another drive, or run burn --finish.")?
                 }
+            }
+        },
+        .AcceptFailures { label } => {
+            let h = home_from_env()
+            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+                prepare_catalog()?
+                let n = accept_failures(label)?
+                say("$label will be archived without the $n files or folders spoon could not read.")?
+            }
+        },
+        .Coaster { label } => {
+            let h = home_from_env()
+            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+                prepare_catalog()?
+                mark_coaster(label, "marked unusable by hand")?
+                say("$label is a coaster; its files go back in the queue for the next burn.")?
             }
         },
         .Status => {
@@ -163,6 +189,9 @@ priv fn status_report(h: Home) needs { sql.Db, std.sys.Stdio, std.sys.Process } 
     say("archived: ${t.verified} contents on ${t.discs_verified} verified discs; ${t.coasters} coasters")?
     for d in sql"SELECT id, label, source, state, files, bytes FROM drives ORDER BY label".query_as<DriveRow>()? {
         say("  ${d.label}  ${d.state}  ${d.files} files  ${fmt_bytes(d.bytes.to_u64())}  from ${d.source}")?
+        for s in skipped_of(d.id, 1000)? {
+            if s.kind == "failed" || s.kind == "unreadable" { say("      NOT COPIED  ${s.path}  ${s.reason}")? }
+        }
     }
     say("staging:  ${fmt_bytes(free_space(h.root)?)} free at ${h.root}")?
 }

@@ -1,0 +1,130 @@
+namespace spoon
+
+/// One extended attribute: its name and its value as lowercase hex.
+@derive(Eq, Show)
+pub struct Xattr {
+    pub name: str,
+    pub hex: str,
+}
+
+/// File metadata the standard library does not read: when a file was created, and its
+/// extended attributes (Finder info, tags, where it was downloaded from, and the like).
+pub service FileMeta {
+    /// Creation time in nanoseconds since 1970, or 0 when the file system does not say.
+    fn birth_ns(path: str) -> i64;
+    /// Every extended attribute except the resource fork, which ingest copies as its own file.
+    fn xattrs(path: str) -> Vec<Xattr>;
+}
+
+/// macOS's `listxattr` and `getxattr`. A `[u8]` argument passes as a pointer and a length.
+pub extern service XattrSys {
+    @target(os = "macos") fn listxattr(path: std.ffi.CStr, mut names: [u8], options: i32) -> i64 fails { std.os.Errno } = "listxattr";
+    @target(os = "macos") fn getxattr(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8], position: u32, options: i32) -> i64 fails { std.os.Errno } = "getxattr";
+}
+
+/// Do not follow a symbolic link.
+const XATTR_NOFOLLOW: i32 = 1
+
+/// Attributes that are not data spoon should keep: the resource fork is copied as a sidecar
+/// file, and `decmpfs` is how APFS and HFS+ store compressed files, whose bytes ingest reads.
+priv fn kept_xattr(name: str) -> bool {
+    name != "com.apple.ResourceFork" && name != "com.apple.decmpfs"
+}
+
+/// Reads them from the Mac's own file system.
+pub layer FileMeta.Live: FileMeta needs { std.os.Libc, XattrSys } {
+    fn birth_ns(path: str) -> i64 {
+        let st = try std.os.lstat(path)
+        let .Ok(s) = st else { return 0 }
+        match std.sys.stat_birth(s) {
+            .Some(t) => t.sec * 1_000_000_000 + t.nsec,
+            .None => 0,
+        }
+    }
+    fn xattrs(path: str) -> Vec<Xattr> {
+        let out: Vec<Xattr> = []
+        if !std.os.macos() { return out }
+        for name in read_xattr_names(path) {
+            if !kept_xattr(name) { continue }
+            if read_xattr(path, name) is .Some(v) {
+                out.push(Xattr { name: name.clone(), hex: std.enc.hex_str(v) })
+            }
+        }
+        out
+    }
+}
+
+/// `ERANGE`: the buffer was too small.
+const ERANGE: i32 = 34
+/// Largest attribute value spoon reads. Bigger values are skipped (the resource fork, the
+/// usual big one, is copied as its own file).
+const XATTR_MAX: u64 = 67_108_864
+
+/// The NUL-separated names `listxattr` returns.
+priv fn read_xattr_names(path: str) -> Vec<str> needs { XattrSys } {
+    let names: Vec<str> = []
+    let cap: u64 = 4096
+    loop {
+        let r: Result<i64, i32> = provide { Arena } {
+            try {
+                let cpath = std.ffi.CStr.from_str(path)?
+                let buf = std.bytes.Bytes.zeroed(cap)
+                let slice: [u8] = buf.slice_mut(0u64, cap)
+                let n = XattrSys.listxattr(cpath, mut slice, XATTR_NOFOLLOW)?
+                let start: u64 = 0
+                for i in 0..std.num.max(n, 0i64).to_u64() {
+                    if slice[i] == 0 {
+                        if i > start { names.push(std.text.from_utf8_lossy(slice[start..i])) }
+                        start = i + 1
+                    }
+                }
+                .Ok(n)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+                _ => .Err(0),
+            }
+        }
+        match r {
+            .Err(code) => if code == ERANGE && cap < XATTR_MAX { cap *= 16 } else { return names },
+            .Ok(_) => return names,
+        }
+    }
+}
+
+/// One attribute's value, or `.None` when it cannot be read.
+priv fn read_xattr(path: str, name: str) -> Option<Vec<u8>> needs { XattrSys } {
+    let cap: u64 = 4096
+    loop {
+        let r: Result<Vec<u8>, i32> = provide { Arena } {
+            try {
+                let cpath = std.ffi.CStr.from_str(path)?
+                let cname = std.ffi.CStr.from_str(name)?
+                let buf = std.bytes.Bytes.zeroed(cap)
+                let slice: [u8] = buf.slice_mut(0u64, cap)
+                let n = XattrSys.getxattr(cpath, cname, mut slice, 0u32, XATTR_NOFOLLOW)?
+                let v: Vec<u8> = []
+                for i in 0..std.num.max(n, 0i64).to_u64() { v.push(slice[i]) }
+                .Ok(v)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+                _ => .Err(0),
+            }
+        }
+        match move r {
+            .Ok(v) => return .Some(v),
+            .Err(code) => if code == ERANGE && cap < XATTR_MAX { cap *= 16 } else { return .None },
+        }
+    }
+}
+
+/// For tests and file systems without either.
+pub layer FileMeta.None: FileMeta {
+    fn birth_ns(path: str) -> i64 {
+        let _ = path
+        0
+    }
+    fn xattrs(path: str) -> Vec<Xattr> {
+        let _ = path
+        []
+    }
+}

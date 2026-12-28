@@ -21,9 +21,57 @@ pub fn home_from_env() -> Home needs { std.sys.Env } {
 }
 
 /// Folders the operating system owns or can rebuild. One pattern per line: a bare name matches
-/// that name anywhere; a pattern starting with `/` is anchored at the drive root, and `*` stands for one
-/// path component. Lines starting with `#` are comments.
+/// that name anywhere; a pattern starting with `/` is anchored at the drive root, and `*` stands
+/// for one path component. `@when PATH...` makes the rules after it apply only to a drive where
+/// every listed path exists, so a data drive keeps its own `dev` or `System` folder; `@always`
+/// ends that. Lines starting with `#` are comments.
 pub const DEFAULT_RULES: str = """
+# spoon skip rules. Skipped folders are still listed in the catalog with
+# their size and file count, and spoon prints the biggest before copying.
+#
+# A bare name matches a file or folder with that name anywhere on the drive.
+# A pattern starting with / is matched from the drive root; * is one folder name.
+# "@when /a /b" makes the rules below it apply only when the drive has every
+# listed path (so they only skip system folders on a system disk). "@always"
+# ends that.
+
+# Any drive
+.Spotlight-V100
+.fseventsd
+.Trashes
+.DocumentRevisions-V100
+.TemporaryItems
+.MobileBackups
+$$Recycle.Bin
+System Volume Information
+
+# A macOS system disk
+@when /System/Library/CoreServices
+/System
+/Library/Caches
+/private/var/vm
+/Users/*/Library/Caches
+
+# A Windows system disk
+@when /Windows/System32
+/Windows
+/pagefile.sys
+/hiberfil.sys
+/swapfile.sys
+
+# A Linux system disk
+@when /etc /bin
+/proc
+/sys
+/dev
+/tmp
+/var/cache
+@always
+"""
+
+/// The rules spoon 0.0.1 wrote. A rules file still holding exactly this text is replaced with
+/// `DEFAULT_RULES`, whose system-folder rules apply only to system disks.
+pub const V1_DEFAULT_RULES: str = """
 # spoon skip rules. Skipped folders are still listed in the catalog with
 # their size and file count, so you can see what was left out.
 #
@@ -65,22 +113,53 @@ pub struct Rule {
     pub text: str,
     /// Path components to match from the root; empty for a name rule.
     pub parts: Vec<str>,
+    /// Paths, relative to the drive root, that must all exist for the rule to apply.
+    pub when: Vec<str>,
 }
 
 pub fn parse_rules(text: str) -> Vec<Rule> {
     let rules: Vec<Rule> = []
+    let when: Vec<str> = []
     for line in text.lines() {
         let t = line.trim()
         if t.is_empty() || t.starts_with("#") { continue }
+        if t == "@always" {
+            when = []
+            continue
+        }
+        if t.starts_with("@when ") {
+            when = []
+            let rest: str = t["@when ".len()..].clone()
+            for w in rest.split(" ") {
+                let wt = w.trim()
+                let p: str = if wt.starts_with("/") { wt[1..].clone() } else { wt.clone() }
+                if !p.is_empty() { when.push(p) }
+            }
+            continue
+        }
         let parts: Vec<str> = []
         if t.contains("/") {
             for p in t.split("/") {
                 if !p.is_empty() { parts.push(p.clone()) }
             }
         }
-        rules.push(Rule { text: t.clone(), parts })
+        rules.push(Rule { text: t.clone(), parts, when: when.clone() })
     }
     rules
+}
+
+/// The rules that apply to the drive at `root`: those without `@when`, and those whose `@when`
+/// paths all exist there.
+pub fn rules_for(rules: [Rule], root: str) -> Vec<Rule> needs { std.sys.Fs } {
+    let out: Vec<Rule> = []
+    for r in rules {
+        let applies = true
+        for w in r.when {
+            if !(std.sys.Fs.exists(std.path.join(root, w)) ?? false) { applies = false }
+        }
+        if applies { out.push(r.clone()) }
+    }
+    out
 }
 
 /// The rule that skips `rel` (a path relative to the drive root, `/`-separated), if any.
@@ -104,7 +183,7 @@ pub fn skip_rule(rules: [Rule], rel: str) -> Option<str> {
 /// Reads the rules file, writing the defaults the first time so the person can edit them.
 pub fn load_rules(h: Home) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = h.rules()
-    if !std.sys.Fs.exists(path)? {
+    if !std.sys.Fs.exists(path)? || std.sys.Fs.read_text(path)? == V1_DEFAULT_RULES {
         std.sys.Fs.make_dir_all(h.root)?
         std.sys.write_text(path, DEFAULT_RULES)?
     }
@@ -124,17 +203,60 @@ pub fn valid_label(label: str) -> bool {
 }
 
 test "default rules skip system folders at the root and caches anywhere they belong" {
-    let rules = parse_rules(DEFAULT_RULES)
+    let all = parse_rules(DEFAULT_RULES)
+    // As on a system disk that has every OS's marker folders.
+    let rules: Vec<Rule> = []
+    for r in all {
+        rules.push(Rule { text: r.text.clone(), parts: r.parts.clone(), when: [] })
+    }
     assert skip_rule(rules, "System") == .Some("/System")
     assert skip_rule(rules, "Users/ann/Library/Caches") == .Some("/Users/*/Library/Caches")
     assert skip_rule(rules, "Volumes/Old/.Spotlight-V100") == .Some(".Spotlight-V100")
     assert skip_rule(rules, "$$Recycle.Bin") == .Some("$$Recycle.Bin")
-    assert skip_rule(rules, "pagefile.sys") == .Some("pagefile.sys")
+    assert skip_rule(rules, "pagefile.sys") == .Some("/pagefile.sys")
     // Anchored rules only match at their own depth.
     assert skip_rule(rules, "Projects/System") is .None
     assert skip_rule(rules, "Users/ann/Library/Preferences") is .None
     assert skip_rule(rules, "Applications") is .None
     assert skip_rule(rules, "Program Files") is .None
+}
+
+test "system-folder rules apply only to a drive that looks like that system" {
+    provide { std.sys.MemFs } {
+        let rules = parse_rules(DEFAULT_RULES)
+        // A data drive with its own dev, tmp, System and Windows folders keeps all of them.
+        std.sys.Fs.make_dir_all("/data/dev/my-project")?
+        std.sys.Fs.make_dir_all("/data/System")?
+        std.sys.Fs.make_dir_all("/data/Windows")?
+        std.sys.Fs.make_dir_all("/data/etc")?
+        let data = rules_for(rules, "/data")
+        assert skip_rule(data, "dev") is .None
+        assert skip_rule(data, "System") is .None
+        assert skip_rule(data, "Windows") is .None
+        assert skip_rule(data, ".Trashes") == .Some(".Trashes")
+        // A Linux system disk has /etc and /bin.
+        std.sys.Fs.make_dir_all("/linux/etc")?
+        std.sys.Fs.make_dir_all("/linux/bin")?
+        let linux = rules_for(rules, "/linux")
+        assert skip_rule(linux, "dev") == .Some("/dev")
+        assert skip_rule(linux, "System") is .None
+        // A macOS system disk.
+        std.sys.Fs.make_dir_all("/mac/System/Library/CoreServices")?
+        let mac = rules_for(rules, "/mac")
+        assert skip_rule(mac, "System") == .Some("/System")
+        assert skip_rule(mac, "dev") is .None
+    }
+}
+
+test "the 0.0.1 rules file is replaced; an edited one is kept" {
+    provide { std.sys.MemFs } {
+        let h = Home { root: "/h" }
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/skip-rules.txt", V1_DEFAULT_RULES)?
+        assert load_rules(h)? == DEFAULT_RULES
+        std.sys.write_text("/h/skip-rules.txt", "# mine\n/dev\n")?
+        assert load_rules(h)? == "# mine\n/dev\n"
+    }
 }
 
 test "labels are safe folder names" {

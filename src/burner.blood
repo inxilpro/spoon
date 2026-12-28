@@ -19,6 +19,28 @@ pub service Burner {
     fn mount_disc(volume: str) -> Mounted fails { ToolError };
     /// Unmounts the disc and opens the tray.
     fn eject(m: Mounted) fails { ToolError };
+    /// Mounts a built image read-only, to check it before burning.
+    fn mount_image(image: str) -> Mounted fails { ToolError };
+    fn unmount_image(m: Mounted) fails { ToolError };
+    /// Checks the gzipped catalog copy that goes on a disc opens as a sound SQLite database.
+    fn check_catalog(gz: str) fails { ToolError };
+}
+
+/// Unpacks a gzipped catalog copy and runs `PRAGMA integrity_check` on it with macOS's own
+/// sqlite3, a different SQLite engine from the one that wrote it.
+pub fn sqlite3_check(gz: str) needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+    // Outside the disc's folder, since sqlite3 may leave -wal and -shm files beside it.
+    let tmp = "${std.path.parent(gz) ?? gz.clone()}.catalog-check.sqlite"
+    try {
+        let bytes = std.compress.gzip.decompress(std.sys.Fs.read(gz)?, 1u64 << 40)?
+        std.sys.Fs.write(tmp, bytes)?
+    } catch { _ => fail ToolError { tool: "catalog copy", detail: "$gz does not unpack" } }
+    let out = try run_tool("/usr/bin/sqlite3", [tmp.clone(), "PRAGMA integrity_check"])
+    for f in [tmp.clone(), "$tmp-wal", "$tmp-shm"] { let _ = try std.sys.Fs.remove(f) }
+    let o = out?
+    if o.status != (std.sys.Exit.Code { code: 0 }) || o.stdout.trim() != "ok" {
+        fail ToolError { tool: "sqlite3 integrity_check", detail: "the catalog copy is not sound: ${o.stdout.trim()} ${o.stderr.trim()}" }
+    }
 }
 
 priv fn tool(what: str, e: std.sys.IoError) -> ToolError {
@@ -78,44 +100,38 @@ pub fn parse_puppet(text: str) -> (Option<u64>, str) {
     (pct, msg)
 }
 
-/// Runs an hdiutil command with `-puppetstrings`, showing its percent and messages, and calling
-/// out silence: a burn that stops reporting for minutes is worth a look.
-pub fn hdiutil_with_progress(label: str, args: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ToolError } {
-    let c = std.sys.command("/usr/bin/hdiutil")
+/// Runs an hdiutil command that must not die with spoon: it ignores Ctrl-C and a closed
+/// terminal, and writes its `-puppetstrings` output to `log`, which spoon follows for progress.
+/// If spoon is stopped mid-burn, the burn still finishes, and the next run checks the disc.
+pub fn hdiutil_shielded(label: str, log: str, args: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ToolError } {
+    let _ = try std.sys.Fs.remove(log)
+    let c = std.sys.command("/bin/sh")
+    for a in ["-c", "log=\"$1\"; shift; trap '' INT HUP; exec /usr/bin/hdiutil \"$@\" >\"$log\" 2>&1", "spoon-hdiutil", log.clone()] {
+        std.sys.arg(mut c, a)
+    }
     for a in args { std.sys.arg(mut c, a) }
     let child = try { std.sys.spawn_io(c, std.sys.SpawnOptions.piped())? } catch { e => fail tool("hdiutil ${args[0]}", e) }
     let p = Progress.start(label, 100_000, false)
-    let pending = ""
-    let all_out = ""
     loop {
-        let chunk = std.bytes.Bytes.new()
-        let r = try child.read_stdout_within(mut chunk, 1_000_000_000)
+        let r = try child.wait_within(1_000_000_000)
         match r {
-            .Ok(0) => break,
-            .Ok(_) => {
-                let text = std.text.from_utf8_lossy(chunk.view_of())
-                all_out.push(text)
-                pending.push(text)
-                // Only whole lines are parsed; keep a partial last line for the next read.
-                let cut = last_newline(pending)
-                if cut > 0 {
-                    let whole: str = pending[..cut]
-                    let (pct, msg) = parse_puppet(whole)
-                    if !msg.is_empty() { p.detail = msg }
-                    if pct is .Some(v) { p.set(v) } else { p.tick() }
-                    let rest: str = pending[cut..].clone()
-                    pending = rest
-                }
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => {
+                let text = (try std.sys.Fs.read_text(log)).ok() ?? ""
+                let cut = last_newline(text)
+                let (pct, msg) = parse_puppet(text[..cut].clone())
+                if !msg.is_empty() { p.detail = msg }
+                if pct is .Some(v) { p.set(v) } else { p.tick() }
             },
-            .Err(e) => {
-                if e.kind == std.sys.IoKind.TimedOut { p.tick() } else { break }
-            },
+            .Err(_) => break,
         }
     }
     let out = try { child.close()? } catch { e => fail tool("hdiutil ${args[0]}", e) }
+    let text = (try std.sys.Fs.read_text(log)).ok() ?? ""
     let ok = out.status == (std.sys.Exit.Code { code: 0 })
     p.finish(if ok { "done" } else { "FAILED (${out.status})" })
-    std.sys.Output { status: out.status, stdout: all_out, stderr: out.stderr.clone() }
+    let _ = try std.sys.Fs.remove(log)
+    std.sys.Output { status: out.status, stdout: text, stderr: if ok { "" } else { text.clone() } }
 }
 
 priv fn last_newline(s: str) -> u64 {
@@ -163,7 +179,7 @@ pub layer Burner.Live: Burner needs { std.sys.Process, std.sys.Fs, std.sys.Clock
     }
     fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } {
         let _ = image_bytes
-        let out = hdiutil_with_progress("burn $volume", ["burn", "-noverifyburn", "-noeject", "-forceclose", "-puppetstrings", image.clone()])?
+        let out = hdiutil_shielded("burn $volume", "$image.burn.log", ["burn", "-noverifyburn", "-noeject", "-forceclose", "-puppetstrings", image.clone()])?
         checked("hdiutil burn", out)?
     }
     fn mount_disc(volume: str) -> Mounted fails { ToolError } {
@@ -174,6 +190,15 @@ pub layer Burner.Live: Burner needs { std.sys.Process, std.sys.Fs, std.sys.Clock
             let _ = run_tool("/usr/sbin/diskutil", ["unmountDisk", m.device.clone()])?
         }
         let _ = run_ok("/usr/bin/drutil", ["tray", "eject"])?
+    }
+    fn mount_image(image: str) -> Mounted fails { ToolError } {
+        hdiutil_attach(image)?
+    }
+    fn unmount_image(m: Mounted) fails { ToolError } {
+        hdiutil_detach(m)?
+    }
+    fn check_catalog(gz: str) fails { ToolError } {
+        sqlite3_check(gz)?
     }
 }
 
@@ -187,6 +212,11 @@ priv fn live_mount(volume: str) -> Mounted needs { std.sys.Process, std.sys.Cloc
             let info = run_tool("/usr/sbin/diskutil", ["info", "-plist", st.device.clone()])?
             let mp = plist_string(info.stdout, "MountPoint")
             if !mp.is_empty() {
+                let name = plist_string(info.stdout, "VolumeName")
+                if name != volume {
+                    p.finish("the disc in the drive is $name")
+                    fail ToolError { tool: "mount $volume", detail: "the disc in the drive is named '$name', not $volume" }
+                }
                 p.finish("mounted at $mp")
                 return Mounted { device: st.device, mount_point: mp }
             }
@@ -220,14 +250,28 @@ pub layer Burner.Fake(move dir: str): Burner needs { std.sys.Process, std.sys.Fs
         if std.sys.Fs.exists(disc) ?? false {
             try { std.sys.Fs.remove(disc)? } catch { e => fail tool("remove old fake disc", e) }
         }
-        let out = hdiutil_with_progress("burn $volume (fake)", ["convert", image.clone(), "-format", "UDRO", "-puppetstrings", "-o", disc])?
+        let out = hdiutil_shielded("burn $volume (fake)", "$image.burn.log", ["convert", image.clone(), "-format", "UDRO", "-puppetstrings", "-o", disc])?
         checked("hdiutil convert", out)?
     }
     fn mount_disc(volume: str) -> Mounted fails { ToolError } {
-        hdiutil_attach(std.path.join(dir, "$volume.dmg"))?
+        let m = hdiutil_attach(std.path.join(dir, "$volume.dmg"))?
+        if (std.path.file_name(m.mount_point) ?? "") != volume {
+            let _ = try hdiutil_detach(m)
+            fail ToolError { tool: "mount $volume", detail: "the fake disc's volume is not named $volume" }
+        }
+        m
     }
     fn eject(m: Mounted) fails { ToolError } {
         hdiutil_detach(m)?
+    }
+    fn mount_image(image: str) -> Mounted fails { ToolError } {
+        hdiutil_attach(image)?
+    }
+    fn unmount_image(m: Mounted) fails { ToolError } {
+        hdiutil_detach(m)?
+    }
+    fn check_catalog(gz: str) fails { ToolError } {
+        sqlite3_check(gz)?
     }
 }
 
@@ -266,10 +310,23 @@ pub layer Burner.Sim(move faults: SimFaults): Burner needs { std.sys.Fs } {
         } catch { e => fail tool("sim burn", e) }
     }
     fn mount_disc(volume: str) -> Mounted fails { ToolError } {
-        Mounted { device: "/dev/sim", mount_point: "/sim-drive/$volume" }
+        let disc = "/sim-drive/$volume"
+        if !(std.sys.Fs.exists(disc) ?? false) {
+            fail ToolError { tool: "mount $volume", detail: "no disc named $volume in the drive" }
+        }
+        Mounted { device: "/dev/sim", mount_point: disc }
     }
     fn eject(m: Mounted) fails { ToolError } {
         let _ = m
+    }
+    fn mount_image(image: str) -> Mounted fails { ToolError } {
+        Mounted { device: "", mount_point: image.clone() }
+    }
+    fn unmount_image(m: Mounted) fails { ToolError } {
+        let _ = m
+    }
+    fn check_catalog(gz: str) fails { ToolError } {
+        let _ = gz
     }
 }
 

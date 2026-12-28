@@ -30,7 +30,7 @@ priv fn disc_states() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 test "a clean run burns one disc, verifies it, and frees the drive's staging copy" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -57,7 +57,7 @@ test "a clean run burns one disc, verifies it, and frees the drive's staging cop
 }
 
 test "a disc that reads back wrong becomes a coaster and its files go on the next disc" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0001"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0001"])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -74,7 +74,7 @@ test "a disc that reads back wrong becomes a coaster and its files go on the nex
 }
 
 test "a failed burn is a coaster and the run carries on" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0002"], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0002"], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -87,7 +87,7 @@ test "a failed burn is a coaster and the run carries on" {
 }
 
 test "a file bigger than a disc is split, checked part by part, and rejoins byte for byte" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(20_000, 0)
         for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
@@ -116,7 +116,7 @@ test "a file bigger than a disc is split, checked part by part, and rejoins byte
 }
 
 test "stopping mid-run and running again picks up where it left off" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -138,3 +138,177 @@ test "stopping mid-run and running again picks up where it left off" {
 @derive(sql.Row)
 priv struct PartRow { part: i64, label: str, disc_path: str }
 
+test "after a coaster and catalog growth, a split file is verified only when every byte is on a verified disc" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(70_000, 0)
+        for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
+        std.sys.Fs.make_dir_all("/src/A")?
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/A/a.bin", b"small file that leaves a gap on disc one")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-002")?
+        // Parts of 32768 + 32768 + 4464. The small last part fits beside a.bin and burns first.
+        let cap = FIXED_RESERVE + 32768 + PER_FILE_COST + PER_FILE_INVENTORY + BLOCK
+        let first = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 1 })?
+        assert first.verified == ["DISC-0001"]
+        let cid = sql"SELECT id FROM contents WHERE size = 70000".scalar<i64>()?
+        // The catalog file grows by one block between sessions, so the next budget is smaller.
+        let grown: Vec<u8> = Vec.filled(2048, 0)
+        std.sys.Fs.write("/home/catalog.sqlite", grown)?
+        // Disc 2 (part 1) reads back wrong: only that part goes back in the queue, cut as before.
+        let rest = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 0 })?
+        assert rest.coasters == ["DISC-0002"]
+        assert sql"SELECT count(*) FROM contents WHERE id = $cid AND state = 'verified'".scalar<i64>()? == 1
+        assert rest.drives_done == ["HDD-002"]
+        assert !std.sys.Fs.exists("/home/staging/HDD-002")?
+        assert sql"SELECT sum(p.length) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state = 'verified'".scalar<i64>()? == 70000
+        // Rejoined from the verified discs, the parts give back the file.
+        let parts = sql"SELECT p.part AS part, d.label AS label, p.disc_path AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE d.state = 'verified' AND p.content_id = $cid ORDER BY p.part".query_as<PartRow>()?
+        let joined: Vec<u8> = []
+        for p in parts {
+            for b in std.sys.Fs.read("/sim-drive/${p.label}/${p.disc_path}")? { joined.push(b) }
+        }
+        assert joined == big
+    }
+}
+
+test "byte coverage, not part numbers, decides whether a split file is complete" {
+    // Parts 1 and 3 of one cut plus part 2 of a different cut: three part numbers, one hole.
+    assert !covers([Range { offset: 0, length: 32768 }, Range { offset: 30000, length: 30000 }, Range { offset: 65536, length: 4464 }], 70000)
+    assert covers([Range { offset: 0, length: 32768 }, Range { offset: 32768, length: 32768 }, Range { offset: 65536, length: 4464 }], 70000)
+    assert !covers([Range { offset: 0, length: 69999 }], 70000)
+    assert covers([Range { offset: 0, length: 0 }], 0)
+    assert !covers([], 0)
+}
+
+test "a file that cannot be staged stops the copy and leaves the drive open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        // A folder where a staged file must go: staging cannot write it.
+        std.sys.Fs.make_dir_all("/home/staging/HDD-001/Photos/a.jpg")?
+        let stopped = try {
+            let _ = ingest(h, "/src", "HDD-001")?
+            false
+        } catch {
+            Stop { .. } => true,
+            _ => ?,
+        }
+        assert stopped
+        assert find_drive("HDD-001")?.get()?.state == "ingesting"
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.drives_done.is_empty()
+        // Fixed, the same command finishes the drive.
+        std.sys.Fs.remove_tree("/home/staging/HDD-001/Photos/a.jpg")?
+        let again = ingest(h, "/src", "HDD-001")?
+        assert again.failed == 0
+        assert find_drive("HDD-001")?.get()?.state == "staged"
+    }
+}
+
+test "a drive with files that could not be read is never called archived until accepted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        // As ingest records a bad sector: the pass finishes with one failure.
+        let r = ingest(h, "/src", "HDD-001")?
+        assert r.failed == 0
+        let _ = sql"UPDATE drives SET state = 'ingesting'".exec()?
+        record_skip(d.id, "Photos/c.jpg", .Failed, "could not copy: I/O error", 1, 4)?
+        finish_pass(d.id, 1)?
+        assert find_drive("HDD-001")?.get()?.state == "ingesting"
+        let burned = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert burned.verified == ["DISC-0001"]
+        assert burned.drives_done.is_empty()
+        assert accept_failures("HDD-001")? == 1
+        assert find_drive("HDD-001")?.get()?.state == "staged"
+    }
+}
+
+test "a staged file changed after ingest is caught before a disc is burned" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        std.sys.Fs.write("/home/staging/HDD-001/Photos/a.jpg", b"PHOTO A")?
+        let stopped = try {
+            let _ = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+            false
+        } catch {
+            Stop { .. } => true,
+            _ => ?,
+        }
+        assert stopped
+        assert totals()?.coasters == 0
+        assert !std.sys.Fs.exists("/sim-drive/DISC-0001")?
+    }
+}
+
+test "a split file whose staged copy changed is caught before its first part is built" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(20_000, 3)
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-002")?
+        big[19_999] = 4
+        std.sys.Fs.write("/home/staging/HDD-002/Video/tape.dv", big)?
+        let stopped = try {
+            let _ = burn_loop(h, BurnOptions { capacity: FIXED_RESERVE + 8192 + PER_FILE_COST + PER_FILE_INVENTORY + BLOCK, finish: true, max_discs: 0 })?
+            false
+        } catch {
+            Stop { .. } => true,
+            _ => ?,
+        }
+        assert stopped
+        assert !std.sys.Fs.exists("/sim-drive/DISC-0001")?
+    }
+}
+
+test "resuming with a different drive at the same path is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = sim_home()
+        let d = begin_drive("HDD-005", "/src", no_volume_id(), "")?
+        let _ = record_file(d.id, "notes.txt", 5, 9, plain_file(), hash_bytes(b"notes"), "/home/staging/HDD-005/notes.txt", "HDD-005/notes.txt")?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/notes.txt", b"other drive's notes")?
+        let refused = try {
+            let _ = ingest(h, "/src", "HDD-005")?
+            false
+        } catch {
+            Stop { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert totals()?.files == 1
+    }
+}
+
+test "links, empty folders and names that differ only by case are recorded, not lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/Empty")?
+        std.sys.Fs.make_dir_all("/src/Docs")?
+        std.sys.Fs.write("/src/Docs/Read.me", b"upper")?
+        std.sys.Fs.write("/src/Docs/read.me", b"lower")?
+        let h = sim_home()
+        let r = ingest(h, "/src", "HDD-003")?
+        assert r.copied == 2
+        assert std.sys.Fs.read_text("/home/staging/HDD-003/Docs/Read.me")? == "upper"
+        assert std.sys.Fs.read_text("/home/staging/HDD-003/Docs/read.me~case2")? == "lower"
+        let kinds: Vec<str> = []
+        for s in skipped_of(1, 10)? { kinds.push(s.kind.clone()) }
+        assert kinds.contains("empty folder")
+        assert kinds.contains("renamed")
+        // The catalog keeps the original name; the disc path carries the stored one.
+        assert search("read", 5)?.len() == 2
+    }
+}

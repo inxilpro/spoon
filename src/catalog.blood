@@ -82,8 +82,40 @@ CREATE TABLE events(
 )
 """
 
+/// Drive identity, what kind of thing each `skipped` row is, file modes, creation times and
+/// extended attributes, per-content staging
+/// checks, metadata hashes per disc, and pieces waiting for a disc after a coaster.
+pub const SCHEMA_V2: str = """
+ALTER TABLE drives ADD COLUMN volume_uuid TEXT NOT NULL DEFAULT '';
+ALTER TABLE drives ADD COLUMN pass_done INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE skipped ADD COLUMN kind TEXT NOT NULL DEFAULT 'rule';
+ALTER TABLE files ADD COLUMN mode INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE files ADD COLUMN birth_ns INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE xattrs(
+  id INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL REFERENCES files(id),
+  name TEXT NOT NULL,
+  value_hex TEXT NOT NULL
+);
+CREATE INDEX xattrs_file ON xattrs(file_id);
+ALTER TABLE contents ADD COLUMN stage_checked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE discs ADD COLUMN meta TEXT NOT NULL DEFAULT '';
+CREATE TABLE requeued(
+  id INTEGER PRIMARY KEY,
+  content_id INTEGER NOT NULL REFERENCES contents(id),
+  part INTEGER NOT NULL,
+  parts INTEGER NOT NULL,
+  offset INTEGER NOT NULL,
+  length INTEGER NOT NULL,
+  disc_path TEXT NOT NULL
+)
+"""
+
 pub fn migrations() -> Vec<sql.Migration> {
-    [sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 }]
+    [
+        sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 },
+        sql.Migration { version: 2, name: "catalog_v2", up: SCHEMA_V2 },
+    ]
 }
 
 /// Brings the catalog's schema up to date. Safe to call on every start.
@@ -115,26 +147,68 @@ pub fn find_drive(label: str) -> Option<DriveRow> needs { sql.Db } fails { sql.E
     sql"SELECT id, label, source, state, files, bytes FROM drives WHERE label = $label".query_opt<DriveRow>()?
 }
 
+/// What `diskutil info` says about the volume a drive was copied from. Empty fields mean the
+/// tool did not say (or this is not a Mac, as in tests).
+@derive(Eq, Show)
+pub struct VolumeId {
+    pub volume_uuid: str,
+    pub model: str,
+    pub capacity: u64,
+}
+
 /// Starts recording a drive, or returns the one already being recorded under `label`.
-pub fn begin_drive(label: str, source: str, model: str, serial: str, capacity: u64, rules: str) -> DriveRow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn begin_drive(label: str, source: str, id: VolumeId, rules: str) -> DriveRow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if find_drive(label)? is .Some(d) { return d }
     let at = now_text()
-    let cap = capacity.to_i64()
-    let _ = sql"INSERT INTO drives(label, source, model, serial, capacity, state, skip_rules, added_at) VALUES($label, $source, $model, $serial, $cap, 'ingesting', $rules, $at)".exec()?
+    let cap = id.capacity.to_i64()
+    let uuid = id.volume_uuid.clone()
+    let model = id.model.clone()
+    let _ = sql"INSERT INTO drives(label, source, model, capacity, volume_uuid, state, skip_rules, added_at) VALUES($label, $source, $model, $cap, $uuid, 'ingesting', $rules, $at)".exec()?
     log_event("drive", "began $label from $source")?
     find_drive(label)?.unwrap_or(DriveRow { id: 0, label: "", source: "", state: "", files: 0, bytes: 0 })
 }
 
-/// Paths already recorded for a drive, so a resumed copy skips them.
-pub fn recorded_paths(drive_id: i64) -> Set<str> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT path FROM files WHERE drive_id = $drive_id".query_as<PathRow>()?
-    let s: Set<str> = Set.new()
-    for r in move rows { let _ = s.insert(move r.path) }
-    s
+pub fn no_volume_id() -> VolumeId { VolumeId { volume_uuid: "", model: "", capacity: 0 } }
+
+/// The volume UUID recorded when the drive's copy began.
+pub fn drive_volume_uuid(drive_id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT volume_uuid FROM drives WHERE id = $drive_id".scalar<str>()?
+}
+
+/// A file already recorded for a drive, with what a resumed copy checks against the source and
+/// staging before skipping it.
+@derive(sql.Row, Eq, Show)
+pub struct Known {
+    pub path: str,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub content_id: i64,
+    pub sha256: str,
+    pub stage_path: str,
+    pub state: str,
+}
+
+pub fn known_files(drive_id: i64) -> Map<str, Known> needs { sql.Db } fails { sql.Error } {
+    let m: Map<str, Known> = Map.new()
+    let after: i64 = 0
+    loop {
+        let page = sql"""
+SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.id AS content_id, c.sha256 AS sha256,
+  COALESCE(c.stage_path, '') AS stage_path, c.state AS state
+FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $drive_id AND f.id > $after
+ORDER BY f.id LIMIT $PAGE_ROWS
+""".query_as<KnownPage>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        for r in move page {
+            let _ = m.insert(r.path.clone(), Known { path: r.path, size: r.size, mtime_ns: r.mtime_ns, content_id: r.content_id, sha256: r.sha256, stage_path: r.stage_path, state: r.state })
+        }
+    }
+    m
 }
 
 @derive(sql.Row)
-priv struct PathRow { path: str }
+priv struct KnownPage { id: i64, path: str, size: i64, mtime_ns: i64, content_id: i64, sha256: str, stage_path: str, state: str }
 
 @derive(sql.Row, Show)
 priv struct IdRow { id: i64 }
@@ -148,8 +222,20 @@ pub enum Recorded {
     Duplicate,
 }
 
+/// What the catalog keeps about a file besides its bytes and modification time.
+@derive(Eq, Show)
+pub struct FileInfo {
+    /// Permission and type bits (`st_mode`), 0 where unknown.
+    pub mode: u16,
+    /// Creation time in nanoseconds since 1970, 0 where unknown.
+    pub birth_ns: i64,
+    pub xattrs: Vec<Xattr>,
+}
+
+pub fn plain_file() -> FileInfo { FileInfo { mode: 0, birth_ns: 0, xattrs: [] } }
+
 /// Records one file of a drive. `disc_path` is where its bytes go on a disc if they are new.
-pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, d: Digest, stage_path: str, disc_path: str) -> Recorded needs { sql.Db } fails { sql.Error } {
+pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: FileInfo, d: Digest, stage_path: str, disc_path: str) -> Recorded needs { sql.Db } fails { sql.Error } {
     let sha = d.sha256.clone()
     let found = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
     let result = if found is .Some(_) { Recorded.Duplicate } else { Recorded.New }
@@ -163,22 +249,108 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, d: Digest
         },
     }
     let n = size.to_i64()
-    let f = sql"INSERT INTO files(drive_id, path, size, mtime_ns, content_id) VALUES($drive_id, $path, $n, $mtime_ns, $content_id) RETURNING id".returning_one<IdRow>()?
+    let md = info.mode.to_i64()
+    let born = info.birth_ns
+    let f = sql"INSERT INTO files(drive_id, path, size, mtime_ns, mode, birth_ns, content_id) VALUES($drive_id, $path, $n, $mtime_ns, $md, $born, $content_id) RETURNING id".returning_one<IdRow>()?
     let fid = f.id
+    for x in info.xattrs {
+        let name = x.name.clone()
+        let hex = x.hex.clone()
+        let _ = sql"INSERT INTO xattrs(file_id, name, value_hex) VALUES($fid, $name, $hex)".exec()?
+    }
     let _ = sql"INSERT INTO files_fts(rowid, path) VALUES($fid, $path)".exec()?
     let _ = sql"UPDATE drives SET files = files + 1, bytes = bytes + $n WHERE id = $drive_id".exec()?
     result
 }
 
-pub fn record_skip(drive_id: i64, path: str, reason: str, files: u64, bytes: u64) needs { sql.Db } fails { sql.Error } {
-    let f = files.to_i64()
-    let b = bytes.to_i64()
-    let _ = sql"INSERT INTO skipped(drive_id, path, reason, files, bytes) VALUES($drive_id, $path, $reason, $f, $b)".exec()?
+/// What a `skipped` row records. `Failed` and `Unreadable` are data spoon could not copy; the
+/// rest were left out on purpose or are recorded so the catalog knows they existed.
+@derive(Eq, Show, Copy)
+pub enum SkipKind {
+    /// A skip rule matched.
+    Rule,
+    /// A file that could not be read or changed while it was copied.
+    Failed,
+    /// A folder that could not be listed.
+    Unreadable,
+    /// A symbolic link; the reason holds its target.
+    Link,
+    /// A folder with nothing in it.
+    EmptyFolder,
+    /// A device, socket or pipe.
+    Special,
+    /// Stored under another name because its name differs from another only by case.
+    Renamed,
 }
 
-pub fn finish_ingest(drive_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn SkipKind.text(k: SkipKind) -> str {
+    match k {
+        .Rule => "rule",
+        .Failed => "failed",
+        .Unreadable => "unreadable",
+        .Link => "link",
+        .EmptyFolder => "empty folder",
+        .Special => "special",
+        .Renamed => "renamed",
+    }
+}
+
+pub fn record_skip(drive_id: i64, path: str, kind: SkipKind, reason: str, files: u64, bytes: u64) needs { sql.Db } fails { sql.Error } {
+    let f = files.to_i64()
+    let b = bytes.to_i64()
+    let k = kind.text()
+    let _ = sql"INSERT INTO skipped(drive_id, path, kind, reason, files, bytes) VALUES($drive_id, $path, $k, $reason, $f, $b)".exec()?
+}
+
+/// Records whether the last full pass over a drive finished, and stages the drive when it
+/// finished with nothing failed. A drive with failures stays `ingesting`, so running ingest
+/// again retries them; `accept_failures` stages it without them.
+pub fn finish_pass(drive_id: i64, failed: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"UPDATE drives SET pass_done = 1 WHERE id = $drive_id".exec()?
+    if failed > 0 {
+        log_event("drive", "pass over drive $drive_id finished with $failed failures")?
+        return
+    }
     let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $drive_id AND state = 'ingesting'".exec()?
     log_event("drive", "staged drive $drive_id")?
+}
+
+pub fn start_pass(drive_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE drives SET pass_done = 0 WHERE id = $drive_id".exec()?
+}
+
+/// Stages a drive whose last full pass left files it could not read, so it can be archived
+/// without them. They stay listed in the catalog.
+pub fn accept_failures(label: str) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
+    let .Some(d) = find_drive(label)? else { fail Stop { reason: "no drive is labelled $label" } }
+    if d.state != "ingesting" { fail Stop { reason: "$label is ${d.state}, not waiting on failed files" } }
+    let did = d.id
+    if sql"SELECT pass_done FROM drives WHERE id = $did".scalar<i64>()? == 0 {
+        fail Stop { reason: "$label's copy did not finish its last pass; run ingest again first" }
+    }
+    let n = problem_count(did)?
+    let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $did".exec()?
+    log_event("drive", "staged $label accepting $n items that could not be read")?
+    n.to_u64()
+}
+
+/// Files and folders on a drive that spoon could not read.
+pub fn problem_count(drive_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable')".scalar<i64>()?
+}
+
+/// Everything left out of a drive's copy or recorded beside it, biggest first.
+@derive(sql.Row, Eq, Show)
+pub struct SkipRow {
+    pub path: str,
+    pub kind: str,
+    pub reason: str,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+pub fn skipped_of(drive_id: i64, limit: i64) -> Vec<SkipRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id ORDER BY bytes DESC, path LIMIT $limit".query_as<SkipRow>()?
 }
 
 /// One search hit: where a file came from and where its bytes live.
@@ -249,13 +421,13 @@ SELECT (SELECT count(*) FROM drives) AS drives,
 test "a duplicate file points at the first copy's content" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
-        let a = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
-        let b = begin_drive("HDD-002", "/Volumes/B", "", "", 0, "")?
+        let a = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
+        let b = begin_drive("HDD-002", "/Volumes/B", no_volume_id(), "")?
         let photo = hash_bytes(b"same photo bytes")
-        assert record_file(a.id, "Photos/x.jpg", 16, 5, photo, "/s/HDD-001/Photos/x.jpg", "HDD-001/Photos/x.jpg")? == Recorded.New
+        assert record_file(a.id, "Photos/x.jpg", 16, 5, plain_file(), photo, "/s/HDD-001/Photos/x.jpg", "HDD-001/Photos/x.jpg")? == Recorded.New
         let b_id = b.id
-        assert record_file(b_id, "Backup/x copy.jpg", 16, 9, photo, "/s/HDD-002/Backup/x copy.jpg", "HDD-002/Backup/x copy.jpg")? == Recorded.Duplicate
-        assert record_file(b_id, "notes.txt", 5, 9, hash_bytes(b"notes"), "/s/HDD-002/notes.txt", "HDD-002/notes.txt")? == Recorded.New
+        assert record_file(b_id, "Backup/x copy.jpg", 16, 9, plain_file(), photo, "/s/HDD-002/Backup/x copy.jpg", "HDD-002/Backup/x copy.jpg")? == Recorded.Duplicate
+        assert record_file(b_id, "notes.txt", 5, 9, plain_file(), hash_bytes(b"notes"), "/s/HDD-002/notes.txt", "HDD-002/notes.txt")? == Recorded.New
         let t = totals()?
         assert t.files == 3
         assert t.contents == 2
@@ -266,16 +438,16 @@ test "a duplicate file points at the first copy's content" {
         assert hits[1].path == "Backup/x copy.jpg"
         assert search("photo", 10)?.len() == 1
         assert search("note", 10)?[0].path == "notes.txt"
-        assert recorded_paths(b_id)?.contains("notes.txt")
-        assert !recorded_paths(b_id)?.contains("Photos/x.jpg")
+        assert known_files(b_id)?.contains("notes.txt")
+        assert !known_files(b_id)?.contains("Photos/x.jpg")
     }
 }
 
 test "begin_drive resumes a drive with the same label" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
-        let first = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
-        let again = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
+        let first = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
+        let again = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
         assert first.id == again.id
         assert totals()?.drives == 1
     }

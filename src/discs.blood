@@ -36,28 +36,101 @@ pub fn disc_label(id: i64) -> str {
     "DISC-$pad$n"
 }
 
+/// Rows per query when reading a big table. bsqlite caps one query's result at 128 MiB, which a
+/// disc's worth of small files with long paths can pass.
+pub const PAGE_ROWS: i64 = 5000
+
 pub fn queued_items() -> Vec<Item> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id AS content_id, size, disc_path FROM contents WHERE state = 'queued' ORDER BY disc_path".query_as<Item>()?
+    let out: Vec<Item> = []
+    let after: i64 = 0
+    loop {
+        let page = sql"SELECT id AS content_id, size, disc_path FROM contents WHERE state = 'queued' AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<Item>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].content_id
+        for it in move page { out.push(it) }
+    }
+    out.sort_by { a, b => a.disc_path.cmp(b.disc_path) }
+    out
 }
 
-/// Plans discs for everything queued. Returns how many discs it planned. A last disc filled
-/// below 90% waits for more files unless `finish` is set.
-pub fn plan_discs(capacity: u64, reserve: u64, finish: bool) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+@derive(sql.Row)
+priv struct RequeuedRow { id: i64, content_id: i64, part: i64, parts: i64, offset: i64, length: i64, disc_path: str }
+
+/// Parts of split files waiting for a disc, cut as they were first cut.
+priv fn requeued_pieces() -> Vec<Placed> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Placed> = []
+    for r in sql"SELECT id, content_id, part, parts, offset, length, disc_path FROM requeued ORDER BY disc_path".query_as<RequeuedRow>()? {
+        out.push(Placed {
+            content_id: r.content_id, part: r.part.to_u64(), parts: r.parts.to_u64(),
+            offset: r.offset.to_u64(), length: r.length.to_u64(), disc_path: r.disc_path.clone(), requeued: r.id,
+        })
+    }
+    out
+}
+
+/// Discs planned ahead of the one being burned. Planning late keeps each disc's budget in step
+/// with the catalog copy it carries.
+pub const PLAN_AHEAD: u64 = 2
+
+/// Plans up to `PLAN_AHEAD` discs from what is queued. Returns how many it planned. A last disc
+/// filled below 90% waits for more files unless `finish` is set. Parts of a split file that do
+/// not make it onto a planned disc wait in `requeued` with their offsets fixed, so the file is
+/// never cut two different ways.
+pub fn plan_discs(capacity: u64, reserve: u64, finish: bool) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
+    if capacity <= FIXED_RESERVE + reserve + cost(0) {
+        fail Stop { reason: "a ${fmt_bytes(capacity)} disc has no room left after the catalog copy and file system" }
+    }
     let budget = capacity - FIXED_RESERVE - reserve
-    let plan = pack(expand(queued_items()?, budget), budget, finish, 90)
+    let pieces = requeued_pieces()?
+    for p in pieces {
+        if cost(p.length) > budget {
+            fail Stop { reason: "${p.disc_path} (${fmt_bytes(p.length)}) was cut for a bigger disc; burn it with the disc size used before" }
+        }
+    }
+    for p in expand(queued_items()?, budget) { pieces.push(p.clone()) }
+    let plan = pack(pieces.clone(), budget, finish, 90)
     if plan.is_empty() { return 0 }
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     let wrote = try {
         provide { sql.InTx(tx) } {
-            for disc in plan { write_disc(disc, capacity)? }
+            let n: u64 = 0
+            let planned: Set<str> = Set.new()
+            for disc in plan {
+                if n == PLAN_AHEAD { break }
+                write_disc(disc, capacity)?
+                for p in disc { let _ = planned.insert("${p.content_id}:${p.part}") }
+                n += 1
+            }
+            // Parts cut now but left for later discs keep their cut.
+            for p in pieces {
+                if p.part > 0 && p.requeued == 0 && !planned.contains("${p.content_id}:${p.part}") { requeue(p)? }
+            }
+            n
         }
     }
-    if wrote is .Err(e) {
-        let _ = try sql.Db.rollback(tx)
-        fail e
+    match move wrote {
+        .Err(e) => {
+            let _ = try sql.Db.rollback(tx)
+            fail e
+        },
+        .Ok(n) => {
+            sql.Db.commit(tx)?
+            n
+        },
     }
-    sql.Db.commit(tx)?
-    plan.len()
+}
+
+/// Holds a split file's part for a later disc. The file is `packed` while any of its parts is
+/// planned or waiting here.
+priv fn requeue(p: Placed) needs { sql.Db } fails { sql.Error } {
+    let cid = p.content_id
+    let part = p.part.to_i64()
+    let parts = p.parts.to_i64()
+    let off = p.offset.to_i64()
+    let len = p.length.to_i64()
+    let path = p.disc_path.clone()
+    let _ = sql"INSERT INTO requeued(content_id, part, parts, offset, length, disc_path) VALUES($cid, $part, $parts, $off, $len, $path)".exec()?
+    let _ = sql"UPDATE contents SET state = 'packed' WHERE id = $cid".exec()?
 }
 
 priv fn write_disc(pieces: [Placed], capacity: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -79,6 +152,8 @@ priv fn write_disc(pieces: [Placed], capacity: u64) needs { sql.Db, std.sys.Cloc
         let path = p.disc_path.clone()
         let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path) VALUES($id, $cid, $part, $parts, $off, $len, $path)".exec()?
         let _ = sql"UPDATE contents SET state = 'packed' WHERE id = $cid".exec()?
+        let rq = p.requeued
+        if rq != 0 { let _ = sql"DELETE FROM requeued WHERE id = $rq".exec()? }
     }
     log_event("plan", "$label: ${pieces.len()} pieces, ${fmt_bytes(used)}")?
 }
@@ -101,14 +176,24 @@ pub fn get_disc(id: i64) -> DiscRow needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE id = $id".query_one<DiscRow>()?
 }
 
+/// Every piece on a disc, in path order.
 pub fn pieces_of(disc_id: i64) -> Vec<PieceRow> needs { sql.Db } fails { sql.Error } {
-    sql"""
+    let out: Vec<PieceRow> = []
+    let after: i64 = 0
+    loop {
+        let page = sql"""
 SELECT p.id, p.content_id, p.part, p.parts, p.offset, p.length, p.disc_path, p.sha256,
   c.sha256 AS content_sha256, c.blake3 AS content_blake3, c.size AS content_size,
   COALESCE(c.stage_path, '') AS stage_path
 FROM pieces p JOIN contents c ON c.id = p.content_id
-WHERE p.disc_id = $disc_id ORDER BY p.disc_path
+WHERE p.disc_id = $disc_id AND p.id > $after ORDER BY p.id LIMIT $PAGE_ROWS
 """.query_as<PieceRow>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        for p in move page { out.push(p) }
+    }
+    out.sort_by { a, b => a.disc_path.cmp(b.disc_path) }
+    out
 }
 
 pub fn set_disc_state(id: i64, state: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -122,6 +207,16 @@ pub fn set_image(id: i64, path: str, bytes: u64) needs { sql.Db, std.sys.Clock }
     let _ = sql"UPDATE discs SET image_path = $path, image_bytes = $b, state = 'built' WHERE id = $id".exec()?
     let label = get_disc(id)?.label
     log_event("disc", "$label built, ${fmt_bytes(bytes)}")?
+}
+
+/// Names and SHA-256 hashes of the disc's own files (README, inventory, catalog copy), one
+/// `name<TAB>sha256` per line, checked again on read-back.
+pub fn set_disc_meta(id: i64, meta: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE discs SET meta = $meta WHERE id = $id".exec()?
+}
+
+pub fn disc_meta(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT meta FROM discs WHERE id = $id".scalar<str>()?
 }
 
 pub fn set_piece_sha(piece_id: i64, sha: str) needs { sql.Db } fails { sql.Error } {
@@ -146,8 +241,42 @@ pub struct Settled {
 @derive(sql.Row)
 priv struct StageRow { id: i64, stage_path: str }
 
+/// A byte range of a content held by one piece.
+@derive(sql.Row, Eq, Show)
+pub struct Range { pub offset: i64, pub length: i64 }
+
+/// Whether `ranges`, sorted by offset, cover every byte of a `size`-byte content.
+pub fn covers(ranges: [Range], size: i64) -> bool {
+    if ranges.is_empty() { return false }
+    let end: i64 = 0
+    for r in ranges {
+        if r.offset > end { return false }
+        if r.offset + r.length > end { end = r.offset + r.length }
+    }
+    end >= size
+}
+
 @derive(sql.Row)
 priv struct LabelRow { id: i64, label: str }
+
+/// Marks every staged drive whose files are all on verified discs as backed up; returns their
+/// labels.
+pub fn close_done_drives() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_text()
+    let drives: Vec<LabelRow> = []
+    for d in sql"SELECT id, label FROM drives WHERE state = 'staged'".query_as<LabelRow>()? {
+        let did = d.id
+        let open = sql"SELECT count(*) FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $did AND c.state <> 'verified'".scalar<i64>()?
+        if open == 0 { drives.push(d.clone()) }
+    }
+    let labels: Vec<str> = []
+    for d in drives {
+        let did = d.id
+        let _ = sql"UPDATE drives SET state = 'backed_up', done_at = $at WHERE id = $did".exec()?
+        labels.push(d.label.clone())
+    }
+    labels
+}
 
 /// Records a disc as verified: its pieces, then every content whose parts are all on verified
 /// discs, then every drive whose files are all verified.
@@ -158,32 +287,28 @@ pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { s
         provide { sql.InTx(tx) } {
             let _ = sql"UPDATE discs SET state = 'verified', verified_at = $at WHERE id = $disc_id".exec()?
             let _ = sql"UPDATE pieces SET verified = 1 WHERE disc_id = $disc_id".exec()?
-            let candidates = sql"""
+            let candidates: Vec<StageRow> = []
+            let after: i64 = 0
+            loop {
+                let page = sql"""
 SELECT c.id AS id, COALESCE(c.stage_path, '') AS stage_path FROM contents c
-WHERE c.state = 'packed' AND c.id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
+WHERE c.state = 'packed' AND c.id > $after AND c.id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
+ORDER BY c.id LIMIT $PAGE_ROWS
 """.query_as<StageRow>()?
+                if page.is_empty() { break }
+                after = page[page.len() - 1].id
+                for r in move page { candidates.push(r) }
+            }
             let files: Vec<str> = []
             for r in candidates {
                 let cid = r.id
-                let have = sql"SELECT count(DISTINCT p.part) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified'".scalar<i64>()?
-                let need = sql"SELECT max(parts) FROM pieces WHERE content_id = $cid".scalar<i64>()?
-                if have < need { continue }
+                let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified' ORDER BY p.offset".query_as<Range>()?
+                let size = sql"SELECT size FROM contents WHERE id = $cid".scalar<i64>()?
+                if !covers(ranges, size) { continue }
                 let _ = sql"UPDATE contents SET state = 'verified', stage_path = NULL WHERE id = $cid".exec()?
                 if !r.stage_path.is_empty() { files.push(r.stage_path.clone()) }
             }
-            let drives: Vec<LabelRow> = []
-            for d in sql"SELECT id, label FROM drives WHERE state = 'staged'".query_as<LabelRow>()? {
-                let did = d.id
-                let open = sql"SELECT count(*) FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $did AND c.state <> 'verified'".scalar<i64>()?
-                if open == 0 { drives.push(d.clone()) }
-            }
-            let labels: Vec<str> = []
-            for d in drives {
-                let did = d.id
-                let _ = sql"UPDATE drives SET state = 'backed_up', done_at = $at WHERE id = $did".exec()?
-                labels.push(d.label.clone())
-            }
-            Settled { stage_files: files, drives_done: labels }
+            Settled { stage_files: files, drives_done: close_done_drives()? }
         }
     }
     match move done {
@@ -199,30 +324,15 @@ WHERE c.state = 'packed' AND c.id IN (SELECT content_id FROM pieces WHERE disc_i
     }
 }
 
-/// Marks a disc as a coaster and puts its contents back in the queue. Pieces of those contents
-/// on discs not yet burned are dropped too, and those discs are planned again, so a split file
-/// is always re-planned as a whole.
+/// Marks a disc as a coaster and puts what it held back in the queue: whole files go back as
+/// queued files, and each part of a split file waits in `requeued` with its offset and length,
+/// so other parts of that file, burned or planned, stay valid.
 pub fn coaster(disc_id: i64, note: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     let done = try {
         provide { sql.InTx(tx) } {
             let _ = sql"UPDATE discs SET state = 'coaster', note = $note WHERE id = $disc_id".exec()?
-            let _ = sql"""
-UPDATE discs SET state = 'planned', image_path = '', image_bytes = 0
-WHERE state IN ('planned', 'built') AND id IN (
-  SELECT p.disc_id FROM pieces p WHERE p.content_id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id))
-""".exec()?
-            let _ = sql"""
-DELETE FROM pieces WHERE disc_id <> $disc_id
-AND disc_id IN (SELECT id FROM discs WHERE state = 'planned')
-AND content_id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
-""".exec()?
-            let _ = sql"""
-UPDATE contents SET state = 'queued'
-WHERE state = 'packed' AND id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
-""".exec()?
-            // A planned disc left with nothing on it is dropped.
-            let _ = sql"DELETE FROM discs WHERE state = 'planned' AND id NOT IN (SELECT disc_id FROM pieces)".exec()?
+            release_pieces(disc_id)?
         }
     }
     if done is .Err(e) {
@@ -233,14 +343,67 @@ WHERE state = 'packed' AND id IN (SELECT content_id FROM pieces WHERE disc_id = 
     log_event("disc", "${get_disc(disc_id)?.label} coaster: $note")?
 }
 
+/// Puts a disc's pieces back in the queue (see `coaster`).
+priv fn release_pieces(disc_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT INTO requeued(content_id, part, parts, offset, length, disc_path)
+SELECT content_id, part, parts, offset, length, disc_path FROM pieces WHERE disc_id = $disc_id AND part > 0
+""".exec()?
+    let _ = sql"""
+UPDATE contents SET state = 'queued'
+WHERE state = 'packed' AND id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id AND part = 0)
+""".exec()?
+}
+
+/// Drops a planned or built disc that could not be built and puts its pieces back in the
+/// queue, so the next plan uses the budget of the moment.
+pub fn unplan(disc_id: i64, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let label = get_disc(disc_id)?.label
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            release_pieces(disc_id)?
+            let _ = sql"DELETE FROM pieces WHERE disc_id = $disc_id".exec()?
+            let _ = sql"DELETE FROM discs WHERE id = $disc_id".exec()?
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    log_event("disc", "$label unplanned: $why")?
+}
+
+/// Marks a disc the person says is unusable (it will not mount, or it was lost) as a coaster.
+pub fn mark_coaster(label: str, note: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
+    let .Some(d) = sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE label = $label".query_opt<DiscRow>()? else {
+        fail Stop { reason: "no disc is labelled $label" }
+    }
+    if d.state == "coaster" { fail Stop { reason: "$label is already a coaster" } }
+    if d.state == "planned" || d.state == "built" { fail Stop { reason: "$label is not burned yet" } }
+    if d.state == "verified" { fail Stop { reason: "$label was verified and its staged files are deleted; it cannot be burned again" } }
+    coaster(d.id, note)?
+}
+
 /// Every place a content came from, for the disc's inventory.
 @derive(sql.Row, Eq, Show)
 pub struct Occurrence {
+    pub file_id: i64,
     pub drive: str,
     pub path: str,
     pub mtime_ns: i64,
+    pub birth_ns: i64,
 }
 
 pub fn occurrences(content_id: i64) -> Vec<Occurrence> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT d.label AS drive, f.path AS path, f.mtime_ns AS mtime_ns FROM files f JOIN drives d ON d.id = f.drive_id WHERE f.content_id = $content_id ORDER BY d.label, f.path".query_as<Occurrence>()?
+    sql"SELECT f.id AS file_id, d.label AS drive, f.path AS path, f.mtime_ns AS mtime_ns, f.birth_ns AS birth_ns FROM files f JOIN drives d ON d.id = f.drive_id WHERE f.content_id = $content_id ORDER BY d.label, f.path".query_as<Occurrence>()?
+}
+
+/// A file's extended attributes, by name.
+@derive(sql.Row, Eq, Show)
+pub struct XattrRow { pub name: str, pub value_hex: str }
+
+pub fn xattrs_of(file_id: i64) -> Vec<XattrRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, value_hex FROM xattrs WHERE file_id = $file_id ORDER BY name".query_as<XattrRow>()?
 }

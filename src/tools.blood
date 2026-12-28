@@ -97,6 +97,35 @@ pub fn plist_string(xml: str, name: str) -> str {
     xml_unescape(raw)
 }
 
+/// The `<integer>` value that follows `<key>name</key>` in plist XML, or 0.
+pub fn plist_integer(xml: str, name: str) -> u64 {
+    let key = "<key>$name</key>"
+    let at = xml.find(key) ?? std.u64.MAX
+    if at == std.u64.MAX { return 0 }
+    let rest: view str = xml[at + key.len()..]
+    let open = rest.find("<integer>") ?? std.u64.MAX
+    if open == std.u64.MAX { return 0 }
+    let body: view str = rest[open + 9..]
+    let close = body.find("</integer>") ?? 0
+    let raw: str = body[..close].clone()
+    std.num.parse_u64(raw.trim()) ?? 0
+}
+
+/// Parses `diskutil info -plist` for a volume's identity.
+pub fn parse_volume_id(xml: str) -> VolumeId {
+    VolumeId { volume_uuid: plist_string(xml, "VolumeUUID"), model: plist_string(xml, "MediaName"), capacity: plist_integer(xml, "TotalSize") }
+}
+
+/// The identity of the volume mounted at `path`, for drives under /Volumes. Anything else (or
+/// a diskutil failure) gives empty fields, and resume then relies on file sizes and dates.
+pub fn volume_id(path: str) -> VolumeId needs { std.sys.Process } {
+    if !path.starts_with("/Volumes/") { return no_volume_id() }
+    match try run_ok("/usr/sbin/diskutil", ["info", "-plist", path.clone()]) {
+        .Ok(xml) => parse_volume_id(xml),
+        .Err(_) => no_volume_id(),
+    }
+}
+
 priv fn xml_unescape(s: str) -> str {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
@@ -216,6 +245,15 @@ test "attach plist gives the mounted entity, not the first one" {
     let m = parse_attach_plist(ATTACH_PLIST)
     assert m.device == "/dev/disk6"
     assert m.mount_point == "/Volumes/DISC-0001 1"
+}
+
+test "diskutil info gives the volume's identity" {
+    let xml = "<dict><key>MediaName</key><string>WD My Passport 0820</string><key>TotalSize</key><integer>1000170586112</integer><key>VolumeName</key><string>Old</string><key>VolumeUUID</key><string>5B1F3A0C-1111-2222-3333-444455556666</string></dict>"
+    let v = parse_volume_id(xml)
+    assert v.volume_uuid == "5B1F3A0C-1111-2222-3333-444455556666"
+    assert v.model == "WD My Passport 0820"
+    assert v.capacity == 1_000_170_586_112
+    assert parse_volume_id("<dict></dict>") == no_volume_id()
 }
 
 test "df avail and burn list" {

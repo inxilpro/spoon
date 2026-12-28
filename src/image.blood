@@ -1,8 +1,12 @@
 namespace spoon
 
 /// Lays out a planned disc as a folder of hard links to staged files (plus split parts, the
-/// inventory, a README and a catalog copy), then builds its UDF image.
-pub fn build_disc(h: Home, d: DiscRow) -> u64 needs { sql.Db, sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+/// inventory, a README and a catalog copy), builds its UDF image, then mounts the image and
+/// reads every file back against the catalog before any disc is spent on it.
+///
+/// Returns the image size, or `.None` when the image came out bigger than the disc (the
+/// catalog copy grew); the disc is then unplanned so its files are planned again.
+pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let src = std.path.join(h.images(), d.label)
     if std.sys.Fs.exists(src)? { std.sys.Fs.remove_tree(src)? }
     std.sys.Fs.make_dir_all(src)?
@@ -15,28 +19,70 @@ pub fn build_disc(h: Home, d: DiscRow) -> u64 needs { sql.Db, sql.sqlite.Sqlite,
         if p.stage_path.is_empty() {
             fail Stop { reason: "${p.disc_path} has no staged copy; was its staging folder deleted?" }
         }
+        let staged = try { std.sys.Fs.stat(p.stage_path)?.len } catch {
+            e => fail Stop { reason: "the staged copy of ${p.disc_path} is missing (${e.kind.message()}: ${p.stage_path})" },
+        }
+        if staged != p.content_size.to_u64() {
+            fail Stop { reason: "the staged copy of ${p.disc_path} is ${fmt_bytes(staged)}, but the catalog says ${fmt_bytes(p.content_size.to_u64())}: it changed after it was copied. Nothing was burned." }
+        }
         let dst = std.path.join(src, p.disc_path)
         std.sys.Fs.make_dir_all(std.path.parent(dst) ?? src.clone())?
         if p.part == 0 {
             place_whole(p.stage_path, dst)?
             meter.done += p.length.to_u64()
         } else {
+            check_staged_whole(d.label, p)?
             let (sha, m) = write_part("lay out ${d.label}", p.stage_path, dst, p.offset.to_u64(), p.length.to_u64(), meter)?
             meter = m
             set_piece_sha(p.id, sha)?
         }
     }
-    write_inventory(std.path.join(src, "INVENTORY.tsv"), d.label)?
-    std.sys.write_text(std.path.join(src, "README.txt"), readme(d.label, pieces.len(), now_text()))?
-    copy_catalog(h, std.path.join(src, "catalog.sqlite.gz"))?
+    let inventory = std.path.join(src, "INVENTORY.tsv")
+    let readme_path = std.path.join(src, "README.txt")
+    let catalog_copy = std.path.join(src, "catalog.sqlite.gz")
+    write_inventory(inventory, d.label)?
+    std.sys.write_text(readme_path, readme(d.label, pieces.len(), now_text()))?
+    copy_catalog(h, catalog_copy)?
+    let meta = ""
+    for name in ["README.txt", "INVENTORY.tsv", "XATTRS.tsv", "catalog.sqlite.gz"] {
+        let path = std.path.join(src, name)
+        if std.sys.Fs.exists(path)? { meta.push("$name\t${hash_file(path)?.sha256}\n") }
+    }
+    set_disc_meta(d.id, meta)?
     let image = std.path.join(h.images(), "${d.label}.iso")
     let bytes = Burner.make_image(src, d.label, image, total)?
+    std.sys.Fs.remove_tree(src)?
     if bytes > d.capacity.to_u64() {
-        fail Stop { reason: "${d.label}'s image is ${fmt_bytes(bytes)}, more than the ${fmt_bytes(d.capacity.to_u64())} disc holds" }
+        let _ = try std.sys.Fs.remove(image)
+        say_err("${d.label}'s image is ${fmt_bytes(bytes)}, more than the ${fmt_bytes(d.capacity.to_u64())} disc holds; planning it again")
+        unplan(d.id, "image of ${fmt_bytes(bytes)} too big")?
+        return .None
+    }
+    let m = Burner.mount_image(image)?
+    let problems = verify_disc("check image ${d.label}", m.mount_point, pieces_of(d.id)?, meta)
+    Burner.unmount_image(m)?
+    if !problems.is_empty() {
+        let _ = try std.sys.Fs.remove(image)
+        for p in problems { say_err("  ${d.label} image: $p") }
+        fail Stop { reason: "${d.label}'s image does not match the catalog (${problems.len()} problems, first: ${problems[0]}). Its staged files may be damaged. Nothing was burned." }
     }
     set_image(d.id, image, bytes)?
-    std.sys.Fs.remove_tree(src)?
-    bytes
+    .Some(bytes)
+}
+
+/// Before a split file's first part goes into an image, hashes its whole staged copy against
+/// the catalog, since parts are checked only against hashes taken from that copy.
+priv fn check_staged_whole(label: str, p: PieceRow) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+    let cid = p.content_id
+    if sql"SELECT stage_checked FROM contents WHERE id = $cid".scalar<i64>()? == 1 { return }
+    let now = std.sys.Clock.now()
+    let size = p.content_size.to_u64()
+    let m = CopyMeter { done: 0, total: size, started_ns: now, drawn_ns: 0, moved_ns: now }
+    let (sha, n, _) = sha256_metered("check staged ${p.disc_path}", p.stage_path, m)?
+    if n != size || sha != p.content_sha256 {
+        fail Stop { reason: "the staged copy of ${p.stage_path} no longer matches the hash taken when it was copied. Nothing was burned for $label." }
+    }
+    let _ = sql"UPDATE contents SET stage_checked = 1 WHERE id = $cid".exec()?
 }
 
 /// A hard link costs no space; a copy is the fallback when staging and images are on
@@ -82,33 +128,59 @@ pub fn tsv(s: str) -> str {
     s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
 }
 
-pub const INVENTORY_HEADER: str = "disc_path\tpart\tpiece_bytes\tpiece_sha256\tfile_bytes\tfile_sha256\tfile_blake3\tdrive\toriginal_path\tmodified_utc\n"
+pub const INVENTORY_HEADER: str = "disc_path\tpart\tpiece_bytes\tpiece_sha256\tfile_bytes\tfile_sha256\tfile_blake3\tdrive\toriginal_path\tmodified_utc\tcreated_utc\n"
+
+pub const XATTRS_HEADER: str = "disc_path\tdrive\toriginal_path\tname\tvalue_hex\n"
 
 /// One line per file occurrence stored on this disc. A file that appeared on several drives
 /// (a duplicate) gets one line per place it appeared, all pointing at the same `disc_path`.
+/// Extended attributes go in `XATTRS.tsv` beside it, written only when there are any.
 pub fn write_inventory(path: str, label: str) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
     let d = sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE label = $label".query_one<DiscRow>()?
     let out = std.bytes.Bytes.new()
     out.push_str(INVENTORY_HEADER)
+    let xa = std.bytes.Bytes.new()
     for p in pieces_of(d.id)? {
         let part = if p.part == 0 { "-" } else { "${p.part}/${p.parts}" }
         let piece_sha = if p.part == 0 { p.content_sha256.clone() } else { p.sha256.clone() }
         for o in occurrences(p.content_id)? {
             let when = std.time.format_rfc3339(std.time.Timestamp { ns: o.mtime_ns })
-            out.push_str("${tsv(p.disc_path)}\t$part\t${p.length}\t$piece_sha\t${p.content_size}\t${p.content_sha256}\t${p.content_blake3}\t${o.drive}\t${tsv(o.path)}\t$when\n")
+            let born = if o.birth_ns == 0 { "-" } else { std.time.format_rfc3339(std.time.Timestamp { ns: o.birth_ns }) }
+            out.push_str("${tsv(p.disc_path)}\t$part\t${p.length}\t$piece_sha\t${p.content_size}\t${p.content_sha256}\t${p.content_blake3}\t${o.drive}\t${tsv(o.path)}\t$when\t$born\n")
+            if p.part <= 1 {
+                for x in xattrs_of(o.file_id)? {
+                    if xa.len() == 0 { xa.push_str(XATTRS_HEADER) }
+                    xa.push_str("${tsv(p.disc_path)}\t${o.drive}\t${tsv(o.path)}\t${tsv(x.name)}\t${x.value_hex}\n")
+                }
+            }
         }
     }
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+    if xa.len() > 0 {
+        let xpath = std.path.join(std.path.parent(path) ?? ".", "XATTRS.tsv")
+        std.sys.Fs.write(xpath, std.bytes.Bytes.into_vec(move xa))?
+    }
 }
 
-/// Copies the catalog, compressed, onto the disc. The write-ahead log is folded in first so
-/// the copy is complete.
-priv fn copy_catalog(h: Home, to: str) needs { sql.sqlite.Sqlite, std.sys.Fs } fails { std.sys.IoError } {
+/// Copies the catalog, compressed, onto the disc. The write-ahead log is folded into the main
+/// file first (and must fold in completely), and the copy is checked with Apple's own sqlite3.
+priv fn copy_catalog(h: Home, to: str) needs { sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ToolError, Stop } {
     let file = h.catalog()
     if !std.sys.Fs.exists(file)? { return }
-    let _ = try sql.sqlite.Sqlite.wal_checkpoint()
+    // An ingest running alongside commits every couple of seconds; wait for a quiet moment.
+    let folded = false
+    for _ in 0..60 {
+        let st = try sql.sqlite.Sqlite.wal_checkpoint_mode(sql.sqlite.CheckpointMode.Truncate)
+        if st is .Ok(c) { if c.busy == 0 && c.log == c.checkpointed { folded = true } }
+        if folded { break }
+        std.sys.Clock.sleep(std.time.nanos(500_000_000))
+    }
+    if !folded {
+        fail Stop { reason: "the catalog stayed busy for 30 seconds, so its copy for the disc could not be taken. Run burn again; if it keeps happening, let a running ingest finish first." }
+    }
     let bytes = std.sys.Fs.read(file)?
     std.sys.Fs.write(to, std.compress.gzip.compress(bytes))?
+    Burner.check_catalog(to)?
 }
 
 pub fn readme(label: str, pieces: u64, at: str) -> str {
@@ -133,8 +205,15 @@ INVENTORY.tsv
     drive          the drive it came from
     original_path  its path on that drive
     modified_utc   its modification time
+    created_utc    its creation time, or "-" where the drive did not record one
   A file found on several drives was stored once. It has one line per place it
   appeared, all pointing at the same disc_path.
+
+XATTRS.tsv (only when some file had them)
+  Extended attributes: Finder info, tags, where a file was downloaded from,
+  and the like. One line per attribute: disc_path, drive, original_path,
+  attribute name, and its value in hex. On a Mac, put one back with:
+    xattr -w -x NAME HEXVALUE FILE
 
 catalog.sqlite.gz
   The archive's full catalog when this disc was written: every drive, every
@@ -153,5 +232,12 @@ Rejoining a split file
   parts into one folder, then:
     cat NAME.part* > NAME
   and check the result against file_sha256.
+
+Resource forks and renamed files
+  A classic Mac file's resource fork is stored beside it as NAME.rsrcfork.
+  On a Mac, put it back with:
+    cp NAME.rsrcfork NAME/..namedfork/rsrc
+  Two files whose names differed only by upper and lower case are stored as
+  NAME and NAME~case2; INVENTORY.tsv gives each one's original path.
 """
 }

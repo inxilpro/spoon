@@ -29,6 +29,8 @@ pub struct Placed {
     pub offset: u64,
     pub length: u64,
     pub disc_path: str,
+    /// The `requeued` row this piece came from, or 0 for a piece cut just now.
+    pub requeued: i64,
 }
 
 /// Bytes a piece of `len` bytes takes on a disc.
@@ -58,7 +60,7 @@ pub fn expand(items: [Item], budget: u64) -> Vec<Placed> {
     for it in items {
         let size = it.size.to_u64()
         if cost(size) <= budget {
-            out.push(Placed { content_id: it.content_id, part: 0, parts: 1, offset: 0, length: size, disc_path: it.disc_path.clone() })
+            out.push(Placed { content_id: it.content_id, part: 0, parts: 1, offset: 0, length: size, disc_path: it.disc_path.clone(), requeued: 0 })
             continue
         }
         let parts = (size + pm - 1) / pm
@@ -67,7 +69,7 @@ pub fn expand(items: [Item], budget: u64) -> Vec<Placed> {
             let length = std.num.min(pm, size - offset)
             out.push(Placed {
                 content_id: it.content_id, part: i + 1, parts, offset, length,
-                disc_path: part_name(it.disc_path, i + 1, parts),
+                disc_path: part_name(it.disc_path, i + 1, parts), requeued: 0,
             })
         }
     }

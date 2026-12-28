@@ -50,19 +50,39 @@ spoon ingest /Volumes/OldDisk -l HDD-001  # copy and hash a drive; unplug it whe
 spoon ingest /Volumes/Other -l HDD-002    # more drives fill discs together
 spoon burn                                # burn and verify full discs, asking for blanks
 spoon burn --finish                       # also burn the last, partly full disc
-spoon status                              # what is archived and what is waiting
+spoon status                              # what is archived, waiting, or could not be read
 spoon search tax 2019                     # find files across every drive
+spoon accept-failures HDD-001             # archive a drive without files it could not read
+spoon coaster DISC-0007                   # give up on a burned disc that will not mount
 ```
 
-`ingest` skips folders the operating system owns, such as `/System`, `.Spotlight-V100`,
-`pagefile.sys` and `$Recycle.Bin`, but lists each in the catalog with its size. Edit
-`~/Spoon/skip-rules.txt` to change the list. Files it cannot read are recorded as skipped and
-the copy continues. Running `ingest` again with the same label resumes an interrupted copy.
+`ingest` skips things the operating system rebuilds, such as `.Spotlight-V100` and
+`$Recycle.Bin`, on every drive. System folders such as `/System`, `/Windows` and `/dev` are
+skipped only on a drive that looks like that system's startup disk (`/System` only when
+`/System/Library/CoreServices` exists, and so on), so a data drive keeps its own `dev` folder.
+Before copying, it prints what it will leave out, biggest first, and the catalog lists each
+item with its size. Edit `~/Spoon/skip-rules.txt` to change the rules.
 
-`burn` waits for you only to insert a blank disc, and posts a macOS notification when it does.
-It shows progress for every step, with time left, and says when a step has made no progress
-for a minute. Stop it with Ctrl-C or by typing `q` at a prompt; run it again to continue. A
-disc that was burning when spoon stopped is treated as a coaster.
+`ingest` reads each file once, writing the staged copy and computing both hashes from the same
+bytes, and checks the size it read against the size the drive listed. A file it cannot read is
+listed and the copy continues; the drive then stays unfinished, and running `ingest` again
+retries those files. If they still cannot be read, `spoon accept-failures LABEL` archives the
+drive without them. If staging fills up or the drive disappears, `ingest` stops; run the same
+command again to resume. A resumed copy checks that the drive is the same one (its volume
+UUID, and the size and date of every file already copied) and that the staged copies are
+still there. Symbolic links, empty folders, and names that differ only by case are recorded in
+the catalog; a classic Mac file's resource fork is copied beside it as `NAME.rsrcfork`.
+
+`burn` checks each disc image against the catalog before it asks for a blank disc, so a
+damaged staged file stops the run instead of costing a disc. It waits for you only to insert
+a blank disc, and posts a macOS notification when it does. It shows progress for every step,
+with time left, and says when a step has made no progress for a minute. Stop it by typing `q`
+at a prompt, or with Ctrl-C; run it again to continue. Ctrl-C during a burn stops spoon but
+not the burn: the next run waits for the drive and checks that disc. Only one `burn` and one
+`ingest` run at a time, but an `ingest` can run while a `burn` does.
+
+Each file is stored on one disc. When spoon says a drive is done, keep the drive until you
+have a second copy of its discs.
 
 ### Try it without burning
 
@@ -101,7 +121,10 @@ have only been simulated and need a real ASUS BW-16D1X-U (or similar) to confirm
   93 GiB free.
 - `hdiutil burn -noverifyburn -noeject -forceclose -puppetstrings`, its progress output, and
   its exit status on a failed burn.
-- macOS mounting the disc after the burn, and `drutil tray eject` afterwards.
+- A burn carrying on after Ctrl-C. Spoon runs `hdiutil` so it ignores Ctrl-C and writes its
+  progress to a file; this was checked with the fake burner's `hdiutil convert`, not a burn.
+- macOS mounting the disc after the burn with the disc's label as its volume name (spoon
+  refuses to check a disc with another name), and `drutil tray eject` afterwards.
 - How long a burn and the read-back check take, and how full a 100 GB disc can really be.
 
 For the first real burn, use a 25 GB BD-R and a small trial home:
@@ -113,4 +136,5 @@ spoon burn --disc-gb 25 --finish
 ```
 
 Not done yet: building the next image while a disc burns, PAR2 recovery files, a `restore`
-command, the native browse and search app, and a second copy of each disc.
+or `check-disc` command, extended attributes and creation dates (not recorded), the native
+browse and search app, and a second copy of each disc.

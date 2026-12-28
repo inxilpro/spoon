@@ -44,12 +44,21 @@ pub layer Operator.Auto: Operator needs { std.sys.Stdio } {
     }
 }
 
-/// Reads every piece back from the mounted disc and compares it with the catalog. Returns one
-/// line per problem; an empty list means the disc is good.
-pub fn verify_disc(label: str, mount: str, pieces: [PieceRow]) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// Reads every piece back from the mounted disc or image and compares it with the catalog,
+/// along with the disc's own files listed in `meta` (`name<TAB>sha256` lines). Returns one line
+/// per problem; an empty list means the disc is good.
+pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let problems: Vec<str> = []
-    for name in ["README.txt", "INVENTORY.tsv"] {
-        if !(std.sys.Fs.exists(std.path.join(mount, name)) ?? false) { problems.push("$name is missing") }
+    for line in meta.lines() {
+        let cols = line.split("\t")
+        if cols.len() != 2 { continue }
+        let name = cols[0].clone()
+        let sha = cols[1].clone()
+        let got = try hash_file(std.path.join(mount, name))
+        match move got {
+            .Err(e) => problems.push("$name: unreadable (${e.kind.message()})"),
+            .Ok(d) => if d.sha256 != sha { problems.push("$name: SHA-256 differs") },
+        }
     }
     let total: u64 = 0
     for p in pieces { total += p.length.to_u64() }
@@ -59,7 +68,7 @@ pub fn verify_disc(label: str, mount: str, pieces: [PieceRow]) -> Vec<str> needs
         let path = std.path.join(mount, p.disc_path)
         let m = meter
         let read = try {
-            let (sha, b3) = all { sha256_metered("verify $label", path, m)?, blake3_file(path)? }
+            let (sha, b3) = all { sha256_metered(label, path, m)?, blake3_file(path)? }
             (sha, b3)
         }
         meter.done = m.done + p.length.to_u64()
@@ -80,7 +89,7 @@ pub fn verify_disc(label: str, mount: str, pieces: [PieceRow]) -> Vec<str> needs
             },
         }
     }
-    let fin = Progress { label: "verify $label", total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
+    let fin = Progress { label: label.clone(), total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
     fin.finish(if problems.is_empty() { "all ${pieces.len()} files match the catalog" } else { "${problems.len()} PROBLEMS" })
     problems
 }
@@ -105,8 +114,27 @@ pub struct BurnReport {
 
 /// Plans, builds, burns and verifies discs until the queue is empty. Every step is recorded
 /// before the next one starts, so running it again after a crash continues where it stopped.
+/// Only one burn loop runs per spoon home at a time.
 pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+    let lock = take_lock(h, "burn")?
+    defer std.sys.Fs.Lock.release(move lock)
+    burn_locked(h, o)?
+}
+
+/// Holds `<home>/.<role>.lock` so a second spoon doing the same job stops instead of racing.
+pub fn take_lock(h: Home, role: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    std.sys.Fs.make_dir_all(h.root)?
+    let got = std.sys.Fs.try_lock_path(std.path.join(h.root, role))?
+    match move got {
+        .Some(l) => l,
+        .None => fail Stop { reason: "another spoon is already running $role in ${h.root}; let it finish, or stop it first" },
+    }
+}
+
+priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let report = BurnReport { verified: [], coasters: [], drives_done: [] }
+    for label in close_done_drives()? { drive_done(h, label, mut report)? }
+    let unplanned: u64 = 0
     loop {
         let .Some(d) = next_disc()? else {
             let planned = plan_discs(o.capacity, catalog_reserve(h), o.finish)?
@@ -114,15 +142,11 @@ pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqli
             say_err("planned $planned disc(s)")
             continue
         }
-        if d.state == "burning" {
-            // A burn that was cut off leaves a disc that cannot be trusted or reused.
-            coaster(d.id, "the run stopped while this disc was burning")?
-            report.coasters.push(d.label.clone())
-            Operator.notify("spoon", "${d.label} was interrupted while burning; its files go back in the queue. Set that disc aside.")
-            continue
-        }
         if d.state == "planned" {
-            let _ = build_disc(h, d)?
+            if build_disc(h, d)? is .None {
+                unplanned += 1
+                if unplanned > 3 { fail Stop { reason: "${d.label} keeps coming out bigger than the disc; try a smaller --disc-gb budget or report this" } }
+            }
             continue
         }
         if d.state == "built" {
@@ -140,32 +164,63 @@ pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqli
             mark_burned(d.id, media)?
             continue
         }
-        // Burned: read it back.
-        let m = mount_for_check(d)?
-        let problems = verify_disc(d.label, m.mount_point, pieces_of(d.id)?)
+        // Burned, or burning when a run stopped: read it back.
+        let m = if d.state == "burning" {
+            // The burn may have finished after spoon stopped (it keeps going without spoon), or
+            // it was cut off. Check the disc before giving up on it.
+            Operator.wait_for("${d.label} was burning when spoon last stopped. If the drive is still busy, wait until it is quiet, then continue so spoon can check that disc.")?
+            let tried = try Burner.mount_disc(d.label)
+            match move tried {
+                .Ok(m) => m,
+                .Err(e) => {
+                    coaster(d.id, "the run stopped while this disc was burning, and it does not mount (${e.detail})")?
+                    report.coasters.push(d.label.clone())
+                    Operator.notify("spoon", "${d.label} was interrupted while burning; its files go back in the queue. Set that disc aside.")
+                    continue
+                },
+            }
+        } else {
+            mount_for_check(d)?
+        }
+        let problems = verify_disc("verify ${d.label}", m.mount_point, pieces_of(d.id)?, disc_meta(d.id)?)
         let ejected = try Burner.eject(m)
         if ejected is .Err(e) { say_err("could not eject ${d.label}: ${e.detail}") }
         if problems.is_empty() {
             let s = settle(d.id)?
             for f in s.stage_files { let _ = try std.sys.Fs.remove(f) }
-            for label in s.drives_done {
-                let dir = std.path.join(h.staging(), label)
-                let _ = try std.sys.Fs.remove_tree(dir)
-                say_err("$label is fully archived on verified discs; its staging copy is deleted")
-                report.drives_done.push(label.clone())
-            }
-            let _ = try std.sys.Fs.remove(d.image_path)
+            for label in s.drives_done { drive_done(h, label, mut report)? }
+            remove_image(d.image_path)
             report.verified.push(d.label.clone())
             Operator.notify("spoon", "${d.label} is burned and verified. Label it and set it aside.")
         } else {
             for p in problems { say_err("  ${d.label}: $p") }
             coaster(d.id, "verify failed: ${problems.len()} problems, first: ${problems[0]}")?
-            let _ = try std.sys.Fs.remove(d.image_path)
+            remove_image(d.image_path)
             report.coasters.push(d.label.clone())
             Operator.notify("spoon: verify failed", "${d.label} did not read back correctly. Set it aside; its files go back in the queue.")
         }
     }
     report
+}
+
+/// Deletes a disc's image and the burn log a stopped run may have left beside it.
+priv fn remove_image(image: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(image)
+    let _ = try std.sys.Fs.remove("$image.burn.log")
+}
+
+/// A drive whose copied files are all on verified discs: its staging copy goes, and the person
+/// hears exactly what that covers.
+priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    let dir = std.path.join(h.staging(), label)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let problems = match find_drive(label)? { .Some(d) => problem_count(d.id)?, .None => 0 }
+    if problems == 0 {
+        say_err("$label: every file spoon copied is on a verified disc; its staging copy is deleted. Each file is on one disc only, so keep the drive until you have a second copy.")
+    } else {
+        say_err("$label: every file spoon could copy is on a verified disc, but $problems files or folders could not be read (see `spoon status`). Its staging copy is deleted.")
+    }
+    report.drives_done.push(label.clone())
 }
 
 /// The catalog copy each disc carries needs room; its current size is a safe estimate.
@@ -196,7 +251,7 @@ priv fn mount_for_check(d: DiscRow) -> Mounted needs { Burner, Operator } fails 
         let m = try Burner.mount_disc(d.label)
         match move m {
             .Ok(mounted) => return mounted,
-            .Err(e) => Operator.wait_for("Spoon needs to read ${d.label} back to check it (${e.detail}). Put that disc in the drive.")?,
+            .Err(e) => Operator.wait_for("Spoon needs to read ${d.label} back to check it (${e.detail}). Put that disc in the drive. If it will not mount at all, stop and run `spoon coaster ${d.label}` to burn its files again.")?,
         }
     }
 }

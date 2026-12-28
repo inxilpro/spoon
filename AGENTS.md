@@ -8,11 +8,16 @@ Layout (all `namespace spoon`):
 - `main.blood`: the CLI (`Cmd`) and error reporting.
 - `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
+  bsqlite caps one query's result at 128 MiB, so read big tables in pages (`PAGE_ROWS`).
 - `pack.blood`: placing contents on discs and splitting files bigger than a disc. Pure; tested directly.
-- `discs.blood`: disc and piece records: planning, settling a verified disc, coasters.
+- `discs.blood`: disc and piece records: planning, settling a verified disc, coasters. A split
+  file keeps its first cut: parts waiting for a disc sit in `requeued`, and a file is verified
+  only when verified pieces cover every byte.
 - `image.blood`: laying out a disc folder (hard links, parts, INVENTORY.tsv, README.txt, catalog copy).
 - `burner.blood`: the `Burner` service with `Live` (drutil/hdiutil), `Fake` (real images, no drive)
   and `Sim` (any file system, injected failures) layers.
+- `filemeta.blood`: the `FileMeta` service (creation time, extended attributes) over `lstat` and
+  `listxattr`/`getxattr`; `main` provides the C services, tests use `FileMeta.None`.
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
 - `tools.blood`: parsers for drutil, hdiutil and df output, tested against captured output.
 - `sim_tests.blood`: whole runs in memory with injected failures.
