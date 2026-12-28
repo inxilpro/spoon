@@ -9,6 +9,10 @@
 #     and stapled DMG, and as a zip that Sparkle serves through a signed appcast.xml.
 # All go to the GitHub Release for the tag.
 #
+# A second job builds spoon-agent, the companion for a Linux machine, on Debian, and a third
+# attaches it and scripts/install-companion.sh to the release once the Mac job has made it. The
+# Mac job does not wait for them, so a failed Linux build never holds back a Mac update.
+#
 # Required repository secrets (see Documentation/RELEASING.md):
 #   MACOS_CERTIFICATE_P12       base64-encoded Developer ID Application .p12
 #   MACOS_CERTIFICATE_PASSWORD  password protecting the .p12
@@ -58,6 +62,11 @@ jobs:
           fi
           if ! grep -q "version: \"$VERSION\"" src/main.blood; then
             echo "::error::Tag is $VERSION but the @cli.Command version in src/main.blood differs"
+            exit 1
+          fi
+          # The app shows a command that downloads this version's companion.
+          if ! grep -q "AGENT_VERSION: str = \"$VERSION\"" src/agent.blood; then
+            echo "::error::Tag is $VERSION but AGENT_VERSION in src/agent.blood differs"
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -273,3 +282,65 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
           security list-keychains -d user -s login.keychain-db
           rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+
+  agent:
+    name: Build spoon-agent for Linux
+    runs-on: ubuntu-latest
+    # Debian 13's glibc is newer than the agent needs: it asks for GLIBC_2.34 at most, so it
+    # also runs on Debian 12 and Ubuntu 22.04.
+    container: debian:13
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl git clang lld
+
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Check versions
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          grep -q "AGENT_VERSION: str = \"$VERSION\"" src/agent.blood
+          grep -q "^VERSION=\"$VERSION\"" scripts/install-companion.sh
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        run: |
+          BLOOD_VERSION=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test spoon-agent
+        run: |
+          blood pkg fetch
+          blood test src/agent.blood src/wire.blood src/companion.blood
+          mkdir -p out
+          blood build spoon.agent.main --release -o out/spoon-agent-linux-x86_64
+          out/spoon-agent-linux-x86_64 --version 2>&1 | grep -q "$VERSION"
+          cp scripts/install-companion.sh out/
+          (cd out && sha256sum spoon-agent-linux-x86_64 > spoon-agent-linux-x86_64.sha256)
+          cat out/spoon-agent-linux-x86_64.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spoon-agent
+          path: out/
+
+  attach-agent:
+    name: Attach spoon-agent to the release
+    needs: [release, agent]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: spoon-agent
+          path: out
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+            out/spoon-agent-linux-x86_64 out/spoon-agent-linux-x86_64.sha256 out/install-companion.sh

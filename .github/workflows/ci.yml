@@ -67,3 +67,32 @@ jobs:
           build/spoon restore CI-001 . --to "$RUNNER_TEMP/restored" </dev/null
           diff -r "$SRC/Photos" "$RUNNER_TEMP/restored/Spoon Restore/Photos"
           cmp "$SRC/Video/tape.dv" "$RUNNER_TEMP/restored/Spoon Restore/Video/tape.dv"
+
+  agent:
+    name: Build spoon-agent for Linux
+    runs-on: ubuntu-latest
+    container: debian:13
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl git clang lld
+
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Blood
+        run: |
+          BLOOD_VERSION=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test spoon-agent
+        run: |
+          blood pkg fetch
+          blood test src/agent.blood src/wire.blood src/companion.blood
+          blood build spoon.agent.main --release -o spoon-agent
+          ./spoon-agent --version
+          sh -n scripts/install-companion.sh
+
