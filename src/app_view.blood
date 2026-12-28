@@ -166,8 +166,9 @@ priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
     for u in a.ov.waiting {
         v.col("unread-${u.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
             v.text("t", "${u.label} has ${count(u.problems, "unreadable item")}", lk.big)
-            v.text("b", "Its other files are copied, but ${u.label} is not archived until you decide. Plug ${u.source} in and archive it again to retry them, or archive it without them. The Catalog tab lists them under the drive in red.", lk.body)
+            v.text("b", "Its other files are copied, but ${u.label} is not archived until you decide. Plug ${u.source} in and archive it again to retry them, or archive it without them.", lk.body)
             v.row("r", ui.Box { gap: 10.0 }) { mut v =>
+                ui.kit.button(mut v, "show", "Show what could not be read", secondary(false), .Dark, Msg.ShowUnread(u.id))
                 ui.kit.button(mut v, "accept", "Archive ${u.label} without them", secondary(busy), .Dark, Msg.Accept(u.label.clone()))
             }
         }
@@ -283,6 +284,9 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                         v.text("l", d.label, lk.body)
                         v.text("s", "${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())} · from ${d.source} · ${drive_state_text(d.state)}", lk.muted)
+                        for u in a.ov.unread {
+                            if u.drive_id == d.id { v.text("u", "${count(u.n, "item")} could not be read", lk.bad) }
+                        }
                     }
                 }
                 v.on_click(Msg.OpenDrive(d.id))
@@ -306,6 +310,25 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
     }
     let l = a.listing
+    if !l.unread.is_empty() {
+        // Everything the drive could not read, wherever it is, so it is never hunted for.
+        v.col("unread", ui.Box { gap: 2.0, style: lk.warn }) { mut v =>
+            v.text("h", "${a.drive_label}: ${count(l.unread.len().to_i64(), "item")} could not be read", lk.heading)
+            for s in l.unread {
+                v.row("u-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                    v.text("n", s.path, lk.body)
+                    v.space()
+                    v.text("s", s.reason, lk.bad)
+                }
+                v.on_click(Msg.Goto(parent_prefix(s.path)))
+            }
+        }
+    }
+    if l.ignored > 0 {
+        v.row("ignored", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            ui.kit.switch_compact(mut v, "show-ignored", "Show ${count(l.ignored, "ignored item")} (skip rules, links, empty folders)", a.show_ignored, Msg.ShowIgnored, .Dark)
+        }
+    }
     v.col("list", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
         if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() { v.text("none", "This folder is empty.", lk.muted) }
         for f in l.folders {
@@ -324,10 +347,16 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             }
         }
         for s in l.skipped {
+            let bad = unread_kind(s.kind)
             v.row("k-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                v.text("n", s.path, lk.muted)
+                // HFS+ hides its bookkeeping behind NUL characters, which macOS shows as ␀.
+                v.text("n", s.path.replace("\u{0}", "").replace("\u{2400}", ""), if bad { lk.body } else { lk.muted })
                 v.space()
-                v.text("s", "not copied: ${s.reason} · ${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.bad)
+                if bad {
+                    v.text("s", s.reason, lk.bad)
+                } else {
+                    v.text("s", "left out: ${s.reason} · ${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.muted)
+                }
             }
         }
         if l.folders.len().to_i64() >= LIST_MAX || l.files.len().to_i64() >= LIST_MAX {
@@ -372,6 +401,8 @@ test "counts and times read naturally" {
     assert count(999, "file") == "999 files"
     assert count(12345, "file") == "12,345 files"
     assert short_time("2026-12-28T03:14:07.985641Z") == "2026-12-28 03:14"
+    assert parent_prefix("Photos/2019/a.jpg") == "Photos/2019/"
+    assert parent_prefix("a.jpg") == ""
 }
 
 test "a progress line splits into label, fraction and detail" {

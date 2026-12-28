@@ -41,6 +41,9 @@ pub struct App {
     pub drive_label: str = ""
     pub folder: str = ""
     pub listing: Listing = Listing {}
+    /// List what skip rules and notes left out (links, empty folders, caches), not only what
+    /// could not be read.
+    pub show_ignored: bool = false
 }
 
 /// A volume mounted under /Volumes, and what the catalog knows about it.
@@ -73,7 +76,12 @@ pub enum Msg {
     QuitNow,
     Query(str),
     OpenDrive(i64),
+    /// The Catalog tab at a drive, from the Archive tab's note about unreadable items.
+    ShowUnread(i64),
     Into(str),
+    /// A folder of the open drive by its prefix, such as `Photos/2019/`.
+    Goto(str),
+    ShowIgnored,
     /// Back to the folder `n` levels deep (0: the drive's root; -1: the list of drives).
     Crumb(i64),
     Reveal(str),
@@ -154,10 +162,18 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.query = q
             a.search()
         },
-        .OpenDrive(id) => {
-            a.drive_id = id
-            a.folder = ""
-            for d in a.ov.drives { if d.id == id { a.drive_label = d.label.clone() } }
+        .OpenDrive(id) => a.open_drive(id),
+        .ShowUnread(id) => {
+            a.tab = 1
+            a.query = ""
+            a.open_drive(id)
+        },
+        .Goto(prefix) => {
+            a.folder = prefix
+            a.relist()
+        },
+        .ShowIgnored => {
+            a.show_ignored = !a.show_ignored
             a.relist()
         },
         .Into(name) => {
@@ -186,6 +202,19 @@ pub fn folder_prefix(prefix: str, depth: u64) -> str {
         n += 1
     }
     out
+}
+
+/// The folder prefix that holds `path`: `Photos/2019/` for `Photos/2019/a.jpg`, empty at the root.
+pub fn parent_prefix(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            let p: str = path[..i + 1]
+            return p.clone()
+        }
+    }
+    ""
 }
 
 priv fn answer(board: std.sync.Shared<std.sync.Mutex<Board>>, a: Answer) {
@@ -237,9 +266,10 @@ priv fn current_step(line: str, log: [str]) -> str {
 pub fn App.reload(mut a: App) needs { sql.Db, std.sys.Env, std.sys.Fs } {
     let id = a.drive_id
     let folder = a.folder.clone()
+    let ignored = a.show_ignored
     let r = try {
         let ov = overview()?
-        let listing = if id != 0 { list_folder(id, folder)? } else { Listing {} }
+        let listing = if id != 0 { list_folder(id, folder, ignored)? } else { Listing {} }
         (ov, listing)
     }
     match move r {
@@ -256,10 +286,17 @@ pub fn App.reload(mut a: App) needs { sql.Db, std.sys.Env, std.sys.Fs } {
     }
 }
 
+priv fn App.open_drive(mut a: App, id: i64) needs { sql.Db } {
+    a.drive_id = id
+    a.folder = ""
+    for d in a.ov.drives { if d.id == id { a.drive_label = d.label.clone() } }
+    a.relist()
+}
+
 /// Reads only the folder being browsed.
 priv fn App.relist(mut a: App) needs { sql.Db } {
     if a.drive_id == 0 { return }
-    let r = try list_folder(a.drive_id, a.folder)
+    let r = try list_folder(a.drive_id, a.folder, a.show_ignored)
     match move r {
         .Ok(l) => a.listing = l,
         .Err(e) => a.problem = "Cannot read the catalog: $e",

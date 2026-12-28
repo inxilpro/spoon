@@ -12,11 +12,20 @@ pub struct Overview {
     pub disc_budget: u64 = 0
     /// Drives whose copy finished but left files it could not read.
     pub waiting: Vec<Unread> = []
+    /// How many items each drive could not read, for drives with any.
+    pub unread: Vec<DriveUnread> = []
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct DriveUnread {
+    pub drive_id: i64,
+    pub n: i64,
 }
 
 /// A drive waiting on files spoon could not read: retry, or archive it without them.
 @derive(sql.Row, Eq, Show)
 pub struct Unread {
+    pub id: i64,
     pub label: str,
     pub source: str,
     pub problems: i64,
@@ -51,6 +60,7 @@ pub struct FileRow {
 @derive(sql.Row, Eq, Show)
 pub struct SkippedRow {
     pub path: str,
+    pub kind: str,
     pub reason: str,
     pub files: i64,
     pub bytes: i64,
@@ -60,8 +70,16 @@ pub struct SkippedRow {
 pub struct Listing {
     pub folders: Vec<FolderRow> = []
     pub files: Vec<FileRow> = []
+    /// What was left out of this folder: only what could not be read, unless ignored items show.
     pub skipped: Vec<SkippedRow> = []
+    /// Everything on the drive that could not be read, wherever it is.
+    pub unread: Vec<SkippedRow> = []
+    /// How many items the drive's skip rules and notes left out (links, empty folders, caches).
+    pub ignored: i64 = 0
 }
+
+/// Skipped kinds that mean the drive had something spoon could not read.
+pub fn unread_kind(kind: str) -> bool { kind == "failed" || kind == "unreadable" }
 
 /// The most rows a listing shows of each kind.
 pub const LIST_MAX: i64 = 2000
@@ -71,12 +89,13 @@ pub fn overview() -> Overview needs { sql.Db } fails { sql.Error } {
     let discs = sql"SELECT label, state, used, COALESCE(verified_at, burned_at, created_at) AS at, note FROM discs ORDER BY id DESC".query_as<DiscInfo>()?
     let pending = match next_disc()? { .Some(d) => d.label, .None => "" }
     let waiting = sql"""
-SELECT d.label AS label, d.source AS source, count(*) AS problems
+SELECT d.id AS id, d.label AS label, d.source AS source, count(*) AS problems
 FROM drives d JOIN skipped s ON s.drive_id = d.id
 WHERE d.state = 'ingesting' AND d.pass_done = 1 AND s.kind IN ('failed', 'unreadable')
 GROUP BY d.id ORDER BY d.label
 """.query_as<Unread>()?
-    Overview { totals: totals()?, drives, discs, pending, waiting }
+    let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable') GROUP BY drive_id".query_as<DriveUnread>()?
+    Overview { totals: totals()?, drives, discs, pending, waiting, unread }
 }
 
 /// The paths under `prefix` sort between these two strings.
@@ -99,8 +118,10 @@ priv fn char_len(s: str) -> i64 {
 
 /// The files query picks the folder's files through the (drive_id, path) index first and joins
 /// only those; joining first makes the engine scan every content row.
-pub fn list_folder(drive_id: i64, prefix: str) -> Listing needs { sql.Db } fails { sql.Error } {
+/// With `ignored` false, the items skip rules and notes left out are counted but not listed.
+pub fn list_folder(drive_id: i64, prefix: str, ignored: bool) -> Listing needs { sql.Db } fails { sql.Error } {
     let (lo, hi) = prefix_range(prefix)
+    let all: i64 = if ignored { 1 } else { 0 }
     let from = char_len(prefix) + 1
     let max = LIST_MAX
     let folders = sql"""
@@ -123,11 +144,17 @@ LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
 GROUP BY f.id ORDER BY f.path
 """.query_as<FileRow>()?
     let skipped = sql"""
-SELECT path, reason, files, bytes FROM skipped
+SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
+  AND (kind IN ('failed', 'unreadable') OR $all = 1)
 ORDER BY path LIMIT $max
 """.query_as<SkippedRow>()?
-    Listing { folders, files, skipped }
+    let unread = sql"""
+SELECT path, kind, reason, files, bytes FROM skipped
+WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable') ORDER BY path LIMIT $max
+""".query_as<SkippedRow>()?
+    let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable')".scalar<i64>()?
+    Listing { folders, files, skipped, unread, ignored }
 }
 
 /// Where a file's bytes are, in words.
@@ -157,7 +184,7 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
         assert ov.waiting[0].label == "HDD-001"
         assert ov.waiting[0].problems == 1
 
-        let root = list_folder(d.id, "")?
+        let root = list_folder(d.id, "", false)?
         assert root.files.len() == 1
         assert root.files[0].name == "top.txt"
         assert root.files[0].state == "queued"
@@ -169,7 +196,7 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
         assert root.folders[2].name == "Zoë"
         assert root.folders[2].files == 2
 
-        let photos = list_folder(d.id, "Photos/")?
+        let photos = list_folder(d.id, "Photos/", true)?
         assert photos.files.len() == 2
         assert photos.files[1].name == "b.jpg"
         assert photos.folders.len() == 1
@@ -177,9 +204,22 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
         assert photos.skipped.len() == 2
         assert photos.skipped[0].path == "Photos/.Trashes"
         assert photos.skipped[1].path == "Photos/bad.jpg"
+        // Ignored items are hidden by default; what could not be read always shows, and the
+        // drive's root lists it too.
+        let quiet = list_folder(d.id, "Photos/", false)?
+        assert quiet.skipped.len() == 1
+        assert quiet.skipped[0].path == "Photos/bad.jpg"
+        assert quiet.ignored == 1
+        let top = list_folder(d.id, "", false)?
+        assert top.skipped.len() == 0
+        assert top.unread.len() == 1
+        assert top.unread[0].path == "Photos/bad.jpg"
+        assert ov.unread.len() == 1
+        assert ov.unread[0].drive_id == d.id
+        assert ov.unread[0].n == 1
 
         // Character positions, not bytes, after a non-ASCII folder name.
-        let zoe = list_folder(d.id, "Zoë/")?
+        let zoe = list_folder(d.id, "Zoë/", false)?
         assert zoe.files.len() == 1
         assert zoe.files[0].name == "é.txt"
         assert zoe.folders[0].name == "sub"
