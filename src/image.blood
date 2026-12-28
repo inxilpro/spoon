@@ -234,7 +234,7 @@ priv fn write_part(label: str, stage: str, dst: str, offset: u64, length: u64, m
 /// - control characters (as in `Icon\r`, a custom folder icon) and `:` (which Finder shows as
 ///   `/`) become `%` and two hex digits;
 /// - names it drops anywhere, ignoring case (`.DS_Store`, `.fseventsd`, `.Spotlight-V100`,
-///   `Network Trash Folder`), get their first character written the same way;
+///   `.Trash`, `Network Trash Folder`), get their first character written the same way;
 /// - a name too long for UDF is cut and ends in `~` and 8 hex digits of its SHA-256, plus its
 ///   extension. UDF holds 127 UTF-16 units once a name has anything but ASCII, counted after
 ///   macOS decomposes accents (`é` is two), so a name is measured by the most each character
@@ -250,7 +250,7 @@ pub fn disc_safe(path: str) -> str {
     out
 }
 
-priv const DROPPED_NAMES: str = "/.ds_store/.fseventsd/.spotlight-v100/network trash folder/"
+priv const DROPPED_NAMES: str = "/.ds_store/.fseventsd/.spotlight-v100/.trash/network trash folder/"
 /// Room left for a split file's `.part001` and a re-cut part's letter.
 priv const ASCII_NAME_MAX: u64 = 240
 priv const UDF_UNITS_MAX: u64 = 118
@@ -331,6 +331,9 @@ test "names hdiutil would drop or change get disc-safe names" {
     assert disc_safe("HDD-001/.DS_Store") == "HDD-001/%2EDS_Store"
     assert disc_safe("HDD-001/Docs/.ds_store") == "HDD-001/Docs/%2Eds_store"
     assert disc_safe("HDD-001/x/Network Trash Folder/a") == "HDD-001/x/%4Eetwork Trash Folder/a"
+    // Every Mac home folder has a .Trash; the .Trashes at a volume's root is kept as it is.
+    assert disc_safe("HDD-001/Users/ann/.Trash/old.doc") == "HDD-001/Users/ann/%2ETrash/old.doc"
+    assert disc_safe("HDD-001/.Trashes/501/old.doc") == "HDD-001/.Trashes/501/old.doc"
     assert disc_safe("HDD-001/App/Icon\r") == "HDD-001/App/Icon%0D"
     assert disc_safe("HDD-001/Modem Scripts/GV flex:V.90.ccl/Info.plist") == "HDD-001/Modem Scripts/GV flex%3AV.90.ccl/Info.plist"
     // Names that only look similar are left alone.
