@@ -246,7 +246,23 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
     let found = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
     let result = if found is .Some(_) { Recorded.Duplicate } else { Recorded.New }
     let content_id = match found {
-        .Some(r) => r.id,
+        .Some(r) => {
+            let cid = r.id
+            // Bytes the archive lost (their staged copy went bad before a burn) are rescued by
+            // a good copy from this drive: it is queued again, and the drives that held the
+            // lost copy wait for it instead of counting it as settled.
+            if sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? == "lost" {
+                let _ = sql"UPDATE contents SET stage_path = $stage_path, disc_path = $disc_path, state = 'queued' WHERE id = $cid".exec()?
+                for f in sql"SELECT drive_id, path, size FROM files WHERE content_id = $cid".query_as<FileOf>()? {
+                    let did = f.drive_id
+                    let p = f.path.clone()
+                    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND reason LIKE 'not archived:%'".exec()?
+                    let _ = sql"UPDATE drives SET state = 'staged', done_at = NULL WHERE id = $did AND state = 'backed_up'".exec()?
+                }
+                result = Recorded.New
+            }
+            cid
+        },
         .None => {
             let b3 = d.blake3.clone()
             let n = size.to_i64()
