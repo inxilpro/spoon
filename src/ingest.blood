@@ -351,6 +351,12 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     let meter = Progress.start("scan $label", expect, false)
     let sc = scan(source, rules, mut meter)
     meter.finish("looked at ${meter.done} files and folders")
+    // An empty folder in /Volumes is often a mount point left by a drive that was unplugged
+    // without ejecting. A drive with no files must never be recorded as archived.
+    if sc.files.is_empty() && known_files(drive.id)?.is_empty() {
+        forget_drive(drive.id)?
+        fail Stop { reason: "found no files to copy on $source. If the drive is plugged in, check that it is mounted; an empty folder there is often left by a drive that was unplugged without ejecting. Nothing was recorded for $label." }
+    }
     let skipped_bytes: u64 = 0
     for s in sc.skipped { skipped_bytes += s.bytes }
     say_err("$label: ${sc.files.len()} files, ${fmt_bytes(sc.bytes)} to copy; ${sc.skipped.len()} items left out or noted (${fmt_bytes(skipped_bytes)})")

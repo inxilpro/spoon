@@ -174,10 +174,11 @@ priv fn write_disc(pieces: [Placed], capacity: u64) needs { sql.Db, std.sys.Cloc
     let used: u64 = 0
     for p in pieces { used += cost(p.length) }
     let u = used.to_i64()
-    let row = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES('', 'planned', $cap, $u, $at) RETURNING id".returning_one<IdOnly>()?
+    // Numbered after the highest disc so far; a spoiled blank (`DISC-0007 blank 1`) takes no number.
+    let last = sql"SELECT COALESCE(MAX(CAST(substr(label, 6) AS INTEGER)), 0) FROM discs WHERE label LIKE 'DISC-%' AND label NOT LIKE '% %'".scalar<i64>()?
+    let label = disc_label(last + 1)
+    let row = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES($label, 'planned', $cap, $u, $at) RETURNING id".returning_one<IdOnly>()?
     let id = row.id
-    let label = disc_label(id)
-    let _ = sql"UPDATE discs SET label = $label WHERE id = $id".exec()?
     for p in pieces {
         let cid = p.content_id
         let part = p.part.to_i64()
@@ -237,11 +238,29 @@ pub fn set_disc_state(id: i64, state: str) needs { sql.Db, std.sys.Clock } fails
     log_event("disc", "$label $state")?
 }
 
-pub fn set_image(id: i64, path: str, bytes: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn set_image(id: i64, path: str, bytes: u64, sha256: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let b = bytes.to_i64()
-    let _ = sql"UPDATE discs SET image_path = $path, image_bytes = $b, state = 'built' WHERE id = $id".exec()?
+    let _ = sql"UPDATE discs SET image_path = $path, image_bytes = $b, image_sha256 = $sha256, state = 'built' WHERE id = $id".exec()?
     let label = get_disc(id)?.label
     log_event("disc", "$label built, ${fmt_bytes(bytes)}")?
+}
+
+/// Records how big the disc's catalog copy was before and after gzip.
+pub fn set_catalog_sizes(id: i64, raw: u64, gz: u64) needs { sql.Db } fails { sql.Error } {
+    let r = raw.to_i64()
+    let g = gz.to_i64()
+    let _ = sql"UPDATE discs SET catalog_raw = $r, catalog_gz = $g WHERE id = $id".exec()?
+}
+
+/// Room each disc keeps for its gzipped catalog copy, given the catalog is `raw` bytes now:
+/// the last copy's compression ratio applied to today's size, plus a quarter and 16 MiB in
+/// case the catalog grows before the disc is built. Before any copy is made, the whole size.
+pub fn catalog_room(raw: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let last = sql"SELECT catalog_raw AS offset, catalog_gz AS length FROM discs WHERE catalog_gz > 0 ORDER BY id DESC LIMIT 1".query_opt<Range>()?
+    let .Some(r) = last else { return raw }
+    if r.offset <= 0 { return raw }
+    let est = raw / r.offset.to_u64() * r.length.to_u64() + raw % r.offset.to_u64() * r.length.to_u64() / r.offset.to_u64()
+    std.num.min(raw, est + est / 4 + 16_777_216)
 }
 
 /// Names and SHA-256 hashes of the disc's own files (README, inventory, catalog copy), one
@@ -500,14 +519,66 @@ pub fn lose_piece(disc_id: i64, p: PieceRow, why: str) needs { sql.Db, std.sys.C
 }
 
 /// Marks a disc the person says is unusable (it will not mount, or it was lost) as a coaster.
-pub fn mark_coaster(label: str, note: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
+/// Returns whether its image is kept for a new blank (see `spoil_blank`).
+pub fn mark_coaster(label: str, note: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Stop } {
     let .Some(d) = sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE label = $label".query_opt<DiscRow>()? else {
         fail Stop { reason: "no disc is labelled $label" }
     }
     if d.state == "coaster" { fail Stop { reason: "$label is already a coaster" } }
     if d.state == "planned" || d.state == "built" { fail Stop { reason: "$label is not burned yet" } }
     if d.state == "verified" { fail Stop { reason: "$label was verified and its staged files are deleted; it cannot be burned again" } }
-    coaster(d.id, note)?
+    spoil_blank(d, note)?
+}
+
+/// How many blanks one image is burned to before spoon builds the disc afresh.
+pub const BLANKS_PER_IMAGE: i64 = 3
+
+/// A blank that failed to burn or read back is a coaster, but its image was checked file by
+/// file before the burn, so the same image goes on the next blank. The spoiled blank is
+/// recorded as a coaster of its own (`DISC-0007 blank 1`) and the disc goes back to `built`.
+/// When the image is gone, or this image has spoiled `BLANKS_PER_IMAGE` blanks, the disc is a
+/// coaster, its image is deleted and its files go back in the queue. Returns whether the image
+/// is kept.
+pub fn spoil_blank(d: DiscRow, note: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let did = d.id
+    let attempts = sql"SELECT attempts FROM discs WHERE id = $did".scalar<i64>()? + 1
+    let intact = !d.image_path.is_empty() && match try std.sys.Fs.stat(d.image_path) { .Ok(st) => st.kind == std.sys.FileKind.Dir || st.len == d.image_bytes.to_u64(), .Err(_) => false }
+    if !intact || attempts >= BLANKS_PER_IMAGE {
+        coaster(did, note)?
+        remove_image(d.image_path)
+        let _ = sql"UPDATE discs SET image_path = '' WHERE id = $did".exec()?
+        return false
+    }
+    let at = now_text()
+    let cap = d.capacity
+    let blank = "${d.label} blank $attempts"
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            let _ = sql"INSERT INTO discs(label, state, capacity, used, created_at, note) VALUES($blank, 'coaster', $cap, 0, $at, $note)".exec()?
+            let _ = sql"UPDATE discs SET state = 'built', attempts = $attempts, media_id = '', burned_at = NULL WHERE id = $did".exec()?
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    log_event("disc", "$blank coaster: $note; ${d.label} keeps its image for the next blank")?
+    true
+}
+
+/// The SHA-256 of a built disc's image, or empty for an image built before spoon kept it.
+pub fn image_sha(disc_id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT image_sha256 FROM discs WHERE id = $disc_id".scalar<str>()?
+}
+
+/// Images that earlier versions left behind for coasters; their paths are cleared.
+pub fn coaster_images() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in sql"SELECT id, image_path AS label FROM discs WHERE state = 'coaster' AND image_path <> ''".query_as<LabelRow>()? { out.push(r.label.clone()) }
+    let _ = sql"UPDATE discs SET image_path = '' WHERE state = 'coaster'".exec()?
+    out
 }
 
 /// Every place a content came from, for the disc's inventory.

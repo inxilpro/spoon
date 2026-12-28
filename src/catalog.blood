@@ -115,10 +115,21 @@ CREATE TABLE requeued(
 )
 """
 
+/// Per disc: the image's SHA-256 (for reading a burned disc back in one pass), how many blanks
+/// it has been burned to, and the catalog copy's size before and after gzip (for reserving room
+/// on later discs). Per file: its inode, so other names of a hard-linked file are read once.
+pub const SCHEMA_V3: str = """
+ALTER TABLE discs ADD COLUMN image_sha256 TEXT NOT NULL DEFAULT '';
+ALTER TABLE discs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE discs ADD COLUMN catalog_raw INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE discs ADD COLUMN catalog_gz INTEGER NOT NULL DEFAULT 0
+"""
+
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 },
         sql.Migration { version: 2, name: "catalog_v2", up: SCHEMA_V2 },
+        sql.Migration { version: 3, name: "catalog_v3", up: SCHEMA_V3 },
     ]
 }
 
@@ -172,6 +183,13 @@ pub fn begin_drive(label: str, source: str, id: VolumeId, rules: str) -> DriveRo
     let _ = sql"INSERT INTO drives(label, source, model, capacity, volume_uuid, state, skip_rules, added_at) VALUES($label, $source, $model, $cap, $uuid, 'ingesting', $rules, $at)".exec()?
     log_event("drive", "began $label from $source")?
     find_drive(label)?.unwrap_or(DriveRow { id: 0, label: "", source: "", state: "", files: 0, bytes: 0, volume_uuid: "" })
+}
+
+/// Removes a drive that has no files recorded, as when its first pass found nothing to copy.
+pub fn forget_drive(drive_id: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM files WHERE drive_id = $drive_id".scalar<i64>()? > 0 { return }
+    let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id".exec()?
+    let _ = sql"DELETE FROM drives WHERE id = $drive_id".exec()?
 }
 
 pub fn no_volume_id() -> VolumeId { VolumeId { volume_uuid: "", model: "", capacity: 0 } }

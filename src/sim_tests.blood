@@ -56,7 +56,7 @@ test "a clean run burns one disc, verifies it, and frees the drive's staging cop
     }
 }
 
-test "a disc that reads back wrong becomes a coaster and its files go on the next disc" {
+test "a disc that reads back wrong is a coaster and its checked image goes on the next blank" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0001"])) } {
         migrate()?
         two_photos("/src")?
@@ -64,25 +64,42 @@ test "a disc that reads back wrong becomes a coaster and its files go on the nex
         let _ = ingest(h, "/src", "HDD-001")?
         let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
         assert r.coasters == ["DISC-0001"]
-        assert r.verified == ["DISC-0002"]
-        assert disc_states()? == "DISC-0001=coaster DISC-0002=verified"
+        assert r.verified == ["DISC-0001"]
+        assert disc_states()? == "DISC-0001=verified DISC-0001 blank 1=coaster"
         assert totals()?.verified == 2
+        assert totals()?.coasters == 1
         assert !std.sys.Fs.exists("/home/staging/HDD-001")?
+        assert !std.sys.Fs.exists("/home/images/DISC-0001.iso")?
         // Search never points at the coaster.
-        assert search("photos", 5)?[0].discs == "DISC-0002"
+        assert search("photos", 5)?[0].discs == "DISC-0001"
     }
 }
 
 test "a failed burn is a coaster and the run carries on" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0002"], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0001"], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
         let _ = ingest(h, "/src", "HDD-001")?
         let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
-        assert r.coasters == ["DISC-0001", "DISC-0002"]
-        assert r.verified == ["DISC-0003"]
+        assert r.coasters == ["DISC-0001", "DISC-0001"]
+        assert r.verified == ["DISC-0001"]
         assert totals()?.coasters == 2
+    }
+}
+
+test "after three spoiled blanks the disc is built again from its staged files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0001"], ["DISC-0001"])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.coasters == ["DISC-0001", "DISC-0001", "DISC-0001"]
+        assert r.verified == ["DISC-0002"]
+        assert disc_states()? == "DISC-0001=coaster DISC-0001 blank 1=coaster DISC-0001 blank 2=coaster DISC-0002=verified"
+        assert !std.sys.Fs.exists("/home/images/DISC-0001.iso")?
+        assert r.drives_done == ["HDD-001"]
     }
 }
 
@@ -130,7 +147,7 @@ test "stopping mid-run and running again picks up where it left off" {
         let _ = sql"UPDATE discs SET state = 'burning' WHERE label = 'DISC-0002'".exec()?
         let rest = burn_loop(h, BurnOptions { capacity: small_disc(1), finish: true, max_discs: 0 })?
         assert rest.coasters == ["DISC-0002"]
-        assert rest.verified == ["DISC-0003"]
+        assert rest.verified == ["DISC-0002"]
         assert rest.drives_done == ["HDD-001"]
     }
 }
@@ -139,7 +156,7 @@ test "stopping mid-run and running again picks up where it left off" {
 priv struct PartRow { part: i64, label: str, disc_path: str }
 
 test "after a coaster and catalog growth, a split file is verified only when every byte is on a verified disc" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002", "DISC-0002", "DISC-0002"])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(70_000, 0)
         for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
@@ -159,7 +176,7 @@ test "after a coaster and catalog growth, a split file is verified only when eve
         std.sys.Fs.write("/home/catalog.sqlite", grown)?
         // Disc 2 (part 1) reads back wrong: only that part goes back in the queue, cut as before.
         let rest = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 0 })?
-        assert rest.coasters == ["DISC-0002"]
+        assert rest.coasters == ["DISC-0002", "DISC-0002", "DISC-0002"]
         assert sql"SELECT count(*) FROM contents WHERE id = $cid AND state = 'verified'".scalar<i64>()? == 1
         assert rest.drives_done == ["HDD-002"]
         assert !std.sys.Fs.exists("/home/staging/HDD-002")?
@@ -347,7 +364,7 @@ test "links, empty folders and names that differ only by case are recorded, not 
 }
 
 test "a waiting part that outgrows the disc is cut again and the file still rejoins" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002", "DISC-0002", "DISC-0002"])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(70_000, 0)
         for i in 0..big.len() { big[i] = (i * 13 % 251).to_u8() }
@@ -364,7 +381,7 @@ test "a waiting part that outgrows the disc is cut again and the file still rejo
         let grown: Vec<u8> = Vec.filled(4096, 0)
         std.sys.Fs.write("/home/catalog.sqlite", grown)?
         let rest = burn_loop(h, BurnOptions { capacity: cap, finish: true, max_discs: 0 })?
-        assert rest.coasters == ["DISC-0002"]
+        assert rest.coasters == ["DISC-0002", "DISC-0002", "DISC-0002"]
         assert rest.drives_done == ["HDD-002"]
         let cid = sql"SELECT id FROM contents WHERE size = 70000".scalar<i64>()?
         assert sql"SELECT count(*) FROM pieces WHERE content_id = $cid AND disc_path LIKE '%.part00_a'".scalar<i64>()? >= 1

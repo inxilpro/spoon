@@ -114,9 +114,16 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 .None => capacity_for(disc_gb)?,
             }
             let o = BurnOptions { capacity, finish, max_discs }
+            // The fake burner marks files archived and deletes their staging copies, so it must
+            // never run on the catalog real discs are burned from.
+            let default_root = std.path.join(std.sys.Env.var("HOME") ?? ".", "Spoon")
+            if fake && std.path.normalize(h.root) == std.path.normalize(default_root) {
+                fail Stop { reason: "burn --fake would mark files in your real catalog (${h.root}) as archived on fake discs. For a trial, set SPOON_HOME to a separate folder (such as ~/SpoonTrial), or use Practice mode in Spoon.app." }
+            }
             std.sys.Fs.make_dir_all(h.images())?
             provide { sql.sqlite.Open(h.catalog(), .{}) } {
                 prepare_catalog()?
+                check_burner_fits_home(fake)?
                 let r = if fake {
                     provide { Burner.Fake(h.fake_discs()), Operator.Live } { burn_loop(h, o)? }
                 } else {
@@ -147,8 +154,11 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
             defer std.sys.Fs.Lock.release(move lock)
             provide { sql.sqlite.Open(h.catalog(), .{}) } {
                 prepare_catalog()?
-                mark_coaster(label, "marked unusable by hand")?
-                say("$label is a coaster; its files go back in the queue for the next burn.")?
+                if mark_coaster(label, "marked unusable by hand")? {
+                    say("$label is a coaster. Its checked image is kept: the next burn writes it to a new blank.")?
+                } else {
+                    say("$label is a coaster; its files go back in the queue for the next burn.")?
+                }
             }
         },
         .Status => {

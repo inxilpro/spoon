@@ -34,9 +34,12 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
             place_whole(p.stage_path, dst)?
             meter.done += p.length.to_u64()
         } else {
-            check_staged_whole(d.label, p)?
+            let want = check_staged_whole(d.label, p)?
             let (sha, m) = write_part("lay out ${d.label}", p.stage_path, dst, p.offset.to_u64(), p.length.to_u64(), meter)?
             meter = m
+            if sha != want {
+                fail Stop { reason: "${p.disc_path} changed while it was laid out for ${d.label}. Nothing was burned." }
+            }
             set_piece_sha(p.id, sha)?
         }
     }
@@ -45,7 +48,8 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     let catalog_copy = std.path.join(src, "catalog.sqlite.gz")
     write_inventory(inventory, d.label)?
     std.sys.write_text(readme_path, readme(d.label, pieces.len(), now_text()))?
-    copy_catalog(h, catalog_copy)?
+    let (raw, gz) = copy_catalog(h, catalog_copy)?
+    set_catalog_sizes(d.id, raw, gz)?
     let meta = ""
     for name in ["README.txt", "INVENTORY.tsv", "XATTRS.tsv", "catalog.sqlite.gz"] {
         let path = std.path.join(src, name)
@@ -85,7 +89,14 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
         }
         return build_disc(h, get_disc(d.id)?)?
     }
-    set_image(d.id, image, bytes)?
+    // A burned disc reads back as these exact bytes, so one front-to-back read of the disc
+    // can be checked against this hash instead of opening every file.
+    let now2 = std.sys.Clock.now()
+    // Without the hash (the simulated burner's image is a folder), the disc is read back file
+    // by file.
+    let hashed = try sha256_metered("hash image ${d.label}", image, CopyMeter { done: 0, total: bytes, started_ns: now2, drawn_ns: 0, moved_ns: now2 })
+    let isha = match move hashed { .Ok(r) => r.0, .Err(_) => "" }
+    set_image(d.id, image, bytes, isha)?
     .Some(bytes)
 }
 
@@ -132,19 +143,50 @@ priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, s
     false
 }
 
-/// Before a split file's first part goes into an image, hashes its whole staged copy against
-/// the catalog, since parts are checked only against hashes taken from that copy.
-priv fn check_staged_whole(label: str, p: PieceRow) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
-    let cid = p.content_id
-    if sql"SELECT stage_checked FROM contents WHERE id = $cid".scalar<i64>()? == 1 { return }
+/// Before each part of a split file goes into an image, hashes the file's whole staged copy
+/// against the catalog and, in the same read, the part's own range. A part is cut from the
+/// staged copy days after the copy was made, so every part is checked, not only the first;
+/// the caller refuses a part whose bytes differ from the range hashed here. Returns the part's
+/// SHA-256.
+priv fn check_staged_whole(label: str, p: PieceRow) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
     let now = std.sys.Clock.now()
     let size = p.content_size.to_u64()
     let m = CopyMeter { done: 0, total: size, started_ns: now, drawn_ns: 0, moved_ns: now }
-    let (sha, n, _) = sha256_metered("check staged ${p.disc_path}", p.stage_path, m)?
+    let (sha, n, part) = sha256_with_range("check staged ${p.disc_path}", p.stage_path, p.offset.to_u64(), p.length.to_u64(), m)?
     if n != size || sha != p.content_sha256 {
         fail Stop { reason: "the staged copy of ${p.stage_path} no longer matches the hash taken when it was copied. Nothing was burned for $label." }
     }
-    let _ = sql"UPDATE contents SET stage_checked = 1 WHERE id = $cid".exec()?
+    part
+}
+
+/// SHA-256 of a whole file and of the `length` bytes from `offset`, in one read; returns the
+/// file's hash, its length and the range's hash.
+priv fn sha256_with_range(label: str, path: str, offset: u64, length: u64, m: CopyMeter) -> (str, u64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = Progress {
+        label: label.clone(), total: m.total, done: m.done, unit_bytes: true,
+        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
+        tty: std.sys.Stdio.is_tty(2), detail: path.clone(),
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let whole = std.crypto.Sha256.new()
+    let part = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let at: u64 = 0
+    let end = offset + length
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0 { break }
+        whole.update(buf.view_of())
+        // The overlap of this chunk with [offset, end).
+        let lo = std.num.max(at, offset)
+        let hi = std.num.min(at + n, end)
+        if lo < hi { part.update(buf.view_of()[lo - at..hi - at]) }
+        at += n
+        p.add(n)
+    }
+    (std.enc.hex_32(whole.finish()), at, std.enc.hex_32(part.finish()))
 }
 
 /// A hard link costs no space; a copy is the fallback when staging and images are on
@@ -350,9 +392,10 @@ pub fn write_inventory(path: str, label: str) needs { sql.Db, std.sys.Fs } fails
 
 /// Copies the catalog, compressed, onto the disc. The write-ahead log is folded into the main
 /// file first (and must fold in completely), and the copy is checked with Apple's own sqlite3.
-priv fn copy_catalog(h: Home, to: str) needs { sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ToolError, Stop } {
+/// Returns the catalog's size and its gzipped copy's.
+priv fn copy_catalog(h: Home, to: str) -> (u64, u64) needs { sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ToolError, Stop } {
     let file = h.catalog()
-    if !std.sys.Fs.exists(file)? { return }
+    if !std.sys.Fs.exists(file)? { return (0, 0) }
     // An ingest running alongside commits every couple of seconds; wait for a quiet moment.
     let folded = false
     for _ in 0..60 {
@@ -365,8 +408,12 @@ priv fn copy_catalog(h: Home, to: str) needs { sql.sqlite.Sqlite, Burner, std.sy
         fail Stop { reason: "the catalog stayed busy for 30 seconds, so its copy for the disc could not be taken. Run burn again; if it keeps happening, let a running ingest finish first." }
     }
     let bytes = std.sys.Fs.read(file)?
-    std.sys.Fs.write(to, std.compress.gzip.compress(bytes))?
+    let raw = bytes.len()
+    let packed = std.compress.gzip.compress(bytes)
+    let gz = packed.len()
+    std.sys.Fs.write(to, packed)?
     Burner.check_catalog(to)?
+    (raw, gz)
 }
 
 pub fn readme(label: str, pieces: u64, at: str) -> str {

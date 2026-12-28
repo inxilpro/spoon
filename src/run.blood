@@ -100,6 +100,20 @@ pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec
     problems
 }
 
+/// Refuses to mix fake and real discs in one catalog. A fake "disc" marks files archived and
+/// deletes their staging copies, so fake discs in a real catalog hide files that were never
+/// burned, and later drives skip those files as duplicates.
+pub fn check_burner_fits_home(fake: bool) needs { sql.Db } fails { sql.Error, Stop } {
+    let fakes = sql"SELECT count(*) FROM discs WHERE media_id = 'FAKE'".scalar<i64>()?
+    let reals = sql"SELECT count(*) FROM discs WHERE media_id NOT IN ('', 'FAKE', 'SIM')".scalar<i64>()?
+    if fake && reals > 0 {
+        fail Stop { reason: "this catalog has $reals discs burned for real, so the fake burner cannot run here: it would mark files archived that are on no real disc. Use a separate SPOON_HOME for trials." }
+    }
+    if !fake && fakes > 0 {
+        fail Stop { reason: "this catalog has $fakes fake discs from a dry run, and the files on them are marked archived though no real disc holds them. Burn for real from a fresh SPOON_HOME, or copy the drives again there." }
+    }
+}
+
 /// How a burn run goes.
 @derive(Eq, Show)
 pub struct BurnOptions {
@@ -140,13 +154,14 @@ pub fn take_lock(h: Home, role: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fai
 priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let report = BurnReport { verified: [], coasters: [], drives_done: [] }
     for label in close_done_drives()? { drive_done(h, label, mut report)? }
+    for image in coaster_images()? { remove_image(image) }
     let renamed = make_disc_paths_safe()?
     if renamed > 0 { say_err("gave $renamed files disc-safe names (INVENTORY.tsv keeps their original paths)") }
     let unplanned: u64 = 0
     loop {
         Operator.check_pause()?
         let .Some(d) = next_disc()? else {
-            let planned = plan_discs(o.capacity, catalog_reserve(h), o.finish)?
+            let planned = plan_discs(o.capacity, catalog_reserve(h)?, o.finish)?
             if planned == 0 { break }
             say_err("planned $planned disc(s)")
             continue
@@ -160,15 +175,14 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
         }
         if d.state == "built" {
             if o.max_discs > 0 && report.verified.len() + report.coasters.len() >= o.max_discs { break }
+            if !image_still_good(d)? { continue }
             let media = wait_for_blank(d)?
             Operator.check_pause()?
             set_disc_state(d.id, "burning")?
             let burned = try Burner.burn(d.image_path, d.label, d.image_bytes.to_u64())
             if burned is .Err(e) {
-                coaster(d.id, "burn failed: ${e.detail}")?
-                report.coasters.push(d.label.clone())
                 let _ = try Burner.eject(Mounted { device: "", mount_point: "" })
-                Operator.notify("spoon: burn failed", "${d.label}: ${e.detail}. Its files go back in the queue.")
+                spoiled(d, "burn failed: ${e.detail}", mut report)?
                 continue
             }
             mark_burned(d.id, media)?
@@ -183,16 +197,14 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
             match move tried {
                 .Ok(m) => m,
                 .Err(e) => {
-                    coaster(d.id, "the run stopped while this disc was burning, and it does not mount (${e.detail})")?
-                    report.coasters.push(d.label.clone())
-                    Operator.notify("spoon", "${d.label} was interrupted while burning; its files go back in the queue. Set that disc aside.")
+                    spoiled(d, "the run stopped while this disc was burning, and it does not mount (${e.detail})", mut report)?
                     continue
                 },
             }
         } else {
             mount_for_check(d)?
         }
-        let problems = verify_disc("verify ${d.label}", m.mount_point, pieces_of(d.id)?, disc_meta(d.id)?)
+        let problems = read_back(d, m)?
         let ejected = try Burner.eject(m)
         if ejected is .Err(e) { say_err("could not eject ${d.label}: ${e.detail}") }
         if problems.is_empty() {
@@ -204,18 +216,67 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
             Operator.notify("spoon", "${d.label} is burned and verified. Label it and set it aside.")
         } else {
             for p in problems { say_err("  ${d.label}: $p") }
-            coaster(d.id, "verify failed: ${problems.len()} problems, first: ${problems[0]}")?
-            remove_image(d.image_path)
-            report.coasters.push(d.label.clone())
-            Operator.notify("spoon: verify failed", "${d.label} did not read back correctly. Set it aside; its files go back in the queue.")
+            spoiled(d, "verify failed: ${problems.len()} problems, first: ${problems[0]}", mut report)?
         }
     }
     report
 }
 
+/// Checks a burned disc. First it reads the whole disc front to back and compares it with the
+/// image, which was checked file by file before the burn: one pass at the drive's full speed,
+/// where opening each file costs seeks. When the raw disc cannot be read, or differs, every
+/// file is read and checked against the catalog, which decides.
+priv fn read_back(d: DiscRow, m: Mounted) -> Vec<str> needs { sql.Db, Burner, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error } {
+    let want = image_sha(d.id)?
+    if !want.is_empty() {
+        let got = try Burner.read_raw("verify ${d.label}", m, d.image_bytes.to_u64())
+        match move got {
+            .Ok(sha) => {
+                if sha == want {
+                    say_err("verify ${d.label}: the disc reads back identical to its checked image")
+                    return []
+                }
+                if !sha.is_empty() { say_err("verify ${d.label}: the raw disc differs from its image; checking file by file") }
+            },
+            .Err(e) => say_err("verify ${d.label}: could not read the raw disc (${e.detail}); checking file by file"),
+        }
+    }
+    verify_disc("verify ${d.label}", m.mount_point, pieces_of(d.id)?, disc_meta(d.id)?)
+}
+
+/// A blank that failed: the same image goes on the next one, or after too many, the disc's
+/// files go back in the queue (see `spoil_blank`).
+priv fn spoiled(d: DiscRow, why: str, mut report: BurnReport) needs { sql.Db, Operator, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    report.coasters.push(d.label.clone())
+    if spoil_blank(d, why)? {
+        Operator.notify("spoon: ${d.label} failed", "$why. Set that disc aside; spoon burns the same checked image to a new blank.")
+    } else {
+        Operator.notify("spoon: ${d.label} failed", "$why. Set that disc aside; its files go back in the queue.")
+    }
+}
+
+/// Before an image is burned again after a spoiled blank, checks it still has the bytes that
+/// were checked. An image that changed is deleted and its disc planned again. Returns whether
+/// the image can be burned.
+priv fn image_still_good(d: DiscRow) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let did = d.id
+    if sql"SELECT attempts FROM discs WHERE id = $did".scalar<i64>()? == 0 { return true }
+    let want = image_sha(did)?
+    if want.is_empty() { return true }
+    let now = std.sys.Clock.now()
+    let got = try sha256_metered("check image ${d.label}", d.image_path, CopyMeter { done: 0, total: d.image_bytes.to_u64(), started_ns: now, drawn_ns: 0, moved_ns: now })
+    if got is .Ok(r) { if r.0 == want && r.1 == d.image_bytes.to_u64() { return true } }
+    say_err("${d.label}'s image changed since it was checked; building that disc again")
+    remove_image(d.image_path)
+    unplan(did, "image changed after it was checked")?
+    false
+}
+
 /// Deletes a disc's image and the burn log a stopped run may have left beside it.
-priv fn remove_image(image: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove(image)
+pub fn remove_image(image: str) needs { std.sys.Fs } {
+    if image.is_empty() { return }
+    // Sim images are folders.
+    if (try std.sys.Fs.stat(image)) is .Ok(st) && st.kind == std.sys.FileKind.Dir { let _ = try std.sys.Fs.remove_tree(image) } else { let _ = try std.sys.Fs.remove(image) }
     let _ = try std.sys.Fs.remove("$image.burn.log")
 }
 
@@ -233,9 +294,10 @@ priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, 
     report.drives_done.push(label.clone())
 }
 
-/// The catalog copy each disc carries needs room; its current size is a safe estimate.
-priv fn catalog_reserve(h: Home) -> u64 needs { std.sys.Fs } {
-    match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
+/// Room for the gzipped catalog copy each disc carries (see `catalog_room`).
+priv fn catalog_reserve(h: Home) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let raw = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
+    catalog_room(raw)?
 }
 
 /// Waits until a blank disc big enough for `d` is in the drive; returns its media ID.

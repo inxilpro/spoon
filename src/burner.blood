@@ -24,7 +24,49 @@ pub service Burner {
     fn unmount_image(m: Mounted) fails { ToolError };
     /// Checks the gzipped catalog copy that goes on a disc opens as a sound SQLite database.
     fn check_catalog(gz: str) fails { ToolError };
+    /// SHA-256 of the first `bytes` bytes of the mounted disc's raw device, read front to back
+    /// in one pass; empty when this drive cannot read its raw device.
+    fn read_raw(label: str, m: Mounted, bytes: u64) -> str fails { ToolError };
 }
+
+/// Reads the first `bytes` bytes of a disc's raw device (`/dev/rdiskN` for `/dev/diskN`) in
+/// order and returns their SHA-256. Reading front to back costs no seeks, where opening each
+/// file costs two on an optical drive. `bytes` is a multiple of the 2048-byte block, and every
+/// read stays inside it, since a burned disc may not read past its last written block.
+pub fn raw_sha256(label: str, device: str, bytes: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ToolError } {
+    if device.is_empty() { return "" }
+    let raw = if device.starts_with("/dev/disk") { "/dev/r${device[5..]}" } else { device.clone() }
+    let p = Progress.start(label, bytes, true)
+    let got = try {
+        let fd = std.sys.Fs.open(raw, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let h = std.crypto.Sha256.new()
+        let buf = std.bytes.Bytes.with_capacity(RAW_CHUNK)
+        let at: u64 = 0
+        while at < bytes {
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, at, std.num.min(RAW_CHUNK, bytes - at), mut buf)?
+            if n == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "$raw ended after $at bytes") }
+            h.update(buf.view_of())
+            at += n
+            p.set(at)
+        }
+        std.enc.hex_32(h.finish())
+    }
+    match move got {
+        .Ok(sha) => {
+            p.finish("read the whole disc in one pass")
+            sha
+        },
+        .Err(e) => {
+            p.finish("could not read the raw disc")
+            fail tool("read $raw", e)
+        },
+    }
+}
+
+/// 4 MiB: a whole number of 2048-byte blocks.
+const RAW_CHUNK: u64 = 4_194_304
 
 /// Unpacks a gzipped catalog copy and runs `PRAGMA integrity_check` on it with macOS's own
 /// sqlite3, a different SQLite engine from the one that wrote it.
@@ -200,6 +242,9 @@ pub layer Burner.Live: Burner needs { std.sys.Process, std.sys.Fs, std.sys.Clock
     fn check_catalog(gz: str) fails { ToolError } {
         sqlite3_check(gz)?
     }
+    fn read_raw(label: str, m: Mounted, bytes: u64) -> str fails { ToolError } {
+        raw_sha256(label, m.device, bytes)?
+    }
 }
 
 /// Finds the burned disc's mount point, mounting it read-only if macOS has not. Waits up to two
@@ -273,9 +318,13 @@ pub layer Burner.Fake(move dir: str): Burner needs { std.sys.Process, std.sys.Fs
     fn check_catalog(gz: str) fails { ToolError } {
         sqlite3_check(gz)?
     }
+    fn read_raw(label: str, m: Mounted, bytes: u64) -> str fails { ToolError } {
+        raw_sha256(label, m.device, bytes)?
+    }
 }
 
-/// Failures to inject into a simulated run, by disc label.
+/// Failures to inject into a simulated run, by disc label. Each entry spoils one blank: a label
+/// listed twice fails on its first two blanks.
 @derive(Eq, Show)
 pub struct SimFaults {
     /// Discs whose burn fails partway.
@@ -300,13 +349,14 @@ pub layer Burner.Sim(move faults: SimFaults): Burner needs { std.sys.Fs } {
     }
     fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } {
         let _ = image_bytes
-        if faults.fail_burn.contains(volume) {
+        if sim_fault_due(faults.fail_burn, "burn", volume) {
             fail ToolError { tool: "hdiutil burn", detail: "simulated write error on $volume" }
         }
         let disc = "/sim-drive/$volume"
         try {
+            if std.sys.Fs.exists(disc)? { std.sys.Fs.remove_tree(disc)? }
             let _ = copy_tree(image, disc)?
-            if faults.corrupt.contains(volume) { flip_first_data_byte(disc)? }
+            if sim_fault_due(faults.corrupt, "corrupt", volume) { flip_first_data_byte(disc)? }
         } catch { e => fail tool("sim burn", e) }
     }
     fn mount_disc(volume: str) -> Mounted fails { ToolError } {
@@ -328,6 +378,26 @@ pub layer Burner.Sim(move faults: SimFaults): Burner needs { std.sys.Fs } {
     fn check_catalog(gz: str) fails { ToolError } {
         let _ = gz
     }
+    fn read_raw(label: str, m: Mounted, bytes: u64) -> str fails { ToolError } {
+        let _ = label
+        let _ = m
+        let _ = bytes
+        ""
+    }
+}
+
+/// Whether `volume` has a fault of this kind left: it is listed more times than the fault has
+/// been used, which `/sim-faults/` counts.
+priv fn sim_fault_due(list: [str], kind: str, volume: str) -> bool needs { std.sys.Fs } {
+    let listed: u64 = 0
+    for v in list { if v == volume { listed += 1 } }
+    if listed == 0 { return false }
+    let f = "/sim-faults/$kind-$volume"
+    let used = std.num.parse_u64((try std.sys.Fs.read_text(f)).ok() ?? "0") ?? 0
+    if used >= listed { return false }
+    let _ = try std.sys.Fs.make_dir_all("/sim-faults")
+    let _ = try std.sys.write_text(f, "${used + 1}")
+    true
 }
 
 /// Copies a folder tree; returns the bytes copied.
