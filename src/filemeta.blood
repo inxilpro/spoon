@@ -17,7 +17,7 @@ pub service FileMeta {
 }
 
 /// macOS's `listxattr` and `getxattr`. A `[u8]` argument passes as a pointer and a length.
-pub extern service XattrSys {
+pub shareable extern service XattrSys {
     @target(os = "macos") fn listxattr(path: std.ffi.CStr, mut names: [u8], options: i32) -> i64 fails { std.os.Errno } = "listxattr";
     @target(os = "macos") fn getxattr(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8], position: u32, options: i32) -> i64 fails { std.os.Errno } = "getxattr";
 }

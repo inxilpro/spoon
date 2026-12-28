@@ -259,6 +259,14 @@ test "the 0.0.1 rules file is replaced; an edited one is kept" {
     }
 }
 
+test "HFS+ bookkeeping at the drive root is skipped; the same names deeper are kept" {
+    assert volume_internal(".HFS+ Private Directory Data\r")
+    assert volume_internal("\u{0}\u{0}\u{0}\u{0}HFS+ Private Data")
+    assert volume_internal(".journal")
+    assert !volume_internal("Projects/.journal")
+    assert !volume_internal("journal")
+}
+
 test "labels are safe folder names" {
     assert valid_label("HDD-017")
     assert !valid_label("my drive")

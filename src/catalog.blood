@@ -89,6 +89,10 @@ pub const SCHEMA_V2: str = """
 ALTER TABLE drives ADD COLUMN volume_uuid TEXT NOT NULL DEFAULT '';
 ALTER TABLE drives ADD COLUMN pass_done INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE skipped ADD COLUMN kind TEXT NOT NULL DEFAULT 'rule';
+UPDATE skipped SET kind = 'failed' WHERE reason LIKE 'copy failed%';
+UPDATE skipped SET kind = 'unreadable' WHERE reason LIKE 'unreadable folder%';
+UPDATE skipped SET kind = 'link' WHERE reason = 'symbolic link';
+UPDATE skipped SET kind = 'special' WHERE reason = 'not a regular file';
 ALTER TABLE files ADD COLUMN mode INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE files ADD COLUMN birth_ns INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE xattrs(
@@ -450,6 +454,17 @@ test "begin_drive resumes a drive with the same label" {
         let again = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
         assert first.id == again.id
         assert totals()?.drives == 1
+    }
+}
+
+test "a 0.0.1 catalog's failed copies keep counting as failures after the upgrade" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate([sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 }])?
+        let _ = sql"INSERT INTO drives(label, source, state, added_at) VALUES('HDD-001', '/V', 'staged', 'x')".exec()?
+        let _ = sql"INSERT INTO skipped(drive_id, path, reason, files, bytes) VALUES(1, '.journal', 'copy failed: No such file or directory', 1, 0)".exec()?
+        let _ = sql"INSERT INTO skipped(drive_id, path, reason, files, bytes) VALUES(1, '.Trashes', 'rule .Trashes', 1, 0)".exec()?
+        migrate()?
+        assert problem_count(1)? == 1
     }
 }
 

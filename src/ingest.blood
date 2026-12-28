@@ -33,6 +33,16 @@ priv fn join_rel(rel: str, name: str) -> str {
     if rel.is_empty() { name.clone() } else { "$rel/$name" }
 }
 
+/// File-system bookkeeping at the root of an HFS+ volume, which macOS hides: the hard-link stores
+/// (each linked file is also listed under its real path, which ingest copies), the journal, and
+/// the empty `.file` placeholder of old macOS startup disks. Skipped on every drive, whatever
+/// skip-rules.txt says.
+pub fn volume_internal(rel: str) -> bool {
+    if rel.contains("/") { return false }
+    let t = rel.trim()
+    t == ".HFS+ Private Directory Data" || t.ends_with("HFS+ Private Data") || t == ".journal" || t == ".journal_info_block" || t == ".file"
+}
+
 /// The suffix a resource fork's sidecar file gets in staging and on disc.
 pub const FORK_SUFFIX: str = ".rsrcfork"
 /// Where macOS shows a file's resource fork, after the file's own path.
@@ -80,6 +90,10 @@ pub fn scan(root: str, all_rules: [Rule]) -> Scan needs { std.sys.Fs } {
             if e.kind == std.sys.FileKind.Symlink {
                 let target = (try std.sys.Fs.read_link(child_abs)).ok() ?? "?"
                 out.skipped.push(Skip { rel: child, kind: .Link, reason: "symbolic link to $target", files: 0, bytes: 0 })
+                continue
+            }
+            if volume_internal(child) {
+                out.skipped.push(Skip { rel: child, kind: .Rule, reason: "HFS+ volume bookkeeping (hidden by macOS)", files: 0, bytes: 0 })
                 continue
             }
             if skip_rule(rules, child) is .Some(rule) {
@@ -383,7 +397,7 @@ priv fn show_skips(skipped: [Skip]) needs { std.sys.Stdio } {
             break
         }
         let size = if s.files > 0 { "  ${s.files} files, ${fmt_bytes(s.bytes)}" } else { "" }
-        say_err("  left out: ${s.rel}$size  (${s.reason})")
+        say_err("  left out: ${tsv(s.rel).replace("\u{0}", "")}$size  (${s.reason})")
         shown += 1
     }
 }
