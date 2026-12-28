@@ -30,7 +30,7 @@ priv fn disc_states() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 test "a clean run burns one disc, verifies it, and frees the drive's staging copy" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -57,7 +57,7 @@ test "a clean run burns one disc, verifies it, and frees the drive's staging cop
 }
 
 test "a disc that reads back wrong is a coaster and its checked image goes on the next blank" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0001"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0001"])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -76,7 +76,7 @@ test "a disc that reads back wrong is a coaster and its checked image goes on th
 }
 
 test "a failed burn is a coaster and the run carries on" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0001"], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0001"], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -89,7 +89,7 @@ test "a failed burn is a coaster and the run carries on" {
 }
 
 test "after three spoiled blanks the disc is built again from its staged files" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0001"], ["DISC-0001"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults(["DISC-0001", "DISC-0001"], ["DISC-0001"])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -104,7 +104,7 @@ test "after three spoiled blanks the disc is built again from its staged files" 
 }
 
 test "a file bigger than a disc is split, checked part by part, and rejoins byte for byte" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002"])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(20_000, 0)
         for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
@@ -133,7 +133,7 @@ test "a file bigger than a disc is split, checked part by part, and rejoins byte
 }
 
 test "stopping mid-run and running again picks up where it left off" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -156,7 +156,7 @@ test "stopping mid-run and running again picks up where it left off" {
 priv struct PartRow { part: i64, label: str, disc_path: str }
 
 test "after a coaster and catalog growth, a split file is verified only when every byte is on a verified disc" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002", "DISC-0002", "DISC-0002"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002", "DISC-0002", "DISC-0002"])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(70_000, 0)
         for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
@@ -201,7 +201,7 @@ test "byte coverage, not part numbers, decides whether a split file is complete"
 }
 
 test "a file that cannot be staged stops the copy and leaves the drive open" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -227,7 +227,7 @@ test "a file that cannot be staged stops the copy and leaves the drive open" {
 }
 
 test "a drive with files that could not be read is never called archived until accepted" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -248,7 +248,7 @@ test "a drive with files that could not be read is never called archived until a
 }
 
 test "a staged copy that changed is copied again from its drive, or left off the disc" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -272,7 +272,7 @@ test "a staged copy that changed is copied again from its drive, or left off the
 }
 
 test "a staged copy that is gone is copied again from its drive, or left off the disc" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -314,7 +314,7 @@ priv layer Tight(limit: u64, capacity: u64): Burner needs { Burner, std.sys.Fs }
 }
 
 test "an image that comes out bigger than its disc is planned again with less on it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         std.sys.Fs.make_dir_all("/src")?
         for i in 0..10 { std.sys.write_text("/src/f$i", "file number $i")? }
@@ -332,7 +332,7 @@ test "an image that comes out bigger than its disc is planned again with less on
 }
 
 test "a split file whose staged copy changed is caught before its first part is built" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(20_000, 3)
         std.sys.Fs.make_dir_all("/src/Video")?
@@ -354,7 +354,7 @@ test "a split file whose staged copy changed is caught before its first part is 
 }
 
 test "names hdiutil would drop get disc-safe names, also on a disc planned before they did" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         std.sys.Fs.make_dir_all("/src/Docs")?
         std.sys.Fs.write("/src/Docs/Icon\r", b"icon")?
@@ -376,7 +376,7 @@ test "names hdiutil would drop get disc-safe names, also on a disc planned befor
 }
 
 test "resuming with a different drive at the same path is refused" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = sim_home()
         let d = begin_drive("HDD-005", "/src", no_volume_id(), "")?
@@ -396,7 +396,7 @@ test "resuming with a different drive at the same path is refused" {
 }
 
 test "links, empty folders and names that differ only by case are recorded, not lost" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         std.sys.Fs.make_dir_all("/src/Empty")?
         std.sys.Fs.make_dir_all("/src/Docs")?
@@ -424,7 +424,7 @@ test "links, empty folders and names that differ only by case are recorded, not 
 }
 
 test "a waiting part that outgrows the disc is cut again and the file still rejoins" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002", "DISC-0002", "DISC-0002"])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0002", "DISC-0002", "DISC-0002"])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(70_000, 0)
         for i in 0..big.len() { big[i] = (i * 13 % 251).to_u8() }
@@ -456,7 +456,7 @@ test "a waiting part that outgrows the disc is cut again and the file still rejo
 }
 
 test "a file that could not be read and then vanished stays a failure" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -484,7 +484,7 @@ test "a file that could not be read and then vanished stays a failure" {
 }
 
 test "a good copy on another drive rescues bytes the archive had lost" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -511,7 +511,7 @@ test "a good copy on another drive rescues bytes the archive had lost" {
 }
 
 test "retrying a drive copies again a file the archive lost while it was unplugged" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         let h = sim_home()
@@ -543,7 +543,7 @@ test "retrying a drive copies again a file the archive lost while it was unplugg
 }
 
 test "labels that differ only by case are refused, since they would share a staging folder" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         two_photos("/src")?
         std.sys.Fs.make_dir_all("/src2")?
@@ -564,7 +564,7 @@ test "labels that differ only by case are refused, since they would share a stag
 }
 
 test "the part of a split file still waiting for a disc counts as queued" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(20_000, 7)
         std.sys.Fs.make_dir_all("/src/Video")?
@@ -582,7 +582,7 @@ test "the part of a split file still waiting for a disc counts as queued" {
 }
 
 test "a disc that is built but not burned goes back in the queue, and its split file still rejoins" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(20_000, 0)
         for i in 0..big.len() { big[i] = (i * 13 % 251).to_u8() }

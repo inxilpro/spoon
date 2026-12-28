@@ -1,0 +1,46 @@
+namespace spoon
+
+/// The drive ingest reads from. Paths are as the source sees them: the drive's mount point
+/// joined with each file's path on it. Staging and the catalog stay on the Mac's own file
+/// system; only the drive's side goes through here.
+///
+/// `Source.Local` is a drive mounted on this Mac. `Source.Companion` is a drive plugged into
+/// another machine running `spoon-agent` (see `companion.blood`).
+pub service Source {
+    fn exists(path: str) -> bool fails { std.sys.IoError };
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError };
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError };
+    fn read_link(path: str) -> str fails { std.sys.IoError };
+    /// Reads up to `len` bytes of the file at `path` from offset `at` into `into`, replacing
+    /// what it held. Returns how many it read: 0 at the end of the file.
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    /// Creation time in nanoseconds since 1970, or 0 when the file system does not say.
+    fn birth_ns(path: str) -> i64;
+    /// Every extended attribute except the resource fork.
+    fn xattrs(path: str) -> Vec<Xattr>;
+    /// Whether files may have a resource fork at `FILE/..namedfork/rsrc`.
+    fn forks() -> bool;
+    /// The identity of the volume at `root`; empty fields when it does not say.
+    fn volume(root: str) -> VolumeId;
+    /// Files and folders on the volume at `root`, or 0 when it does not say.
+    fn items(root: str) -> u64;
+}
+
+/// A drive mounted on this Mac.
+pub layer Source.Local: Source needs { std.sys.Fs, std.sys.Process, FileMeta } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        into.clear()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn birth_ns(path: str) -> i64 { FileMeta.birth_ns(path) }
+    fn xattrs(path: str) -> Vec<Xattr> { FileMeta.xattrs(path) }
+    fn forks() -> bool { std.os.macos() }
+    fn volume(root: str) -> VolumeId { volume_id(root) }
+    fn items(root: str) -> u64 { (try items_on(root)).ok() ?? 0 }
+}

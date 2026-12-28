@@ -27,6 +27,8 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `image.blood`: laying out a disc folder (hard links, parts, INVENTORY.tsv, README.txt, catalog copy).
 - `burner.blood`: the `Burner` service with `Live` (drutil/hdiutil), `Fake` (real images, no drive)
   and `Sim` (any file system, injected failures) layers.
+- `source.blood`: the `Source` service, the drive ingest reads (listing, stats, bytes at an offset,
+  metadata, volume identity). `Source.Local` is a drive on this Mac; staging stays on `std.sys.Fs`.
 - `filemeta.blood`: the `FileMeta` service (creation time, extended attributes) over `lstat` and
   `listxattr`/`getxattr`; `main` provides the C services, tests use `FileMeta.None`.
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
