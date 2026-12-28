@@ -210,15 +210,21 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
             if frozen > 0 && a.prompt.is_empty() {
                 v.text("frozen", "No progress for ${fmt_duration(frozen)}. Spoon is waiting for one read or write to finish; a failing drive can take minutes over it.", lk.bad)
             }
-            // Pausing is safe until the burn starts; a burn has to run to the end.
-            let burning = a.running.starts_with("Burning") || a.phase >= PHASE_PLAN
-            if burning && a.phase < PHASE_BURN && a.prompt.is_empty() {
+            // Pausing is safe while archiving and until the burn starts; a burn has to run to
+            // the end.
+            let archiving = a.phase < PHASE_PLAN && !a.running.starts_with("Checking")
+            if a.phase < PHASE_BURN && !a.running.starts_with("Checking") && a.prompt.is_empty() {
                 if a.pausing {
                     v.text("pause", "Pausing at the next safe point…", lk.muted)
                 } else {
+                    let note = if archiving {
+                        "Stops within seconds. Files copied so far are kept; archive the drive again to go on."
+                    } else {
+                        "Stops before the next disc is burned. Burn again to pick up where it stopped."
+                    }
                     v.row("pause-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                         ui.kit.button(mut v, "pause", "Pause", secondary(false), .Dark, Msg.Pause)
-                        v.text("pause-note", "Stops before the next disc is burned. Burn again to pick up where it stopped.", lk.muted)
+                        v.text("pause-note", note, lk.muted)
                     }
                 }
             }
@@ -226,7 +232,9 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
     } else if !a.outcome.is_empty() {
         v.col("outcome", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
-            v.text("o0", if a.failed { "Stopped" } else { "Finished" }, if a.failed { lk.bad } else { lk.good })
+            // A pause is the person's choice, not a failure.
+            let paused = a.failed && a.outcome.starts_with("Paused.")
+            v.text("o0", if paused { "Paused" } else if a.failed { "Stopped" } else { "Finished" }, if paused { lk.body } else if a.failed { lk.bad } else { lk.good })
             v.text("o1", a.outcome, lk.body)
             if a.failed || a.keep_log { draw_log(a, mut v, lk, 12) }
         }

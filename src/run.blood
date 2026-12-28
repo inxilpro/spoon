@@ -6,8 +6,9 @@ pub service Operator {
     fn wait_for(prompt: str) fails { Stop };
     /// A notification that reaches the person even when the terminal is hidden.
     fn notify(title: str, message: str);
-    /// Fails `Stop` when the person asked the run to pause. Called only at points before a
-    /// burn where stopping loses nothing; the next run picks up from there.
+    /// Fails `Stop` when the person asked the run to pause. Called only where stopping loses
+    /// at most the file being copied, and never once a burn has started; the next run picks
+    /// up from there.
     fn check_pause() fails { Stop };
 }
 

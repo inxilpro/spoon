@@ -14,6 +14,14 @@ pub struct Progress {
     pub moved_ns: u64,
     pub tty: bool,
     pub detail: str,
+    /// Files in the step, when it works through many (0 otherwise), and how many are done.
+    pub files_total: u64 = 0,
+    pub files_done: u64 = 0,
+    /// What one file and one MiB take, as measured so far (see `TimeFit`); both 0 until known.
+    /// With them the bar and time left count the files still to open as well as the bytes, so
+    /// a drive of many small files does not read 99% with thousands of files to go.
+    pub file_ns: u64 = 0,
+    pub mib_ns: u64 = 0,
 }
 
 const TTY_EVERY_NS: u64 = 250_000_000
@@ -72,15 +80,23 @@ pub fn Progress.finish(mut p: Progress, summary: str) needs { std.sys.Clock, std
 pub fn Progress.render(p: Progress, now: u64) -> str {
     let s = p.label.clone()
     let elapsed = now - p.started_ns
+    let modeled = p.files_total > 0 && (p.file_ns > 0 || p.mib_ns > 0)
+    // The time the work done and the work left take, by the measured cost of files and bytes.
+    let mib = 1_048_576.0
+    let did = p.file_ns.to_f64() * p.files_done.to_f64() + p.mib_ns.to_f64() * std.num.min(p.done, p.total).to_f64() / mib
+    let left = p.file_ns.to_f64() * (p.files_total - std.num.min(p.files_done, p.files_total)).to_f64() + p.mib_ns.to_f64() * (p.total - std.num.min(p.done, p.total)).to_f64() / mib
     if p.total > 0 {
-        let pct_tenths = std.num.min(p.done, p.total) * 1000 / p.total
+        let pct_tenths = if modeled && did + left > 0.0 { std.num.min((did * 1000.0 / (did + left)).to_u64(), 1000) } else { std.num.min(p.done, p.total) * 1000 / p.total }
         s.push("  ${bar(pct_tenths, 20)} ${pct_tenths / 10}.${pct_tenths % 10}%")
     }
     if p.unit_bytes {
         if p.total > 0 { s.push("  ${fmt_bytes(p.done)} / ${fmt_bytes(p.total)}") } else { s.push("  ${fmt_bytes(p.done)}") }
         if elapsed > 2_000_000_000 { s.push("  ${fmt_rate(p.done, elapsed)}") }
     }
-    if p.total > 0 && p.done > 0 && p.done < p.total && elapsed > 5_000_000_000 {
+    if p.files_total > 0 { s.push("  ${fmt_count(p.files_done)} / ${fmt_count(p.files_total)} files") }
+    if modeled && elapsed > 5_000_000_000 {
+        if left >= 1_000_000_000.0 { s.push("  ~${fmt_duration(left.to_u64())} left") }
+    } else if p.total > 0 && p.done > 0 && p.done < p.total && elapsed > 5_000_000_000 {
         let left_ns = rate_eta(p.done, p.total, elapsed)
         s.push("  ~${fmt_duration(left_ns)} left")
     }
@@ -100,6 +116,54 @@ pub fn rate_eta(done: u64, total: u64, elapsed_ns: u64) -> u64 {
     // (total - done) * elapsed / done, kept in range by working in milliseconds.
     let ms = elapsed_ns / 1_000_000
     (total - done) / 1024 * ms / std.num.max(done / 1024, 1) * 1_000_000
+}
+
+/// Least-squares fit of how long each file takes: a fixed cost per file (opening it, its
+/// catalog row, the seek to it) plus a cost per byte. Fed one sample per file copied.
+@derive(Copy)
+pub struct TimeFit {
+    pub n: f64 = 0.0,
+    pub sx: f64 = 0.0,
+    pub sy: f64 = 0.0,
+    pub sxx: f64 = 0.0,
+    pub sxy: f64 = 0.0,
+}
+
+/// How many files the fit waits for before it speaks.
+const FIT_MIN: f64 = 20.0
+
+/// Adds one file of `bytes` that took `ns`.
+pub fn TimeFit.add(mut f: TimeFit, bytes: u64, ns: u64) {
+    let x = bytes.to_f64() / 1_048_576.0
+    let y = ns.to_f64()
+    f.n += 1.0
+    f.sx += x
+    f.sy += y
+    f.sxx += x * x
+    f.sxy += x * y
+}
+
+/// The fitted (ns per file, ns per MiB), or (0, 0) while there are too few files to say.
+/// Neither cost can be negative; when the fit says one is, the other explains it alone.
+pub fn TimeFit.costs(f: TimeFit) -> (u64, u64) {
+    if f.n < FIT_MIN { return (0, 0) }
+    let den = f.n * f.sxx - f.sx * f.sx
+    let per_mib = if den > 1e-9 { (f.n * f.sxy - f.sx * f.sy) / den } else { 0.0 }
+    let per_file = (f.sy - per_mib * f.sx) / f.n
+    if per_mib < 0.0 { return ((f.sy / f.n).to_u64(), 0) }
+    if per_file < 0.0 { return (0, if f.sxx > 1e-9 { (f.sxy / f.sxx).to_u64() } else { 0 }) }
+    (per_file.to_u64(), per_mib.to_u64())
+}
+
+/// A count with thousands separators: 40,000.
+pub fn fmt_count(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
 }
 
 pub fn bar(tenths: u64, width: u64) -> str {
@@ -160,4 +224,30 @@ test "durations, sizes and clipping" {
     assert clip("abcdef", 3) == "…def"
     assert clip("ab", 3) == "ab"
     assert clip("aé", 1) == "…"
+}
+
+test "time left counts the files still to open, not only the bytes" {
+    // 40,000 small files and one 64 MiB file: by bytes nearly done, by files about half.
+    let f = TimeFit {}
+    for i in 0..19_000 { f.add(4096 + (i % 7) * 512, 3_000_000) }
+    f.add(67_108_864, 2_000_000_000)
+    let (per_file, per_mib) = f.costs()
+    assert per_file > 2_500_000 && per_file < 3_500_000
+    assert per_mib > 0
+    let p = Progress {
+        label: "copy HDD-001", total: 67_108_864 + 40_000 * 6000, done: 67_108_864 + 19_000 * 6000, unit_bytes: true,
+        started_ns: 0, drawn_ns: 0, moved_ns: 60_000_000_000, tty: true, detail: "",
+        files_total: 40_001, files_done: 19_001, file_ns: per_file, mib_ns: per_mib,
+    }
+    let line = p.render(60_000_000_000)
+    // About 21,000 files at 3 ms each: a minute left, and the bar about half.
+    assert line.contains("19,001 / 40,001 files")
+    assert line.contains("~1m ")
+    assert !line.contains("99.")
+    // Too few files to say: the bar and time left go by bytes, as before.
+    let few = TimeFit {}
+    few.add(100, 1_000_000)
+    assert few.costs() == (0, 0)
+    assert fmt_count(1234567) == "1,234,567"
+    assert fmt_count(999) == "999"
 }

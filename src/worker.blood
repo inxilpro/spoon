@@ -22,7 +22,8 @@ pub struct Board {
     pub failed: bool = false
     /// The window is closing: stop at the next prompt and leave the loop.
     pub quit: bool = false
-    /// The person asked the run to pause at its next safe point before a burn.
+    /// The person asked the run to pause at its next safe point: between files or folders
+    /// while archiving, or before a burn.
     pub pause: bool = false
 }
 
@@ -239,7 +240,7 @@ pub layer Operator.Window(board: std.sync.Shared<std.sync.Mutex<Board>>): Operat
             b.pause = false
             p
         })
-        if asked { fail Stop { reason: "Paused before burning. Burn again to pick up where it stopped." } }
+        if asked { fail Stop { reason: "Paused. Start it again to pick up where it stopped; nothing finished so far is lost." } }
     }
 }
 

@@ -376,7 +376,7 @@ test "names hdiutil would drop get disc-safe names, also on a disc planned befor
 }
 
 test "resuming with a different drive at the same path is refused" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = sim_home()
         let d = begin_drive("HDD-005", "/src", no_volume_id(), "")?
@@ -396,7 +396,7 @@ test "resuming with a different drive at the same path is refused" {
 }
 
 test "links, empty folders and names that differ only by case are recorded, not lost" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         std.sys.Fs.make_dir_all("/src/Empty")?
         std.sys.Fs.make_dir_all("/src/Docs")?

@@ -74,7 +74,7 @@ priv fn unique_store(mut taken: Set<str>, want: str) -> str {
 /// show them. On a Mac, a file's resource fork is listed as a sidecar file next to it.
 ///
 /// `meter` counts the files and folders looked at, against the drive's count of them when known.
-pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
     let rules = rules_for(all_rules, root)
     let out = Scan { files: [], skipped: [], bytes: 0 }
     let taken: Set<str> = Set.new()
@@ -87,6 +87,7 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { s
         let abs = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
         meter.detail = "${out.files.len()} files, ${fmt_bytes(out.bytes)}  ${if rel.is_empty() { "/" } else { rel.clone() }}"
         meter.tick()
+        Operator.check_pause()?
         let listed = try std.sys.Fs.list(abs)
         let entries = match move listed {
             .Ok(es) => es,
@@ -244,6 +245,11 @@ pub struct CopyMeter {
     pub started_ns: u64,
     pub drawn_ns: u64,
     pub moved_ns: u64,
+    /// See `Progress`: files in the copy, files done, and their measured costs.
+    pub files_total: u64 = 0,
+    pub files_done: u64 = 0,
+    pub file_ns: u64 = 0,
+    pub mib_ns: u64 = 0,
 }
 
 const COPY_CHUNK: u64 = 4_194_304
@@ -261,11 +267,12 @@ const SALVAGE_BLOCK: u64 = 65_536
 /// vanishing, or no byte of it reading, fails `IoError`: that file is recorded as failed and
 /// the copy goes on. A staging error fails `Stop`, because every later file would fail the
 /// same way.
-priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, file_name: str) -> (Digest, CopyMeter, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, file_name: str) -> (Digest, CopyMeter, str) needs { Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
     let p = Progress {
         label: "copy $label", total: m.total, done: m.done, unit_bytes: true,
         started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
         tty: std.sys.Stdio.is_tty(2), detail: file_name.clone(),
+        files_total: m.files_total, files_done: m.files_done, file_ns: m.file_ns, mib_ns: m.mib_ns,
     }
     let from = std.sys.Fs.open(src, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move from)
@@ -279,6 +286,8 @@ priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, f
     let lost: u64 = 0
     let holes: u64 = 0
     loop {
+        // Pausing mid-file loses only this file's copy, which the next pass makes again.
+        Operator.check_pause()?
         buf.clear()
         let n = if !salvaging {
             match try std.sys.Fs.read_some(from, mut buf) {
@@ -319,7 +328,11 @@ priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, f
     p.tick()
     let d = Digest { sha256: std.enc.hex_32(sha.finish()), blake3: std.enc.hex_32(b3.finish()), len: copied }
     let note = if lost == 0 { "" } else { "partly unreadable: ${fmt_bytes(lost)} in $holes places could not be read and are zeros in the copy; the other ${fmt_bytes(copied - lost)} are archived" }
-    (d, CopyMeter { done: p.done, total: p.total, started_ns: p.started_ns, drawn_ns: p.drawn_ns, moved_ns: p.moved_ns }, note)
+    let out = m
+    out.done = p.done
+    out.drawn_ns = p.drawn_ns
+    out.moved_ns = p.moved_ns
+    (d, out, note)
 }
 
 /// How many times a file that changes while it is copied is copied before it counts as unreadable.
@@ -329,7 +342,7 @@ const COPY_TRIES: u64 = 3
 /// copy, match what the drive listed before it. A file that changed (a document saved, a folder
 /// opened in Finder) is copied again with its new size and date. Returns the digest, the meter,
 /// and the date of the copy that held still.
-priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, CopyMeter, i64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, CopyMeter, i64, str) needs { Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
     // A resource fork reports the date of its file, which ingest records for it anyway.
     let fork = e.src.ends_with(FORK_PATH)
     let size = e.size
@@ -354,7 +367,7 @@ priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, C
 /// staged one, so a retry never makes a file worse; the catalog then records the new bytes and
 /// the damage note goes. Once the file is on a disc that has been built, its bytes are settled
 /// and the note stays.
-priv fn retry_damaged(label: str, retry_dir: str, drive_id: i64, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
+priv fn retry_damaged(label: str, retry_dir: str, drive_id: i64, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { Operator, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
     let meter = m
     meter.done += e.size
     let cid = k.content_id
@@ -473,13 +486,13 @@ const BATCH_NS: u64 = 2_000_000_000
 /// Files that cannot be read are recorded as failed and the copy goes on; the drive then stays
 /// open (`ingesting`), and running ingest again retries them. Staging errors and a source that
 /// disappears stop the copy.
-pub fn ingest(h: Home, source: str, label: str) -> IngestReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, FileMeta, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
+pub fn ingest(h: Home, source: str, label: str) -> IngestReport needs { Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, FileMeta, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
     let lock = take_lock(h, "ingest")?
     defer std.sys.Fs.Lock.release(move lock)
     ingest_locked(h, source, label)?
 }
 
-priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, FileMeta, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
+priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, FileMeta, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
     if !valid_label(label) {
         fail Stop { reason: "label '$label' must be letters, digits, '-', '_' or '.', such as HDD-017" }
     }
@@ -506,7 +519,7 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     // does not say), so the scan gets a bar and time left.
     let expect = (try items_on(source)).ok() ?? 0
     let meter = Progress.start("scan $label", expect, false)
-    let sc = scan(source, rules, mut meter)
+    let sc = scan(source, rules, mut meter)?
     meter.finish("looked at ${meter.done} files and folders")
     // An empty folder in /Volumes is often a mount point left by a drive that was unplugged
     // without ejecting. A drive with no files must never be recorded as archived.
@@ -538,14 +551,19 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     std.sys.Fs.make_dir_all(stage_root)?
     let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: skipped.len(), failed: 0 }
     let now = std.sys.Clock.now()
-    let meter = CopyMeter { done: 0, total: sc.bytes, started_ns: now, drawn_ns: 0, moved_ns: now }
+    let meter = CopyMeter { done: 0, total: sc.bytes, started_ns: now, drawn_ns: 0, moved_ns: now, files_total: sc.files.len() }
+    // What a file and a MiB take on this drive, from the files copied so far.
+    let fit = TimeFit {}
     let pending: Vec<Pending> = []
     let flushed_ns = now
     // Digests of files copied this pass that other names hard-link to.
     let linked: Map<str, Digest> = Map.new()
     let link_targets: Set<str> = Set.new()
     for e in sc.files { if !e.link_of.is_empty() { link_targets.insert(e.link_of.clone()) } }
+    let seen: u64 = 0
     for e in sc.files {
+        meter.files_done = seen
+        seen += 1
         if known.lookup(e.rel) is .Some(k) {
             report.already += 1
             meter = if damaged_before.contains(e.rel) { retry_damaged(label, std.path.join(h.staging(), ".retry"), did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
@@ -564,10 +582,17 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
         let parent = std.path.parent(dst) ?? stage_root.clone()
         try { std.sys.Fs.make_dir_all(parent)? } catch { err => fail staging_error(parent, err) }
         let m = meter
+        let began_ns = std.sys.Clock.now()
         let tried: Option<(Digest, CopyMeter, i64, str)> = try {
             .Some(copy_settled(label, e, dst, m)?)
         } catch {
-            Stop { reason } => fail Stop { reason },
+            Stop { reason } => {
+                // A pause, or staging failing: what is copied so far goes in the catalog, so
+                // the next pass starts after it.
+                let _ = try std.sys.Fs.remove(dst)
+                let _: Option<u64> = try flush(drive.id, label, mut pending)
+                fail Stop { reason }
+            },
             std.sys.IoError { kind, path } => {
                 meter.done += e.size
                 let _ = try std.sys.Fs.remove(dst)
@@ -606,6 +631,10 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
             report.copied += 1
         }
         let t = std.sys.Clock.now()
+        fit.add(e.size, t - began_ns)
+        let (file_ns, mib_ns) = fit.costs()
+        meter.file_ns = file_ns
+        meter.mib_ns = mib_ns
         if pending.len() >= BATCH_FILES || t - flushed_ns >= BATCH_NS {
             report.duplicates += flush(drive.id, label, mut pending)?
             flushed_ns = t
@@ -686,7 +715,7 @@ priv fn known_left_out(rules: [Rule], rel: str) -> bool {
 
 /// A file the catalog already holds needs its staged copy until it is on a verified disc. If
 /// that copy is missing or the wrong size, copy it again and check it against the catalog.
-priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, sql.Error, Stop } {
+priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { Operator, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, sql.Error, Stop } {
     let meter = m
     meter.done += e.size
     if k.state == "lost" && !k.stage_path.is_empty() { return rescue_from_drive(label, e, k, m)? }
@@ -711,7 +740,7 @@ priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMete
 /// A file whose bytes the archive lost (their staged copy went bad before a burn, with the
 /// drive unplugged) is here on its drive again: copies it once more and, when the copy matches
 /// the catalog, queues it for a disc. Otherwise it stays lost and listed.
-priv fn rescue_from_drive(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
+priv fn rescue_from_drive(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { Operator, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
     let meter = m
     meter.done += e.size
     // Another name of the same bytes, earlier in this pass, may have brought them back already.
@@ -821,7 +850,7 @@ priv fn sample_drive(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "ingest copies, hashes, dedups and records skipped folders" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         sample_drive("/src")?
         let h = Home { root: "/home" }
@@ -849,7 +878,7 @@ test "ingest copies, hashes, dedups and records skipped folders" {
 }
 
 test "a retry interrupted after the scan does not forget an unreadable file" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
@@ -872,7 +901,7 @@ test "a retry interrupted after the scan does not forget an unreadable file" {
 }
 
 test "a drive resumes after a new rule covers files an earlier pass copied, and keeps them" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
@@ -894,7 +923,7 @@ test "a drive resumes after a new rule covers files an earlier pass copied, and 
 }
 
 test "a read failure in a folder a new rule skips no longer keeps the drive open" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
@@ -910,7 +939,7 @@ test "a read failure in a folder a new rule skips no longer keeps the drive open
 }
 
 test "an HFS+ volume's hidden hard-link store is not a folder that could not be read" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
@@ -927,7 +956,7 @@ test "an HFS+ volume's hidden hard-link store is not a folder that could not be 
 }
 
 test "retrying another file cannot clear a lost staging copy" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
@@ -948,7 +977,7 @@ test "retrying another file cannot clear a lost staging copy" {
 }
 
 test "ingest again with the same label refuses once the drive is staged" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         sample_drive("/src")?
         let h = Home { root: "/home" }
@@ -965,7 +994,7 @@ test "ingest again with the same label refuses once the drive is staged" {
 }
 
 test "a read error partway through a file is read again in pieces and the whole file is kept" {
-    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let big: Vec<u8> = Vec.filled(200_000, 0)
         for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
@@ -983,7 +1012,7 @@ test "a read error partway through a file is read again in pieces and the whole 
 }
 
 test "a damaged file already on a built disc stays a problem through a retry" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
@@ -1001,7 +1030,7 @@ test "a damaged file already on a built disc stays a problem through a retry" {
 }
 
 test "a hard-linked file is recorded under every name and staged once" {
-    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         std.sys.Fs.make_dir_all("/src/A")?
         std.sys.Fs.make_dir_all("/src/B")?
@@ -1024,7 +1053,7 @@ test "a hard-linked file is recorded under every name and staged once" {
 }
 
 test "a retry reads a damaged file again and keeps the clean copy" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
@@ -1052,7 +1081,7 @@ test "a retry reads a damaged file again and keeps the clean copy" {
 }
 
 test "a clean retry of a damaged file brings back the same bytes another drive lost" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
         let h = Home { root: "/home" }
         // HDD-002's copy of y.bin has holes, and a read failure keeps the drive open.
@@ -1085,5 +1114,41 @@ test "a clean retry of a damaged file brings back the same bytes another drive l
         assert problem_count(two.id)? == 0
         // HDD-001 no longer counts x.bin as not archived: its bytes are queued again.
         assert problem_count(find_drive("HDD-001")?.get()?.id)? == 0
+    }
+}
+
+/// Asks for a pause on the `n`th time spoon checks, counting in `/pause-checks`.
+priv layer PauseAt(n: u64): Operator needs { std.sys.Fs } {
+    fn wait_for(prompt: str) fails { Stop } { let _ = prompt }
+    fn notify(title: str, message: str) {
+        let _ = title
+        let _ = message
+    }
+    fn check_pause() fails { Stop } {
+        let seen = std.num.parse_u64((try std.sys.Fs.read_text("/pause-checks")).ok() ?? "0") ?? 0
+        let _ = try std.sys.write_text("/pause-checks", "${seen + 1}")
+        if seen + 1 == n { fail Stop { reason: "Paused." } }
+    }
+}
+
+test "pausing an archive keeps what it copied, and archiving again finishes the drive" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all("/src/Photos")?
+        for i in 0..10 { std.sys.write_text("/src/Photos/p$i.jpg", "photo number $i")? }
+        // Each file's copy checks at least twice, so the tenth check falls inside a later file.
+        let paused: Option<IngestReport> = provide { PauseAt(10) } { try ingest(h, "/src", "HDD-001") }
+        assert paused is .None
+        let kept = totals()?.files
+        assert kept > 0 && kept < 10
+        let d = find_drive("HDD-001")?.get()?
+        assert d.state == "ingesting"
+        let r = provide { Operator.Auto } { ingest(h, "/src", "HDD-001")? }
+        assert r.already == kept.to_u64()
+        assert r.copied + r.already == 10
+        assert r.failed == 0
+        assert find_drive("HDD-001")?.get()?.state == "staged"
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/Photos/p9.jpg")? == "photo number 9"
     }
 }
