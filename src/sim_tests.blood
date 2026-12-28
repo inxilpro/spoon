@@ -582,7 +582,7 @@ test "the part of a split file still waiting for a disc counts as queued" {
 }
 
 test "a disc that is built but not burned goes back in the queue, and its split file still rejoins" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
         let big: Vec<u8> = Vec.filled(20_000, 0)
         for i in 0..big.len() { big[i] = (i * 13 % 251).to_u8() }
