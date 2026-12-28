@@ -316,16 +316,20 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
         },
         .PickToggle(node) => {
             let f = a.pick_folder
+            let rows: Vec<u64> = []
+            for r in a.picks.rows { rows.push(r.node) }
             a.picks = std.sync.Shared.with_mutex<Board, PickView>(board, |mut b: Board| -> PickView {
                 b.pick.toggle(node)
-                b.pick.view(f)
+                b.pick.refresh(f, rows)
             })
         },
         .PickClear => {
             let f = a.pick_folder
+            let rows: Vec<u64> = []
+            for r in a.picks.rows { rows.push(r.node) }
             a.picks = std.sync.Shared.with_mutex<Board, PickView>(board, |mut b: Board| -> PickView {
                 b.pick.clear()
-                b.pick.view(f)
+                b.pick.refresh(f, rows)
             })
         },
     }

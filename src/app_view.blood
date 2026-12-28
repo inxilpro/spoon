@@ -252,6 +252,14 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     draw_labels(a, mut v, lk)
 }
 
+/// `part` as a whole percentage of `whole`, never 0% or 100% unless it is.
+priv fn share(part: u64, whole: u64) -> str {
+    if whole == 0 || part == 0 { return "0%" }
+    if part >= whole { return "100%" }
+    let pct = std.num.min(std.num.max(part * 100 / whole, 1), 99)
+    "$pct%"
+}
+
 /// Most picks the review list shows; the rest are summed.
 priv const CHOSEN_SHOWN: u64 = 40
 /// Width of the size bars, in points.
@@ -288,6 +296,9 @@ priv fn draw_picker(a: App, mut v: ui.View<Msg>, lk: Looks) {
             if p.picks > 0 { ui.kit.button(mut v, "keep", "Keep everything", secondary(false), .Dark, Msg.PickClear) }
             ui.kit.button(mut v, "stop", "Stop", secondary(false), .Dark, Msg.StopRun)
         }
+        // The folder whose pick skips the open folder: the open folder, or one above it.
+        let pick_name = ""
+        for c in p.crumbs { if p.folder_pick == .Some(c.node) { pick_name = c.name.clone() } }
         v.row("crumbs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             for i in 0..p.crumbs.len() {
                 let c = p.crumbs[i]
@@ -300,12 +311,26 @@ priv fn draw_picker(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 }
             }
             v.space()
-            v.text("total", fmt_bytes(p.folder_bytes), lk.muted)
+            let total = if p.folder_inside { "${fmt_bytes(p.folder_bytes)} skipped" } else if p.folder_left < p.folder_bytes { "${fmt_bytes(p.folder_left)} of ${fmt_bytes(p.folder_bytes)} kept" } else { fmt_bytes(p.folder_bytes) }
+            v.text("total", total, if p.folder_left < p.folder_bytes { lk.skip } else { lk.muted })
+            // Skipping the open folder from inside it, after looking at what it holds.
+            let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            match p.folder_pick {
+                .Some(n) => {
+                    ui.kit.button(mut v, "keepf", if n == p.folder { "Keep this folder" } else { "Keep $pick_name" }, small, .Dark, Msg.PickToggle(n))
+                },
+                .None => if p.folder != 0 { ui.kit.button(mut v, "skipf", "Skip this folder", small, .Dark, Msg.PickToggle(p.folder)) },
+            }
         }
-        if p.folder_inside { v.text("inside", "This whole folder is skipped. Untick it, or the folder it is in, to keep what is here.", lk.skip) }
+        match p.folder_pick {
+            .Some(n) => v.text("inside", if n == p.folder { "This whole folder is skipped. Keep it to choose what is here instead." } else { "This folder is skipped with $pick_name. Keep $pick_name to choose what is here instead." }, lk.skip),
+            .None => {},
+        }
         v.col("rows", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
             if p.rows.is_empty() { v.text("none", "No files here.", lk.muted) }
-            let biggest = if p.rows.is_empty() { 1 } else { std.num.max(p.rows[0].bytes, 1) }
+            // Rows sort by what is kept, so the biggest folder may be further down.
+            let biggest: u64 = 1
+            for r in p.rows { biggest = std.num.max(biggest, r.bytes) }
             for r in p.rows {
                 let skipped = r.mark == PickMark.Picked || r.mark == PickMark.Inside
                 v.row("r${r.node}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -324,12 +349,15 @@ priv fn draw_picker(a: App, mut v: ui.View<Msg>, lk: Looks) {
                         v.row("name", ui.Box { style: lk.row }) { mut v => v.text("t", "📄  ${r.name}", name_st) }
                     }
                     v.col("note", ui.Box { w: .Fixed { pt: 150.0 }, align: .End }) { mut v =>
-                        let note = if r.mark == PickMark.Inside { "skipped with its folder" } else if r.mark == PickMark.Picked { "skipped" } else if r.mark == PickMark.Partly { "some skipped" } else if r.copied >= r.bytes && r.bytes > 0 { "copied before" } else if r.copied > 0 { "partly copied before" } else { "" }
+                        let note = if r.mark == PickMark.Inside { "skipped with its folder" } else if r.mark == PickMark.Picked { "skipped" } else if r.mark == PickMark.Partly { "${fmt_bytes(r.bytes - r.left)} (${share(r.bytes - r.left, r.bytes)}) skipped" } else if r.copied >= r.bytes && r.bytes > 0 { "copied before" } else if r.copied > 0 { "partly copied before" } else { "" }
                         v.text("t", note, if skipped || r.mark == PickMark.Partly { lk.skip } else { lk.muted })
                     }
                     v.stack("bar", ui.Box { w: .Fixed { pt: BAR_W }, h: .Fixed { pt: 6.0 }, style: track }) { mut v =>
+                        // Amber for what is skipped, blue over it for what is kept.
                         let w = (r.bytes.to_f64() / biggest.to_f64() * BAR_W.to_f64()).to_f32()
-                        v.rect("f", ui.Box { w: .Fixed { pt: std.num.max(w, 2.0) }, h: .Fill, style: if skipped { fill_skip } else { fill } })
+                        let kept = (r.left.to_f64() / biggest.to_f64() * BAR_W.to_f64()).to_f32()
+                        if r.left < r.bytes { v.rect("s", ui.Box { w: .Fixed { pt: std.num.max(w, 2.0) }, h: .Fill, style: fill_skip }) }
+                        if r.left > 0 { v.rect("f", ui.Box { w: .Fixed { pt: std.num.max(kept, 2.0) }, h: .Fill, style: fill }) }
                     }
                     v.col("size", ui.Box { w: .Fixed { pt: 150.0 }, align: .End }) { mut v =>
                         v.text("t", if r.dir { "${fmt_bytes(r.bytes)} · ${count(r.files.to_i64(), "file")}" } else { fmt_bytes(r.bytes) }, lk.body)

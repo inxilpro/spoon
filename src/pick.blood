@@ -21,8 +21,9 @@ pub struct PickNode {
     pub copied: u64 = 0,
     pub copied_files: u64 = 0,
     pub picked: bool = false,
-    /// How many picked items are inside it.
+    /// How many picked items are inside it, and their bytes.
     pub picked_below: u64 = 0,
+    pub skipped_below: u64 = 0,
 }
 
 pub struct PickTree {
@@ -55,6 +56,9 @@ pub struct PickRow {
     pub files: u64,
     pub bytes: u64,
     pub copied: u64,
+    /// Its bytes the picks keep: all of them, none when it is skipped, or what is left of a
+    /// folder with picks inside. Rows sort by it.
+    pub left: u64,
     pub mark: PickMark,
 }
 
@@ -75,9 +79,12 @@ pub struct PickView {
     /// The folder's items past the rows shown, and their bytes.
     pub more: u64 = 0,
     pub more_bytes: u64 = 0,
-    /// The folder's own size, and whether it is inside a picked folder.
+    /// The folder's own size and what the picks keep of it, whether it is skipped (itself or
+    /// with a folder above it), and the pick that skips it.
     pub folder_bytes: u64 = 0,
+    pub folder_left: u64 = 0,
     pub folder_inside: bool = false,
+    pub folder_pick: Option<u64> = .None,
     /// The whole drive, and what earlier passes copied of it.
     pub files: u64 = 0,
     pub bytes: u64 = 0,
@@ -229,10 +236,28 @@ priv fn PickTree.set(mut t: PickTree, node: u64, on: bool) {
         t.saved_files -= files
         t.saved_bytes -= saved
     }
+    // Picking a folder first puts back the picks inside it, so no byte counts twice.
+    let bytes = t.nodes[node].bytes
     let at = node
     while at != 0 {
         at = t.nodes[at].parent
-        if on { t.nodes[at].picked_below += 1 } else { t.nodes[at].picked_below -= 1 }
+        if on {
+            t.nodes[at].picked_below += 1
+            t.nodes[at].skipped_below += bytes
+        } else {
+            t.nodes[at].picked_below -= 1
+            t.nodes[at].skipped_below -= bytes
+        }
+    }
+}
+
+/// The picked folder that skips `node`: itself, or the folder above it.
+pub fn PickTree.pick_of(t: PickTree, node: u64) -> Option<u64> {
+    let at = node
+    loop {
+        if t.nodes[at].picked { return .Some(at) }
+        if at == 0 { return .None }
+        at = t.nodes[at].parent
     }
 }
 
@@ -268,15 +293,49 @@ pub fn PickTree.clear(mut t: PickTree) {
     for i in 0..t.nodes.len() { if t.nodes[i].picked { t.set(i, false) } }
 }
 
+/// The bytes of `node` the picks keep; `inside` when a folder above it is picked.
+priv fn PickTree.kept(t: PickTree, node: u64, inside: bool) -> u64 {
+    if inside || t.nodes[node].picked { 0 } else { t.nodes[node].bytes - t.nodes[node].skipped_below }
+}
+
 priv fn PickTree.row(t: PickTree, node: u64, inside: bool) -> PickRow {
     let n = t.nodes[node]
     let mark = if inside { PickMark.Inside } else if n.picked { PickMark.Picked } else if n.picked_below > 0 { PickMark.Partly } else { PickMark.Kept }
-    PickRow { node, name: n.name.clone(), path: t.path(node), dir: n.dir, files: n.files, bytes: n.bytes, copied: n.copied, mark }
+    let left = t.kept(node, inside)
+    PickRow { node, name: n.name.clone(), path: t.path(node), dir: n.dir, files: n.files, bytes: n.bytes, copied: n.copied, left, mark }
 }
 
-/// What the window shows with `folder` open.
+/// What the window shows with `folder` open: its items by what the picks keep of them, biggest
+/// first, so a folder that is mostly skipped sinks.
 pub fn PickTree.view(t: PickTree, folder: u64) -> PickView {
     let f = if folder < t.nodes.len() && t.nodes[folder].dir { folder } else { 0 }
+    if t.nodes.is_empty() { return t.view_in(f, []) }
+    let inside = t.pick_of(f) is .Some(_)
+    let order: Vec<u64> = t.nodes[f].children.clone()
+    order.sort_by { a, b =>
+        let la = t.kept(a, inside)
+        let lb = t.kept(b, inside)
+        if la != lb { lb.cmp(la) } else if t.nodes[a].bytes != t.nodes[b].bytes { t.nodes[b].bytes.cmp(t.nodes[a].bytes) } else { t.nodes[a].name.cmp(t.nodes[b].name) }
+    }
+    t.view_in(f, order)
+}
+
+/// The same folder after a pick changes, with its rows where they were, so ticking a row never
+/// moves the rows under the pointer. Opening the folder again sorts it afresh.
+pub fn PickTree.refresh(t: PickTree, folder: u64, rows: [u64]) -> PickView {
+    if folder >= t.nodes.len() || !t.nodes[folder].dir { return t.view(0) }
+    let order: Vec<u64> = []
+    for n in rows { order.push(n) }
+    let shown: Map<u64, bool> = Map.new()
+    for n in order { shown.insert(n, true) }
+    let rest: Vec<u64> = []
+    for c in t.nodes[folder].children { if !shown.contains(c) { rest.push(c) } }
+    for c in rest { order.push(c) }
+    t.view_in(folder, order)
+}
+
+priv fn PickTree.view_in(t: PickTree, folder: u64, order: Vec<u64>) -> PickView {
+    let f = folder
     let out = PickView { label: t.label.clone(), folder: f, picks: t.picks, saved_files: t.saved_files, saved_bytes: t.saved_bytes }
     if t.nodes.is_empty() { return out }
     let root = t.nodes[0]
@@ -285,8 +344,10 @@ pub fn PickTree.view(t: PickTree, folder: u64) -> PickView {
     out.copied = root.copied
     out.copied_files = root.copied_files
     out.folder_bytes = t.nodes[f].bytes
-    let inside = t.nodes[f].picked || t.inside_pick(f)
+    out.folder_pick = t.pick_of(f)
+    let inside = out.folder_pick is .Some(_)
     out.folder_inside = inside
+    out.folder_left = t.kept(f, inside)
     let up: Vec<u64> = []
     let at = f
     loop {
@@ -299,8 +360,6 @@ pub fn PickTree.view(t: PickTree, folder: u64) -> PickView {
         i -= 1
         out.crumbs.push(PickCrumb { node: up[i], name: t.nodes[up[i]].name.clone() })
     }
-    let order: Vec<u64> = t.nodes[f].children.clone()
-    order.sort_by { a, b => if t.nodes[a].bytes != t.nodes[b].bytes { t.nodes[b].bytes.cmp(t.nodes[a].bytes) } else { t.nodes[a].name.cmp(t.nodes[b].name) } }
     for c in order {
         if out.rows.len() < PICK_ROWS {
             out.rows.push(t.row(c, inside))
@@ -474,4 +533,43 @@ test "a resource fork goes with its file" {
     assert v.rows[0].files == 1
     t.toggle(v.rows[0].node)
     assert t.left_out() == [true, true, false]
+}
+
+test "a folder sorts by what the picks keep of it, and the open folder can be skipped from inside" {
+    let files = [
+        entry("Video/tape1.dv", 5000), entry("Video/tape2.dv", 3000), entry("Video/Old/tape0.dv", 100),
+        entry("Music/album.flac", 2000), entry("notes.txt", 7),
+    ]
+    let t = pick_tree("HDD-001", files, Map.new())
+    let video = t.find("Video").get()?
+    let old = t.find("Video/Old").get()?
+    assert t.view(0).rows[0].name == "Video"
+    t.pick_path("Video/tape1.dv")
+    t.pick_path("Video/tape2.dv")
+    let v = t.view(0)
+    assert v.rows[0].name == "Music"
+    assert v.rows[1].name == "Video"
+    assert v.rows[1].left == 100
+    assert v.rows[1].bytes == 8100
+    assert v.rows[1].mark == PickMark.Partly
+    assert v.folder_left == 2107
+    // Skipping the open folder replaces the picks inside it; its bytes count once.
+    let inner = t.view(video)
+    assert inner.folder_pick is .None
+    t.toggle(inner.folder)
+    assert t.picks == 1
+    assert t.view(0).folder_left == 2007
+    assert t.view(video).folder_pick == .Some(video)
+    assert t.view(video).folder_left == 0
+    assert t.view(old).folder_pick == .Some(video)
+    // Ticking keeps the rows where they were; opening the folder again sorts them.
+    let rows: Vec<u64> = []
+    for r in v.rows { rows.push(r.node) }
+    let kept = t.refresh(0, rows)
+    assert kept.rows[1].name == "Video"
+    assert kept.rows[1].left == 0
+    assert t.view(0).rows[2].name == "Video"
+    t.toggle(video)
+    assert t.view(0).folder_left == 10107
+    assert t.view(0).rows[0].name == "Video"
 }
