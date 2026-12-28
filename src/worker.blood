@@ -43,6 +43,8 @@ pub enum Job {
     Burn { finish: bool },
     /// Check the burner, the disc in it, the tools and free space.
     Doctor,
+    /// Archive a drive without the files spoon could not read.
+    Accept { label: str },
 }
 
 /// Practice mode keeps its own catalog, staging and images beside the real ones and burns
@@ -57,6 +59,7 @@ pub fn Work.title(w: Work) -> str {
         .Ingest { source, label } => "Copying $label from $source",
         .Burn { finish } => if finish { "Burning the queued files" } else { "Burning full discs" },
         .Doctor => "Checking the burner",
+        .Accept { label } => "Archiving $label without the files it could not read",
     }
     if w.practice { "$t (practice)" } else { t }
 }
@@ -65,7 +68,7 @@ pub fn Work.title(w: Work) -> str {
 const LOG_KEEP: u64 = 400
 
 /// Runs jobs from `board` until the window closes.
-pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let quit = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit })
         if quit { break }
@@ -98,7 +101,7 @@ pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs,
 }
 
 /// Runs one job and says how it ended.
-priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str, bool) needs { FileMeta, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let h = w.home.clone()
     let log_path = std.path.join(h.root, "spoon.log")
     let r = try {
@@ -109,14 +112,20 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
             let summary = match w.job {
                 .Ingest { source, label } => {
                     let rep = ingest(h, source, label)?
-                    let copied = "$label: ${rep.copied} files copied (${fmt_bytes(rep.bytes)}), ${rep.duplicates} duplicates, ${rep.failed} could not be read"
+                    let copied = "$label: ${rep.copied} files copied (${fmt_bytes(rep.bytes)}), ${rep.duplicates} duplicates"
+                    let unread = if rep.failed == 0 { "" } else { " ${rep.failed} files could not be read, so $label waits: plug it in and archive it again to retry them, or archive it without them." }
                     let b = burn_discs(h, false, w.practice)?
-                    "$copied. $b"
+                    "$copied.$unread $b"
                 },
                 .Burn { finish } => burn_discs(h, finish, w.practice)?,
                 .Doctor => {
                     doctor_report(h.root)?
                     "Check finished."
+                },
+                .Accept { label } => {
+                    let n = accept_failures(label)?
+                    let b = burn_discs(h, false, w.practice)?
+                    "$label will be archived without the $n files or folders Spoon could not read. $b"
                 },
             }
             say_err(summary)
@@ -145,7 +154,7 @@ priv fn burn_discs(h: Home, finish: bool, practice: bool) -> str needs { sql.Db,
     }
     let s = if r.verified.is_empty() { "No disc burned: Spoon waits until a disc is nearly full." } else { "Burned and verified: ${std.text.join(r.verified, ", ")}. Write each label on its disc and set it aside." }
     if !r.coasters.is_empty() { s.push(" Set aside (coasters): ${std.text.join(r.coasters, ", ")}.") }
-    if !r.drives_done.is_empty() { s.push(" Fully archived: ${std.text.join(r.drives_done, ", ")}.") }
+    if !r.drives_done.is_empty() { s.push(" Every file Spoon copied from ${std.text.join(r.drives_done, ", ")} is now on verified discs. Keep the drive until you have a second copy.") }
     s
 }
 
@@ -171,6 +180,15 @@ pub layer PracticeBurner: Burner needs { Burner, Operator } {
     }
     fn eject(m: Mounted) fails { ToolError } {
         Burner.eject(m)?
+    }
+    fn mount_image(image: str) -> Mounted fails { ToolError } {
+        Burner.mount_image(image)?
+    }
+    fn unmount_image(m: Mounted) fails { ToolError } {
+        Burner.unmount_image(m)?
+    }
+    fn check_catalog(gz: str) fails { ToolError } {
+        Burner.check_catalog(gz)?
     }
 }
 

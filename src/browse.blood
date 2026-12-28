@@ -10,6 +10,16 @@ pub struct Overview {
     pub pending: str = ""
     /// Bytes of queued files that fit on one disc.
     pub disc_budget: u64 = 0
+    /// Drives whose copy finished but left files it could not read.
+    pub waiting: Vec<Unread> = []
+}
+
+/// A drive waiting on files spoon could not read: retry, or archive it without them.
+@derive(sql.Row, Eq, Show)
+pub struct Unread {
+    pub label: str,
+    pub source: str,
+    pub problems: i64,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -60,7 +70,13 @@ pub fn overview() -> Overview needs { sql.Db } fails { sql.Error } {
     let drives = sql"SELECT id, label, source, state, files, bytes FROM drives ORDER BY label".query_as<DriveRow>()?
     let discs = sql"SELECT label, state, used, COALESCE(verified_at, burned_at, created_at) AS at, note FROM discs ORDER BY id DESC".query_as<DiscInfo>()?
     let pending = match next_disc()? { .Some(d) => d.label, .None => "" }
-    Overview { totals: totals()?, drives, discs, pending }
+    let waiting = sql"""
+SELECT d.label AS label, d.source AS source, count(*) AS problems
+FROM drives d JOIN skipped s ON s.drive_id = d.id
+WHERE d.state = 'ingesting' AND d.pass_done = 1 AND s.kind IN ('failed', 'unreadable')
+GROUP BY d.id ORDER BY d.label
+""".query_as<Unread>()?
+    Overview { totals: totals()?, drives, discs, pending, waiting }
 }
 
 /// The paths under `prefix` sort between these two strings.
@@ -125,15 +141,21 @@ pub fn where_text(state: str, discs: str) -> str {
 test "a listing shows the folder's own files, its subfolders with totals, and what was skipped" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
-        let d = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
-        let other = begin_drive("HDD-002", "/Volumes/B", "", "", 0, "")?
+        let d = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
+        let other = begin_drive("HDD-002", "/Volumes/B", no_volume_id(), "")?
         let n: u64 = 0
         for p in ["top.txt", "Photos/a.jpg", "Photos/b.jpg", "Photos/2019/c.jpg", "Photos0/d.txt", "Zoë/é.txt", "Zoë/sub/f.txt"] {
             n += 1
-            let _ = record_file(d.id, p, n, 0, hash_bytes(std.bytes.of_str(p)), "/s/$p", "HDD-001/$p")?
+            let _ = record_file(d.id, p, n, 0, plain_file(), hash_bytes(std.bytes.of_str(p)), "/s/$p", "HDD-001/$p")?
         }
-        let _ = record_file(other.id, "Photos/x.jpg", 9, 0, hash_bytes(b"x"), "/s/x", "HDD-002/Photos/x.jpg")?
-        record_skip(d.id, "Photos/.Trashes", "rule .Trashes", 3, 300)?
+        let _ = record_file(other.id, "Photos/x.jpg", 9, 0, plain_file(), hash_bytes(b"x"), "/s/x", "HDD-002/Photos/x.jpg")?
+        record_skip(d.id, "Photos/.Trashes", SkipKind.Rule, "rule .Trashes", 3, 300)?
+        record_skip(d.id, "Photos/bad.jpg", SkipKind.Failed, "copy failed: Input/output error", 1, 500)?
+        let _ = sql"UPDATE drives SET pass_done = 1".exec()?
+        let ov = overview()?
+        assert ov.waiting.len() == 1
+        assert ov.waiting[0].label == "HDD-001"
+        assert ov.waiting[0].problems == 1
 
         let root = list_folder(d.id, "")?
         assert root.files.len() == 1
@@ -152,8 +174,9 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
         assert photos.files[1].name == "b.jpg"
         assert photos.folders.len() == 1
         assert photos.folders[0].name == "2019"
-        assert photos.skipped.len() == 1
+        assert photos.skipped.len() == 2
         assert photos.skipped[0].path == "Photos/.Trashes"
+        assert photos.skipped[1].path == "Photos/bad.jpg"
 
         // Character positions, not bytes, after a non-ASCII folder name.
         let zoe = list_folder(d.id, "Zoë/")?

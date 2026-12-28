@@ -7,7 +7,7 @@ with macOS, and then reads every file back from the disc and checks its hash. A 
 the check becomes a coaster, and its files go onto the next disc.
 
 Spoon is a Mac app and a command-line tool, both written in [Blood](https://blood-lang.org),
-which is early pre-alpha. **Version 0.0.1 has not yet burned a real disc.** It has been tested with a fake
+which is early pre-alpha. **Version 0.0.2 has not yet burned a real disc.** It has been tested with a fake
 burner that builds and mounts real disc images. See [Before you trust it](#before-you-trust-it).
 
 ## The app

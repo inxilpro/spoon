@@ -60,6 +60,7 @@ pub enum Msg {
     Start,
     Burn(bool),
     Doctor,
+    Accept(str),
     Continue,
     StopRun,
     Close,
@@ -130,6 +131,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
         },
         .Burn(finish) => a.start(board, Job.Burn { finish }),
         .Doctor => a.start(board, Job.Doctor),
+        .Accept(label) => a.start(board, Job.Accept { label }),
         .Continue => answer(board, .Continue),
         .StopRun => answer(board, .Stop),
         .Close => {

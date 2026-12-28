@@ -140,6 +140,7 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
             if a.failed || a.keep_log { draw_log(a, mut v, lk, 12) }
         }
     }
+    draw_unread(a, mut v, lk, busy)
     draw_drives(a, mut v, lk, busy)
     draw_queue(a, mut v, lk, busy)
     draw_discs(a, mut v, lk)
@@ -149,6 +150,18 @@ priv fn draw_log(a: App, mut v: ui.View<Msg>, lk: Looks, n: u64) {
     let from = if a.log.len() > n { a.log.len() - n } else { 0 }
     v.col("log", ui.Box { gap: 2.0 }) { mut v =>
         for i in from..a.log.len() { v.text("l$i", a.log[i], lk.mono) }
+    }
+}
+
+priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
+    for u in a.ov.waiting {
+        v.col("unread-${u.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
+            v.text("t", "${u.label} has ${count(u.problems, "unreadable item")}", lk.big)
+            v.text("b", "Its other files are copied, but ${u.label} is not archived until you decide. Plug ${u.source} in and archive it again to retry them, or archive it without them. The Catalog tab lists them under the drive in red.", lk.body)
+            v.row("r", ui.Box { gap: 10.0 }) { mut v =>
+                ui.kit.button(mut v, "accept", "Archive ${u.label} without them", secondary(busy), .Dark, Msg.Accept(u.label.clone()))
+            }
+        }
     }
 }
 
@@ -164,8 +177,8 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                     v.text("name", vol.name, lk.body)
                     let note = match vol.state {
                         "" => "Not archived yet",
-                        "ingesting" => "${vol.label}: partly copied. Archive it again to finish the copy.",
-                        "backed_up" => "${vol.label}: fully archived on verified discs",
+                        "ingesting" => "${vol.label}: not finished. Archive it again to finish the copy or retry what could not be read.",
+                        "backed_up" => "${vol.label}: every copied file is on verified discs",
                         _ => "${vol.label}: copied, waiting for discs",
                     }
                     v.text("state", note, lk.muted)

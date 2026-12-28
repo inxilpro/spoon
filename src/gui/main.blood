@@ -4,7 +4,7 @@ namespace spoon.gui
 /// thread runs one job at a time (`spoon.worker`); the window polls its board, lists mounted
 /// drives, and reads the catalog for search and browsing (`spoon.App`).
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, spoon.XattrSys, spoon.FileMeta.Live } {
         let board = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
         scope {
             let w = fork { spoon.worker(board) }
