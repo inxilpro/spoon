@@ -3,12 +3,21 @@ namespace spoon
 /// The companion's settings, kept in the real home even in practice mode: its host, Spoon's
 /// public key for it, the host key it showed when it was paired, and the SSH config Spoon
 /// writes for each connection. The private key is in the Keychain (`Keychain`), never here.
+/// Read from the environment once, on the main thread, since threads may not read it.
+@derive(Eq, Show)
 pub struct Companion {
     pub dir: str,
+    /// The user's temporary folder and home, for the agent's socket and for ssh.
+    pub tmp: str = "/tmp",
+    pub home: str = "/",
 }
 
 pub fn companion_settings() -> Companion needs { std.sys.Env } {
-    Companion { dir: std.path.join(home_from_env().root, "companion") }
+    Companion {
+        dir: std.path.join(home_from_env().root, "companion"),
+        tmp: std.sys.Env.var("TMPDIR") ?? "/tmp",
+        home: std.sys.Env.var("HOME") ?? "/",
+    }
 }
 
 pub fn Companion.host_file(c: Companion) -> str { std.path.join(c.dir, "host") }
@@ -32,12 +41,12 @@ pub service Keychain {
     fn delete(account: str);
 }
 
-/// The login Keychain, through `mac/native_mac.m`: a generic password for service
+/// The login Keychain, through `mac/native_mac.m` (SecItem calls are thread-safe): a generic password for service
 /// com.cmorrell.spoon, on this Mac only.
-pub extern service KeychainSys {
-    @target(os = "macos") pub fn get(account: [u8], mut out: [u8]) -> i32 = "spoon_keychain_get"
-    @target(os = "macos") pub fn put(account: [u8], secret: [u8]) -> i32 = "spoon_keychain_put"
-    @target(os = "macos") pub fn delete(account: [u8]) -> i32 = "spoon_keychain_delete"
+pub shareable extern service KeychainSys {
+    @target(os = "macos") fn get(account: [u8], mut out: [u8]) -> i32 = "spoon_keychain_get";
+    @target(os = "macos") fn put(account: [u8], secret: [u8]) -> i32 = "spoon_keychain_put";
+    @target(os = "macos") fn delete(account: [u8]) -> i32 = "spoon_keychain_delete";
 }
 
 pub layer Keychain.Mac: Keychain needs { KeychainSys } {
@@ -76,12 +85,12 @@ pub layer Keychain.File(move path: str): Keychain needs { std.sys.Fs } {
 ///
 /// `ssh-keygen` can only write files, so the pair is made in a fresh private folder and the
 /// private half deleted as soon as it is read.
-pub fn companion_key(c: Companion) -> str needs { Keychain, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn companion_key(c: Companion) -> str needs { Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(c.dir)?
     if Keychain.get(KEYCHAIN_ACCOUNT) is .Some(_) {
         if (try std.sys.Fs.read_text(c.public_key())).ok() is .Some(pk) { return pk.trim() }
     }
-    let tmp = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "spoon-key-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let tmp = std.path.join(c.tmp, "spoon-key-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
     std.sys.Fs.create_dir_mode(tmp, 448)?
     let key = std.path.join(tmp, "id")
     let made = try run_ok("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "spoon", "-f", key.clone()])
@@ -153,25 +162,25 @@ priv fn end_child(move slot: Option<std.sys.IoChild>, wait: bool) needs { std.sy
     }
 }
 
-priv fn child_env(sock: str) -> Vec<str> needs { std.sys.Env } {
-    ["SSH_AUTH_SOCK=$sock", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=${std.sys.Env.var("HOME") ?? "/"}"]
+priv fn child_env(c: Companion, sock: str) -> Vec<str> {
+    ["SSH_AUTH_SOCK=$sock", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=${c.home}"]
 }
 
 /// Connects to the paired companion and checks that its agent speaks this wire version.
-pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let host = c.host()
     if host.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, "no companion is set up") }
     let .Some(key) = Keychain.get(KEYCHAIN_ACCOUNT) else { fail std.sys.io(std.sys.IoKind.NotFound, "Spoon's key for the companion is not in the Keychain; set the companion up again") }
     std.sys.Fs.make_dir_all(c.dir)?
     // A Unix socket path must stay short, so it goes in the temporary folder.
-    let sock = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "spoon-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}.sock")
+    let sock = std.path.join(c.tmp, "spoon-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}.sock")
     let _ = try std.sys.Fs.remove(sock)
     std.sys.Fs.write(c.ssh_config(), std.bytes.of_str(ssh_config_text(c, host, sock)))?
     let conn = SshConn { sock: sock.clone() }
     let started = try {
         let a = std.sys.command("/usr/bin/ssh-agent")
         for x in ["-D", "-a", sock.clone()] { std.sys.arg(mut a, x) }
-        a.env = .Some(child_env(sock))
+        a.env = .Some(child_env(c, sock))
         put_child(mut conn.agent, std.sys.spawn_io(a, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?)
         let waited: u64 = 0
         while !(std.sys.Fs.exists(sock) ?? false) {
@@ -181,7 +190,7 @@ pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sy
         }
         let add = std.sys.command("/usr/bin/ssh-add")
         for x in ["-q", "-"] { std.sys.arg(mut add, x) }
-        add.env = .Some(child_env(sock))
+        add.env = .Some(child_env(c, sock))
         let ac = std.sys.spawn_io(add, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })?
         let wrote = try ac.write_all(std.bytes.of_str(key).view_of())
         ac.close_stdin()
@@ -190,7 +199,7 @@ pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sy
         if out.status != (std.sys.Exit.Code { code: 0 }) { fail std.sys.io(std.sys.IoKind.Invalid, "ssh-add refused Spoon's key: ${out.stderr.trim()}") }
         let s = std.sys.command("/usr/bin/ssh")
         for x in ["-F", c.ssh_config(), "-T", "spoon-companion"] { std.sys.arg(mut s, x) }
-        s.env = .Some(child_env(sock))
+        s.env = .Some(child_env(c, sock))
         put_child(mut conn.ssh, std.sys.spawn_io(s, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: c.log(), append: false }, own_group: true, reset_sigpipe: true })?)
         let data = std.bytes.Bytes.new()
         let hello = ssh_call(mut conn, Request { op: "hello" }, mut data)?

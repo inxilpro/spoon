@@ -17,6 +17,8 @@ pub extern service Native {
     /// The spoon:// link opened since the last call (see `take_link`).
     pub fn take_link(mut out: [u8]) -> i32 = "spoon_take_link"
     pub fn restore_folder(mut out: [u8]) -> i32 = "spoon_restore_folder"
+    /// Puts text on the clipboard; 1 when it did.
+    pub fn copy_text(text: [u8]) -> i32 = "spoon_copy_text"
 }
 
 /// Everything the window shows.
@@ -98,6 +100,9 @@ pub struct App {
     /// A disc opened from its label's link: the Catalog lists only the drives with files on it.
     pub disc: str = ""
     pub disc_drives: Vec<i64> = []
+    /// The Linux companion, as its poller last saw it, and the host being typed to set one up.
+    pub companion: CompanionView = CompanionView {}
+    pub companion_input: str = ""
 }
 
 /// A volume mounted under /Volumes, and what the catalog knows about it.
@@ -113,6 +118,11 @@ pub struct Volume {
     pub device: str,
     /// The volume's UUID from diskutil, or empty when it did not say.
     pub uuid: str,
+    /// For a drive on the companion: its host, what it is (such as "ext4 · 1.0 TB · on
+    /// mini.local"), and why it cannot be archived, if it cannot.
+    pub host: str = "",
+    pub detail: str = "",
+    pub problem: str = "",
 }
 
 pub enum Msg {
@@ -144,6 +154,12 @@ pub enum Msg {
     /// The Catalog tab at a drive, from the Archive tab's note about unreadable items.
     ShowUnread(i64),
     Into(str),
+    /// Setting up the Linux companion: its host as typed, set up, copy the install command,
+    /// forget it.
+    CompanionHost(str),
+    CompanionSetup,
+    CompanionCopy,
+    CompanionForget,
     /// A folder of the open drive by its prefix, such as `Photos/2019/`.
     Goto(str),
     /// Back to the folder `n` levels deep (0: the drive's root; -1: the list of drives).
@@ -266,6 +282,25 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.label_note = ""
         },
         .Unpick => a.picked = "",
+        .CompanionHost(s) => a.companion_input = s,
+        .CompanionSetup => {
+            let host = a.companion_input.trim()
+            if !host.is_empty() {
+                let c = companion_settings()
+                if (try std.sys.Fs.make_dir_all(c.dir)).is_ok() {
+                    let _ = try std.sys.Fs.write(c.host_file(), std.bytes.of_str("$host\n"))
+                }
+            }
+        },
+        .CompanionCopy => {
+            if !a.companion.public_key.is_empty() { let _ = Native.copy_text(std.bytes.of_str(install_command(a.companion.public_key)).view_of()) }
+        },
+        .CompanionForget => {
+            // The private key stays in the Keychain until a new one replaces it at the next set-up.
+            let c = companion_settings()
+            for f in [c.host_file(), c.known_hosts(), c.public_key()] { let _ = try std.sys.Fs.remove(f) }
+            a.companion = CompanionView {}
+        },
         .Choose => a.choose = !a.choose,
         .Label(l) => {
             a.label = l
@@ -552,7 +587,7 @@ priv fn answer(board: std.sync.Shared<std.sync.Mutex<Board>>, a: Answer) {
 priv fn App.start(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, move job: Job) needs { std.sys.Env } {
     if !a.running.is_empty() { return }
     a.keep_log = job is .Doctor
-    let w = Work { job, home: home_for(a.practice), practice: a.practice }
+    let w = Work { job, home: home_for(a.practice), practice: a.practice, companion: companion_settings() }
     a.running = w.title()
     a.outcome = ""
     a.log = []
@@ -581,6 +616,7 @@ priv fn App.poll(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>) -> b
     a.outcome = outcome
     a.failed = failed
     a.jobs_seen = done
+    a.companion = std.sync.Shared.with_mutex<Board, CompanionView>(board, |mut b: Board| -> CompanionView { b.companion.clone() })
     if a.running.is_empty() { a.confirm_quit = false }
     // A new tree to choose from opens at the drive's root. The rows change only on the
     // person's clicks, so polls do not read them again.
@@ -770,6 +806,7 @@ pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs, std.sys.Process } {
             found.push(Volume { name: e.name.clone(), path, label, state, device, uuid })
         }
     }
+    for cv in companion_volumes(a.companion, a.ov.drives.view_of()) { found.push(cv.clone()) }
     a.volumes = found
     let still = false
     for v in a.volumes { if v.path == a.picked { still = true } }

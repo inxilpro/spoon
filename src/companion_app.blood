@@ -1,0 +1,200 @@
+namespace spoon
+
+/// What the window shows about the companion, as the poller last saw it (see
+/// `companion_poller`).
+@derive(Eq, Show)
+pub struct CompanionView {
+    /// The paired host, or empty when none is set up.
+    pub host: str = "",
+    /// connecting, connected, or failed.
+    pub status: str = "",
+    /// Why the last connection failed, in ssh's or the agent's words.
+    pub note: str = "",
+    /// The agent's version, once connected.
+    pub version: str = "",
+    /// Spoon's public key, for the install command.
+    pub public_key: str = "",
+    /// The host key pinned at the first connection, such as SHA256:ukPd…
+    pub fingerprint: str = "",
+    /// A connection worked at least once, so the companion is set up.
+    pub reached: bool = false,
+    pub devices: Vec<Device> = [],
+}
+
+/// The SHA256 fingerprint in `ssh-keygen -l` output.
+pub fn fingerprint_of(out: str) -> str {
+    for word in out.split(" ") { if word.starts_with("SHA256:") { return word.trim() } }
+    ""
+}
+
+priv fn set_view(board: std.sync.Shared<std.sync.Mutex<Board>>, view: CompanionView) {
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.companion = view.clone() })
+}
+
+priv fn quitting(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
+    std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit })
+}
+
+/// Waits about `ms` milliseconds, or less when the window closes.
+priv fn nap(board: std.sync.Shared<std.sync.Mutex<Board>>, ms: u64) needs { std.sys.Clock } {
+    let waited: u64 = 0
+    while waited < ms && !quitting(board) {
+        std.sys.Clock.sleep(std.time.millis(250))
+        waited += 250
+    }
+}
+
+priv fn drop_conn(move conn: Option<SshConn>) needs { std.sys.Process, std.sys.Fs } {
+    match move conn { .Some(c) => ssh_close(move c), .None => {} }
+}
+
+/// The window's thread for the companion: keeps a connection to it and lists its drives every
+/// few seconds into `Board.companion`, so the window never waits on the network. Archiving
+/// opens a connection of its own (`ingest_from_companion`).
+pub fn companion_poller(board: std.sync.Shared<std.sync.Mutex<Board>>, c: Companion) needs { Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let conn: Option<SshConn> = .None
+    let on = ""
+    let view = CompanionView {}
+    while !quitting(board) {
+        let host = c.host()
+        if host != on {
+            drop_conn(std.mem.replace(mut conn, .None))
+            on = host.clone()
+            view = CompanionView { host: host.clone() }
+        }
+        if host.is_empty() {
+            set_view(board, view)
+            nap(board, 1000)
+            continue
+        }
+        if view.public_key.is_empty() {
+            match try companion_key(c) {
+                .Ok(k) => view.public_key = k,
+                .Err(e) => {
+                    view.status = "failed"
+                    view.note = "could not make Spoon's key: ${e.path}"
+                    set_view(board, view)
+                    nap(board, 5000)
+                    continue
+                },
+            }
+        }
+        if conn is .None {
+            view.status = "connecting"
+            set_view(board, view)
+            match try ssh_connect(c) {
+                .Ok(sc) => {
+                    view.version = sc.version.clone()
+                    view.status = "connected"
+                    view.note = ""
+                    view.reached = true
+                    let fp = try run_ok("/usr/bin/ssh-keygen", ["-l", "-f", c.known_hosts()])
+                    view.fingerprint = fingerprint_of(fp.ok() ?? "")
+                    drop_conn(std.mem.replace(mut conn, .Some(sc)))
+                },
+                .Err(e) => {
+                    view.status = "failed"
+                    view.note = if e.path.is_empty() { e.kind.message() } else { e.path.clone() }
+                    view.devices = []
+                    set_view(board, view)
+                    nap(board, 5000)
+                    continue
+                },
+            }
+        }
+        let taken = std.mem.replace(mut conn, .None)
+        match move taken {
+            .Some(sc) => {
+                let live = sc
+                let data = std.bytes.Bytes.new()
+                match try ssh_call(mut live, Request { op: "devices" }, mut data) {
+                    .Ok(r) => {
+                        view.devices = r.devices.clone()
+                        drop_conn(std.mem.replace(mut conn, .Some(live)))
+                    },
+                    .Err(e) => {
+                        view.status = "failed"
+                        view.note = if e.path.is_empty() { e.kind.message() } else { e.path.clone() }
+                        view.devices = []
+                        ssh_close(move live)
+                    },
+                }
+            },
+            .None => {},
+        }
+        set_view(board, view)
+        nap(board, 3000)
+    }
+    drop_conn(move conn)
+}
+
+/// The companion's drives as rows of the drive list, matched to the catalog like local ones.
+pub fn companion_volumes(view: CompanionView, drives: [DriveRow]) -> Vec<Volume> {
+    let out: Vec<Volume> = []
+    if view.host.is_empty() { return out }
+    for d in view.devices {
+        let path = "${view.host}:$AGENT_ROOT/${d.uuid}"
+        let label = ""
+        let state = ""
+        if d.problem.is_empty() {
+            for r in drives {
+                if same_drive(r, path, d.uuid) { label = r.label.clone(); state = r.state.clone() }
+            }
+        }
+        let name = if d.name.is_empty() { d.path.clone() } else { d.name.clone() }
+        let kind = if d.fstype.is_empty() { "unknown format" } else { d.fstype.clone() }
+        out.push(Volume { name, path, label, state, device: d.path.clone(), uuid: d.uuid.clone(), host: view.host.clone(), detail: "$kind · ${fmt_bytes(d.size)} · on ${view.host}", problem: d.problem.clone() })
+    }
+    out
+}
+
+priv fn unmount_quietly(uuid: str) needs { Link } {
+    let data = std.bytes.Bytes.new()
+    let _ = try Link.call(Request { op: "unmount", uuid: uuid.clone() }, mut data)
+}
+
+priv fn close_shared(move s: std.sync.Shared<std.sync.Mutex<SshConn>>) needs { std.sys.Process, std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move s, |move c: SshConn| { ssh_close(move c) })
+}
+
+/// Archives a drive on the companion: mounts it there read-only, runs the same ingest over
+/// SSH, and unmounts it, so it can be unplugged.
+pub fn ingest_from_companion(h: Home, c: Companion, source: str, label: str) -> IngestReport needs { Operator, Keychain, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
+    let root = remote_path(source)
+    let uuid = root[std.num.min(AGENT_ROOT.len() + 1, root.len())..].clone()
+    let host = companion_host(source) ?? ""
+    if c.host() != host { fail Stop { reason: "$label is on $host, but Spoon's companion is now ${c.host()}" } }
+    say_err("Connecting to $host")
+    let shared = std.sync.Shared.new_mutex<SshConn>(ssh_connect(c)?)
+    defer close_shared(move shared)
+    let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { Link.Ssh(shared), Source.Companion(seen) } {
+        let data = std.bytes.Bytes.new()
+        let got = Link.call(Request { op: "mount", uuid: uuid.clone() }, mut data)?.text
+        if got != root { fail Stop { reason: "$host mounted the drive at $got, not $root" } }
+        defer unmount_quietly(uuid)
+        ingest(h, source, label)?
+    }
+}
+
+test "a companion's drives join the drive list, and its known drive keeps its label" {
+    let view = CompanionView {
+        host: "mini.local", status: "connected",
+        devices: [
+            Device { path: "/dev/sdb1", name: "media", fstype: "ext4", uuid: "5a1e", size: 900_000_000_000 },
+            Device { path: "/dev/sdb2", size: 100_000_000_000, problem: "the companion cannot tell what file system this is" },
+        ],
+    }
+    let known = DriveRow { id: 1, label: "LNX-001", source: "mini.local:/run/spoon/5a1e", state: "staged", files: 3, bytes: 9, volume_uuid: "5a1e" }
+    let vs = companion_volumes(view, [known.clone()])
+    assert vs.len() == 2
+    assert vs[0].path == "mini.local:/run/spoon/5a1e"
+    assert vs[0].label == "LNX-001"
+    assert vs[0].detail == "ext4 · 900.0 GB · on mini.local"
+    assert vs[1].name == "/dev/sdb2"
+    assert !vs[1].problem.is_empty()
+    assert vs[1].label.is_empty()
+    assert companion_volumes(CompanionView {}, [known]).is_empty()
+    assert fingerprint_of("256 SHA256:ukPdgGb07UEc [127.0.0.1]:2222 (ED25519)\n") == "SHA256:ukPdgGb07UEc"
+}

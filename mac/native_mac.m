@@ -1,4 +1,5 @@
-// macOS services Blood's pkg/ui does not offer: Spoon's own menu items, Sparkle, and the label printer.
+// macOS services Blood's pkg/ui does not offer: Spoon's own menu items, Sparkle, the label
+// printer, the Keychain item holding the companion's SSH key, and copying text.
 //
 // Sparkle is loaded at runtime from Contents/Frameworks/Sparkle.framework instead of being
 // linked, so a bare `blood build` binary (no bundle, no framework) still runs; it just has no
@@ -6,6 +7,7 @@
 // SUPublicEDKey. The same pattern as inxilpro/napkin.
 
 #import <AppKit/AppKit.h>
+#import <Security/Security.h>
 #import <objc/message.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -40,6 +42,73 @@ int32_t spoon_restore_folder(uint8_t *out, size_t cap) {
     if (path.length > cap) return 0;
     [path getBytes:out length:path.length];
     return (int32_t)path.length;
+}
+
+// ---- Keychain and clipboard ---------------------------------------------------------------
+//
+// Spoon's private key for its companion is a generic password in the login Keychain, for
+// service com.cmorrell.spoon, readable after the first unlock and never synced to other Macs.
+// Its access list holds the app that made it; Developer ID builds share one designated
+// requirement, so updates read it without asking.
+
+static NSString *const kSpoonKeychainService = @"com.cmorrell.spoon";
+
+static NSDictionary *spoon_keychain_query(const uint8_t *account, size_t account_len) {
+    NSString *acct = [[NSString alloc] initWithBytes:account length:account_len encoding:NSUTF8StringEncoding];
+    if (acct == nil) return nil;
+    return @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: kSpoonKeychainService,
+        (__bridge id)kSecAttrAccount: acct,
+    };
+}
+
+/// Copies the secret into `out`; returns its length, 0 when there is none, or -1 when it does
+/// not fit.
+int32_t spoon_keychain_get(const uint8_t *account, size_t account_len, uint8_t *out, size_t cap) {
+    NSMutableDictionary *q = [spoon_keychain_query(account, account_len) mutableCopy];
+    if (q == nil) return 0;
+    q[(__bridge id)kSecReturnData] = @YES;
+    q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef found = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &found) != errSecSuccess || found == NULL) return 0;
+    NSData *data = (__bridge_transfer NSData *)found;
+    if (data.length > cap) return -1;
+    [data getBytes:out length:data.length];
+    return (int32_t)data.length;
+}
+
+/// Stores the secret, replacing an earlier one; 1 when it did.
+int32_t spoon_keychain_put(const uint8_t *account, size_t account_len, const uint8_t *secret, size_t secret_len) {
+    NSDictionary *q = spoon_keychain_query(account, account_len);
+    if (q == nil) return 0;
+    SecItemDelete((__bridge CFDictionaryRef)q);
+    NSMutableDictionary *add = [q mutableCopy];
+    add[(__bridge id)kSecValueData] = [NSData dataWithBytes:secret length:secret_len];
+    add[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+    add[(__bridge id)kSecAttrLabel] = @"Spoon companion SSH key";
+    return SecItemAdd((__bridge CFDictionaryRef)add, NULL) == errSecSuccess ? 1 : 0;
+}
+
+int32_t spoon_keychain_delete(const uint8_t *account, size_t account_len) {
+    NSDictionary *q = spoon_keychain_query(account, account_len);
+    if (q == nil) return 0;
+    OSStatus st = SecItemDelete((__bridge CFDictionaryRef)q);
+    return (st == errSecSuccess || st == errSecItemNotFound) ? 1 : 0;
+}
+
+/// Puts UTF-8 text on the clipboard; 1 when it did.
+int32_t spoon_copy_text(const uint8_t *text, size_t len) {
+    NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+    if (s == nil) return 0;
+    __block BOOL ok = NO;
+    void (^copy)(void) = ^{
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        ok = [pb setString:s forType:NSPasteboardTypeString];
+    };
+    if ([NSThread isMainThread]) copy(); else dispatch_sync(dispatch_get_main_queue(), copy);
+    return ok ? 1 : 0;
 }
 
 // ---- spoon:// links -----------------------------------------------------------------------

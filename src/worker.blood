@@ -37,6 +37,8 @@ pub struct Board {
     pub fill_home: Option<Home> = .None
     /// How far that has got, from 0 to 1, or below 0 while it is not running.
     pub fill_fraction: f64 = -1.0
+    /// The companion and its drives, from `companion_poller`.
+    pub companion: CompanionView = CompanionView {}
 }
 
 @derive(Copy, Eq, Show)
@@ -48,6 +50,8 @@ pub struct Work {
     pub job: Job,
     pub home: Home,
     pub practice: bool,
+    /// Where the companion's settings are, for a drive on it.
+    pub companion: Companion = Companion { dir: "" },
 }
 
 @derive(Eq, Show)
@@ -76,7 +80,10 @@ pub fn home_for(practice: bool) -> Home needs { std.sys.Env } {
 
 pub fn Work.title(w: Work) -> str {
     let t = match w.job {
-        .Ingest { source, label, .. } => "Copying $label from $source",
+        .Ingest { source, label, .. } => match companion_host(source) {
+            .Some(host) => "Copying $label from $host",
+            .None => "Copying $label from $source",
+        },
         .Burn { finish } => if finish { "Burning the queued files" } else { "Burning full discs" },
         .Doctor => "Checking the burner",
         .CheckDisc { label } => if label.is_empty() { "Checking the mounted disc" } else { "Checking $label" },
@@ -91,7 +98,7 @@ pub fn Work.title(w: Work) -> str {
 const LOG_KEEP: u64 = 400
 
 /// Runs jobs from `board` until the window closes.
-pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let quit = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit })
         if quit { break }
@@ -167,7 +174,7 @@ priv fn fill_types_idle(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { s
 }
 
 /// Runs one job and says how it ended.
-priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str, bool) needs { FileMeta, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str, bool) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let h = w.home.clone()
     let log_path = std.path.join(h.root, "spoon.log")
     let r = try {
@@ -177,7 +184,7 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
             prepare_catalog()?
             let summary = match w.job {
                 .Ingest { source, label, .. } => {
-                    let rep = provide { Source.Local } { ingest(h, source, label)? }
+                    let rep = if companion_host(source) is .Some(_) { ingest_from_companion(h, w.companion, source, label)? } else { provide { Source.Local } { ingest(h, source, label)? } }
                     let copied = "$label: ${count(rep.copied.to_i64(), "file")} copied (${fmt_bytes(rep.bytes)}), ${count(rep.duplicates.to_i64(), "duplicate")}"
                     let left = if rep.picked == 0 { "" } else { " You left out ${count(rep.picked.to_i64(), "item")} (${fmt_bytes(rep.picked_bytes)}); the catalog lists them." }
                     let unread = if rep.failed == 0 { "" } else { " ${count(rep.failed.to_i64(), "item")} could not be read, so $label waits: plug it in and archive it again to retry them, or archive it without them." }

@@ -249,6 +249,7 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
     draw_unread(a, mut v, lk, busy)
     draw_drives(a, mut v, lk, busy)
+    draw_companion(a, mut v, lk)
     draw_queue(a, mut v, lk, busy)
     draw_discs(a, mut v, lk)
     draw_labels(a, mut v, lk)
@@ -364,9 +365,12 @@ priv fn draw_picker(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     v.col("size", ui.Box { w: .Fixed { pt: 150.0 }, align: .End }) { mut v =>
                         v.text("t", if r.dir { "${fmt_bytes(r.bytes)} · ${count(r.files.to_i64(), "file")}" } else { fmt_bytes(r.bytes) }, lk.body)
                     }
-                    v.col("show", ui.Box { w: .Fixed { pt: 96.0 }, align: .End }) { mut v =>
-                        v.text("t", "Show in Finder", lk.link)
-                        v.on_click(Msg.Reveal(std.path.join(a.pick_source, r.path)))
+                    // A drive on the companion is not in Finder.
+                    if companion_host(a.pick_source) is .None {
+                        v.col("show", ui.Box { w: .Fixed { pt: 96.0 }, align: .End }) { mut v =>
+                            v.text("t", "Show in Finder", lk.link)
+                            v.on_click(Msg.Reveal(std.path.join(a.pick_source, r.path)))
+                        }
                     }
                 }
             }
@@ -471,12 +475,13 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
             v.row("v-${vol.path}", ui.Box { align: .Center, gap: 12.0, style: lk.row }) { mut v =>
                 v.col("n", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                     v.text("name", vol.name, lk.body)
-                    let note = match vol.state {
+                    if !vol.detail.is_empty() { v.text("detail", vol.detail, lk.muted) }
+                    let note = if !vol.problem.is_empty() { "Spoon cannot archive this: ${vol.problem}" } else { match vol.state {
                         "" => "Not archived yet",
                         "ingesting" => "${vol.label}: not finished. Archive it again to finish the copy or retry what could not be read.",
                         "backed_up" => "${vol.label}: every copied file is on verified discs",
                         _ => "${vol.label}: copied, waiting for discs",
-                    }
+                    } }
                     let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
                     v.text("state", if left > 0 { "$note · ${count(left, "item")} you skipped" } else { note.clone() }, lk.muted)
                 }
@@ -484,7 +489,7 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                 let again = vol.state != "" && vol.state != "ingesting"
                 let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
                 if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
-                if a.picked != vol.path && (!again || left > 0) {
+                if a.picked != vol.path && vol.problem.is_empty() && (!again || left > 0) {
                     ui.kit.button(mut v, "pick", if again { "Archive again…" } else { "Archive…" }, secondary(busy), .Dark, Msg.Pick(vol.path.clone()))
                 }
             }
@@ -507,6 +512,42 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                     if !a.label_note.is_empty() { v.text("pn", a.label_note, lk.bad) }
                 }
             }
+        }
+    }
+}
+
+/// Setting up the Linux companion, and how it is doing.
+priv fn draw_companion(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let cv = a.companion
+    v.col("companion", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
+        v.text("h", "Linux companion", lk.heading)
+        if cv.host.is_empty() {
+            v.text("what", "Drives your Mac cannot read, such as Linux ext4, XFS, RAID or old Mac HFS disks, can go in a Linux machine on your network instead. Spoon reads them there over SSH, without writing to them, and archives them like a drive on this Mac.", lk.muted)
+            v.row("set", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.field("host", "Host name, such as mini.local", a.companion_input, ui.FieldSpec { w: .Fixed { pt: 260.0 }, style: lk.field }, { move s => Msg.CompanionHost(s) })
+                ui.kit.button(mut v, "setup", "Set up", primary(a.companion_input.trim().is_empty()), .Dark, Msg.CompanionSetup)
+            }
+        } else {
+            let n = cv.devices.len().to_i64()
+            let (text, style) = if cv.status == "connected" {
+                ("Connected to ${cv.host} · spoon-agent ${cv.version} · ${count(n, "drive")} plugged in", lk.good)
+            } else if cv.status == "failed" && cv.reached {
+                ("Cannot reach ${cv.host}: ${cv.note}", lk.bad)
+            } else if cv.status == "failed" {
+                ("Waiting for ${cv.host} to be set up (${cv.note})", lk.muted)
+            } else {
+                ("Connecting to ${cv.host}…", lk.muted)
+            }
+            v.text("status", text, style)
+            if !cv.reached && !cv.public_key.is_empty() {
+                v.text("i1", "Run this once on ${cv.host}, in a terminal there. It installs Spoon's agent and the tools to read Linux file systems, and lets this Mac's own key, and no other, start the agent:", lk.body)
+                v.text("cmd", install_command(cv.public_key), lk.mono)
+                ui.kit.button(mut v, "copy", "Copy command", secondary(false), .Dark, Msg.CompanionCopy)
+            }
+            if !cv.fingerprint.is_empty() {
+                v.text("fp", "${cv.host}'s host key is ${cv.fingerprint}. The installer printed its keys, so you can compare.", lk.muted)
+            }
+            ui.kit.button(mut v, "forget", "Forget ${cv.host}", secondary(false), .Dark, Msg.CompanionForget)
         }
     }
 }
