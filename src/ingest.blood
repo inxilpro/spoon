@@ -330,6 +330,9 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     if !std.sys.Fs.exists(source)? { fail Stop { reason: "source $source does not exist" } }
     let rules_text = load_rules(h)?
     let rules = parse_rules(rules_text)
+    // Staging folders are named after labels, and a Mac's disk ignores case.
+    let clash = sql"SELECT COALESCE((SELECT label FROM drives WHERE lower(label) = lower($label) AND label <> $label LIMIT 1), '')".scalar<str>()?
+    if !clash.is_empty() { fail Stop { reason: "label '$label' differs from $clash only in case, and they would share a staging folder; pick another label" } }
     let vol = volume_id(source)
     let drive = begin_drive(label, source, vol, rules_text)?
     if drive.state != "ingesting" {

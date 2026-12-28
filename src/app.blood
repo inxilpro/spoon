@@ -172,7 +172,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             let mine = ""
             for v in a.volumes { if v.path == a.picked { mine = v.label.clone() } }
             for d in a.ov.drives {
-                if d.label == label && d.label != mine {
+                if d.label.lower() == label.lower() && d.label != mine {
                     a.label_note = "$label is already used for another drive, copied from ${d.source}."
                     return
                 }
