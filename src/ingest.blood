@@ -777,8 +777,14 @@ SELECT path, kind, reason, files, bytes FROM skipped WHERE id IN (
     for s in sc.skipped {
         if s.kind == .Failed || s.kind == .Unreadable { here.insert(s.rel.clone()) }
     }
+    // Folders and files a rule now leaves out: an earlier failure under one is left out too.
+    let ruled: Vec<str> = []
+    for s in sc.skipped { if s.kind == .Rule { ruled.push(s.rel.clone()) } }
     for r in earlier {
         if here.contains(r.path) { continue }
+        let covered = false
+        for x in ruled { if r.path == x || r.path.starts_with("$x/") { covered = true } }
+        if covered { continue }
         // 0.0.8 took an HFS+ volume's hard-link store for a folder it could not read.
         if volume_internal(r.path) { continue }
         // A folder that could not be read before is back if anything under it was found.
@@ -884,6 +890,22 @@ test "a drive resumes after a new rule covers files an earlier pass copied, and 
         assert find_drive(d.label)?.get()?.state == "staged"
         // Backup/a copy.jpg was recorded before the rule and stays in the catalog.
         assert totals()?.files == 5
+    }
+}
+
+test "a read failure in a folder a new rule skips no longer keeps the drive open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        sample_drive("/src")?
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.rules(), "# nothing skipped\n")?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        record_skip(d.id, "Backup/bad.app", .Failed, "read error", 1, 4)?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        std.sys.write_text(h.rules(), "/Backup\n")?
+        assert ingest(h, "/src", d.label)?.failed == 0
+        assert find_drive(d.label)?.get()?.state == "staged"
     }
 }
 
