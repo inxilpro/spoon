@@ -131,6 +131,8 @@ pub enum Msg {
     CheckDisc(str),
     Restore(str, str),
     Accept(str),
+    /// Put a disc that is not burned yet back in the queue.
+    Requeue(str),
     Continue,
     StopRun,
     Pause,
@@ -306,6 +308,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.start(board, Job.Restore { drive, path, dest })
         },
         .Accept(label) => a.start(board, Job.Accept { label }),
+        .Requeue(label) => a.start(board, Job.Requeue { label }),
         .Continue => answer(board, .Continue),
         .StopRun => answer(board, .Stop),
         .Pause => {

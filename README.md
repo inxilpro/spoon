@@ -24,8 +24,9 @@ drag Spoon to Applications. It is signed and notarized.
   then burns any disc that is full. What you skipped stays listed in the catalog with its size;
   Archive again on a copied drive shows it still ticked, and copies whatever you untick. When a
   disc needs you, the window says what to do (insert a blank, put a disc back for checking)
-  with Continue and Stop buttons, and macOS shows a notification. Burn a disc now burns what
-  is waiting even if the disc will not be full.
+  with Continue and Stop buttons, and macOS shows a notification. When less than a full disc is
+  waiting, Burn everything queued now burns it anyway. A disc that is planned but not burned
+  yet can be put back in the queue: its image is deleted and its files wait for a full disc.
 - **Catalog** searches every drive by name, drive, disc, file type, size and date, and browses
   each drive folder by folder, showing where every file is (which disc, or waiting for one)
   and what was skipped. Advanced search builds a search with pickers and shows it typed out
@@ -88,6 +89,7 @@ spoon restore HDD-001 Photos/ --to "$HOME/Documents"
 spoon search tax 2019                     # find files across every drive (see Search below)
 spoon accept-failures HDD-001             # archive a drive without files it could not read
 spoon coaster DISC-0007                   # give up on a burned disc that will not mount
+spoon requeue DISC-0008                   # undo a disc not burned yet; its files wait again
 ```
 
 ### Search

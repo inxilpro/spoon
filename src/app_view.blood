@@ -521,6 +521,10 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
         if !a.ov.pending.is_empty() {
             v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", lk.body)
             ui.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), .Dark, Msg.Burn(false))
+            if a.ov.pending_state == "planned" || a.ov.pending_state == "built" {
+                v.text("undo-n", "Not burned yet. Putting it back deletes its image and keeps its files in the queue until there is a full disc's worth; nothing is copied again.", lk.muted)
+                ui.kit.button(mut v, "undo", "Put ${a.ov.pending} back in the queue", secondary(busy), .Dark, Msg.Requeue(a.ov.pending.clone()))
+            }
         } else if queued == 0 {
             v.text("empty", "Nothing is waiting for a disc.", lk.muted)
         } else {
@@ -530,10 +534,12 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                 if full {
                     ui.kit.button(mut v, "burn", "Burn full discs", primary(busy), .Dark, Msg.Burn(false))
                 } else {
-                    v.text("wait", "Spoon waits for a full disc. Archive another drive, or burn what is here now.", lk.muted)
+                    v.text("wait", "Spoon waits for a full disc. Archive another drive, or burn everything queued now on a disc that is not full.", lk.muted)
                 }
             }
-            ui.kit.button(mut v, "finish", "Burn a disc now", secondary(busy), .Dark, Msg.Burn(true))
+            // With a full disc queued, burning everything now would also plan a last disc
+            // that is not full; that is only offered once less than a disc is left.
+            if !full { ui.kit.button(mut v, "finish", "Burn everything queued now", secondary(busy), .Dark, Msg.Burn(true)) }
         }
         v.row("tools", ui.Box { gap: 10.0 }) { mut v =>
             ui.kit.button(mut v, "verify", "Verify existing disc", secondary(busy), .Dark, Msg.CheckDisc(""))

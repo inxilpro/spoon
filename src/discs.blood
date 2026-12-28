@@ -530,6 +530,30 @@ pub fn mark_coaster(label: str, note: str) -> bool needs { sql.Db, std.sys.Fs, s
     spoil_blank(d, note)?
 }
 
+/// Puts a disc that is planned or built, but not burned, back in the queue: the disc is
+/// dropped, its image deleted, and its files wait in staging for a later disc, as if it had
+/// never been planned. Returns the bytes of files that went back.
+pub fn requeue_disc(label: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Stop } {
+    let .Some(d) = sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE label = $label".query_opt<DiscRow>()? else {
+        fail Stop { reason: "no disc is labelled $label" }
+    }
+    if d.state != "planned" && d.state != "built" {
+        fail Stop { reason: "$label is ${d.state}: only a disc that is not burned yet can go back in the queue" }
+    }
+    let did = d.id
+    // Its spoiled blanks are named after it (`DISC-0007 blank 1`), and the next disc planned
+    // takes its number, so its blanks would clash with that disc's.
+    if sql"SELECT attempts FROM discs WHERE id = $did".scalar<i64>()? > 0 {
+        fail Stop { reason: "$label already spoiled a blank, so it keeps its number: burn it, or mark it a coaster once burned" }
+    }
+    // The catalog first: an image left behind is only a file, but a built disc without its
+    // image would be burned.
+    let bytes = sql"SELECT COALESCE(sum(length), 0) FROM pieces WHERE disc_id = $did".scalar<i64>()?.to_u64()
+    unplan(did, "put back in the queue by hand")?
+    remove_image(d.image_path)
+    bytes
+}
+
 /// How many blanks one image is burned to before spoon builds the disc afresh.
 pub const BLANKS_PER_IMAGE: i64 = 3
 

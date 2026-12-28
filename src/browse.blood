@@ -8,6 +8,8 @@ pub struct Overview {
     pub discs: Vec<DiscInfo> = []
     /// A disc already planned, built or burned that a burn run continues.
     pub pending: str = ""
+    /// Its state: planned and built discs are not burned yet and can go back in the queue.
+    pub pending_state: str = ""
     /// Bytes of queued files that fit on one disc.
     pub disc_budget: u64 = 0
     /// Drives whose copy finished but left files it could not read.
@@ -98,7 +100,9 @@ SELECT label, state, used, COALESCE(verified_at, burned_at, created_at) AS at, n
             FROM events WHERE detail = discs.label AND kind IN ('checked', 'check-failed') ORDER BY id DESC LIMIT 1), '') AS recheck
 FROM discs ORDER BY id DESC
 """.query_as<DiscInfo>()?
-    let pending = match next_disc()? { .Some(d) => d.label, .None => "" }
+    let next = next_disc()?
+    let pending = match next { .Some(d) => d.label.clone(), .None => "" }
+    let pending_state = match next { .Some(d) => d.state.clone(), .None => "" }
     let waiting = sql"""
 SELECT d.id AS id, d.label AS label, d.source AS source, count(*) AS problems
 FROM drives d JOIN skipped s ON s.drive_id = d.id
@@ -107,7 +111,7 @@ GROUP BY d.id ORDER BY d.label
 """.query_as<Unread>()?
     let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable', 'damaged') GROUP BY drive_id".query_as<DriveUnread>()?
     let picked = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind = 'picked' GROUP BY drive_id".query_as<DriveUnread>()?
-    Overview { totals: totals()?, drives, discs, pending, waiting, unread, picked }
+    Overview { totals: totals()?, drives, discs, pending, pending_state, waiting, unread, picked }
 }
 
 /// The paths under `prefix` sort between these two strings.

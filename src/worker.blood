@@ -63,6 +63,8 @@ pub enum Job {
     Restore { drive: str, path: str, dest: str },
     /// Archive a drive without the files spoon could not read.
     Accept { label: str },
+    /// Put a disc that is not burned yet back in the queue.
+    Requeue { label: str },
 }
 
 /// Practice mode keeps its own catalog, staging and images beside the real ones and burns
@@ -80,6 +82,7 @@ pub fn Work.title(w: Work) -> str {
         .CheckDisc { label } => if label.is_empty() { "Checking the mounted disc" } else { "Checking $label" },
         .Restore { drive, path, .. } => "Restoring $drive/$path",
         .Accept { label } => "Archiving $label without the files it could not read",
+        .Requeue { label } => "Putting $label back in the queue",
     }
     if w.practice { "$t (practice)" } else { t }
 }
@@ -200,6 +203,14 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
                     }
                     let b = burn_discs(h, false, w.practice)?
                     "$label will be archived without the $n files or folders Spoon could not read. $b"
+                },
+                .Requeue { label } => {
+                    let bytes = {
+                        let lock = take_lock(h, "burn")?
+                        defer std.sys.Fs.Lock.release(move lock)
+                        requeue_disc(label)?
+                    }
+                    "$label is undone and its image deleted. Its ${fmt_bytes(bytes)} of files are back in the queue and wait for a full disc."
                 },
             }
             say_err(summary)
