@@ -235,12 +235,12 @@ pub fn parse_rules(text: str) -> Vec<Rule> {
 
 /// The rules that apply to the drive at `root`: those without `@when`, and those whose `@when`
 /// paths all exist there.
-pub fn rules_for(rules: [Rule], root: str) -> Vec<Rule> needs { std.sys.Fs } {
+pub fn rules_for(rules: [Rule], root: str) -> Vec<Rule> needs { Source } {
     let out: Vec<Rule> = []
     for r in rules {
         let applies = true
         for w in r.when {
-            if !(std.sys.Fs.exists(std.path.join(root, w)) ?? false) { applies = false }
+            if !(Source.exists(std.path.join(root, w)) ?? false) { applies = false }
         }
         if applies { out.push(r.clone()) }
     }
@@ -320,7 +320,7 @@ test "default rules skip system folders at the root and caches anywhere they bel
 }
 
 test "system-folder rules apply only to a drive that looks like that system" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Process.Test, FileMeta.None, Source.Local } {
         let rules = parse_rules(DEFAULT_RULES)
         // A data drive with its own dev, tmp, System and Windows folders keeps all of them.
         std.sys.Fs.make_dir_all("/data/dev/my-project")?

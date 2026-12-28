@@ -109,7 +109,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         .Ingest { source, label } => {
             let h = home_from_env()
             std.sys.Fs.make_dir_all(h.root)?
-            provide { sql.sqlite.Open(h.catalog(), .{}), FileMeta.Live, Operator.Live } {
+            provide { sql.sqlite.Open(h.catalog(), .{}), FileMeta.Live, Source.Local, Operator.Live } {
                 prepare_catalog()?
                 let r = ingest(h, source, label)?
                 // A copy that left files behind is not done; scripts should not treat it as done.
