@@ -88,7 +88,12 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
             }
         }
         if !a.problem.is_empty() { v.text("problem", a.problem, lk.bad) }
-        ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
+        // The current step stays in sight beside the tabs while browsing the catalog or
+        // scrolling past the job log.
+        v.row("navigation", ui.Box { gap: 24.0, align: .Center }) { mut v =>
+            ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
+            if !a.running.is_empty() { draw_step(a, mut v, lk) }
+        }
         // A new key starts the Archive page at the top, so a job's progress (or its outcome)
         // shows when the job starts or ends, even if the page was scrolled down to its button.
         // `jobs_seen` counts finished jobs, so each job gets keys of its own.
@@ -99,6 +104,39 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+/// The running job's step, how far along it is, and its time left (or how long it has taken,
+/// or the stall notice). A prompt points back to the Archive tab instead.
+priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    if !a.prompt.is_empty() {
+        v.text("attention", "Spoon needs you on the Archive tab", lk.heading)
+        return
+    }
+    let p = progress_parts(a.line)
+    let elapsed = if a.step_ns != 0 && a.now_ns > a.step_ns { "${fmt_duration(a.now_ns - a.step_ns)} elapsed" } else { "" }
+    v.col("step", ui.Box { gap: 5.0 }) { mut v =>
+        v.row("summary", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let label = if p.label.is_empty() { a.running } else { p.label }
+            v.text("label", label, lk.body)
+            if p.fraction >= 0.0 { v.text("percent", "${(p.fraction * 100.0).to_u64()}%", lk.muted) }
+            v.space()
+            let timing = step_timing(p.detail, elapsed)
+            v.text("time", timing, if timing.starts_with("(no progress") { lk.bad } else { lk.body })
+        }
+        if p.fraction >= 0.0 { ui.kit.progress_bar(mut v, "meter", p.fraction, 0.0, .Dark) }
+    }
+}
+
+/// Progress.render separates fields with two spaces. A stall notice wins over the time left,
+/// which it makes stale; without either, how long the step has taken.
+priv fn step_timing(detail: str, elapsed: str) -> str {
+    let timing = elapsed.clone()
+    for field in detail.split("  ") {
+        if field.starts_with("(no progress for ") { return field.clone() }
+        if field.starts_with("~") && field.ends_with(" left") { timing = field.clone() }
+    }
+    timing
 }
 
 priv fn primary(disabled: bool) -> ui.kit.ButtonStyle { ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, disabled } }
@@ -429,6 +467,12 @@ priv fn drive_state_text(state: str) -> str {
         "backed_up" => "on verified discs",
         _ => state.clone(),
     }
+}
+
+test "the pinned step shows time left unless stalled or still measuring" {
+    assert step_timing("250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg", "10s elapsed") == "~30s left"
+    assert step_timing("~2h 8m left  (no progress for 1m 3s)  x", "") == "(no progress for 1m 3s)"
+    assert step_timing("25.0 MB/s", "3s elapsed") == "3s elapsed"
 }
 
 test "counts and times read naturally" {
