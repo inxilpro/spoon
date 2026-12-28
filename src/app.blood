@@ -21,8 +21,21 @@ pub extern service Native {
     pub fn copy_text(text: [u8]) -> i32 = "spoon_copy_text"
 }
 
+pub struct BurnView {
+    pub active: bool = false
+    pub prompt: str = ""
+    pub line: str = ""
+    pub outcome: str = ""
+    pub failed: bool = false
+    pub done: u64 = 0
+}
+
 /// Everything the window shows.
 pub struct App {
+    pub burn: BurnView = BurnView {}
+    pub burn_ns: u64 = 0
+    pub limited: bool = false
+    pub space_note: str = ""
     /// Practice mode: a separate catalog and the fake burner (see `home_for`).
     pub practice: bool = false
     /// 0: Archive, 1: Catalog.
@@ -137,6 +150,9 @@ pub enum Msg {
     Choose,
     Start,
     Burn(bool),
+    BurnAnswer(Answer),
+    PauseBurn,
+    LimitStorage,
     Doctor,
     CheckDisc(str),
     Restore(str, str),
@@ -221,12 +237,27 @@ pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.every("volumes", std.time.seconds(3), .Volumes)
 }
 
-pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move m {
         .Poll => {
             let line = a.line.clone()
             let done = a.poll(board)
             a.now_ns = std.sys.Clock.now()
+            let burn = std.sync.Shared.with_mutex<Board, BurnView>(burner, |mut b: Board| -> BurnView {
+                BurnView { active: b.running is .Some(_) || b.job is .Some(_), prompt: b.prompt.clone(), line: b.line.clone(), outcome: b.outcome.clone(), failed: b.failed, done: b.jobs_done }
+            })
+            let burned = a.burn.done != burn.done
+            if a.burn.line != burn.line || !burn.active || !burn.prompt.is_empty() { a.burn_ns = a.now_ns }
+            a.burn = burn
+            let idle = !a.burn.active
+            let (note, start) = std.sync.Shared.with_mutex<Board, (str, bool)>(board, |mut b: Board| -> (str, bool) {
+                let start = idle && b.request_burn
+                if start { b.request_burn = false }
+                (b.space_note.clone(), start)
+            })
+            a.space_note = note
+            if start && !a.burn.failed { a.start_burn(burner, false) }
+            if a.running.is_empty() && !a.burn.active { a.confirm_quit = false }
             if a.line != line || a.line_ns == 0 { a.line_ns = a.now_ns }
             let step = current_step(a.line, a.log)
             if step != a.step {
@@ -257,15 +288,24 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
                 a.relist()
             }
             // Counting a big catalog takes a moment, so a running job refreshes it every 10 s.
-            if done || (!a.running.is_empty() && a.polls % 40 == 0) {
+            if done || burned || ((!a.running.is_empty() || a.burn.active) && a.polls % 40 == 0) {
+                let previous = a.ov.totals.queued_bytes
                 a.reload()
                 a.scan_volumes()
+                // A growing queue can fill a disc long before the copy reaches its limit.
+                if a.running.starts_with("Copying") && !a.burn.failed && a.ov.pending.is_empty() &&
+                    a.ov.totals.queued_bytes > previous && a.ov.totals.queued_bytes.to_u64() >= a.ov.disc_budget / 10 * 9 {
+                    a.start_burn(burner, false)
+                }
+                if !a.query.trim().is_empty() { a.search() }
             }
         },
         .Volumes => a.scan_volumes(),
         .Tab(t) => a.tab = t,
         .Practice => {
-            if !a.running.is_empty() { return }
+            if !a.running.is_empty() || a.burn.active { return }
+            a.burn = BurnView { done: a.burn.done }
+            std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.outcome = ""; b.failed = false })
             a.practice = !a.practice
             a.drive_id = 0
             a.query = ""
@@ -342,7 +382,17 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             a.start(board, Job.Ingest { source: a.picked.clone(), label, choose: a.choose || again })
             a.picked = ""
         },
-        .Burn(finish) => a.start(board, Job.Burn { finish }),
+        .Burn(finish) => a.start_burn(burner, finish),
+        .BurnAnswer(ans) => answer(burner, ans),
+        .PauseBurn => std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.pause = true }),
+        .LimitStorage => {
+            if !a.running.is_empty() || a.burn.active { return }
+            let path = home_for(a.practice).limit_file()
+            let result = try {
+                if a.limited { std.sys.Fs.remove(path)? } else { std.sys.write_text(path, "")? }
+            }
+            if result is .Err(e) { a.problem = "Cannot change the storage limit: ${e.kind.message()}" } else { a.limited = !a.limited }
+        },
         .Doctor => a.start(board, Job.Doctor),
         .CheckDisc(label) => a.start(board, Job.CheckDisc { label }),
         .Restore(drive, path) => {
@@ -363,7 +413,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.pause = true })
         },
         .Close => {
-            if a.running.is_empty() { cmds.quit() } else { a.confirm_quit = true }
+            if a.running.is_empty() && !a.burn.active { cmds.quit() } else { a.tab = 0; a.confirm_quit = true }
         },
         .KeepRunning => a.confirm_quit = false,
         .QuitNow => cmds.quit(),
@@ -596,6 +646,14 @@ priv fn answer(board: std.sync.Shared<std.sync.Mutex<Board>>, a: Answer) {
     std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.answer = a })
 }
 
+priv fn App.start_burn(mut a: App, burner: std.sync.Shared<std.sync.Mutex<Board>>, finish: bool) needs { std.sys.Env } {
+    if a.burn.active { return }
+    let w = Work { job: Job.Burn { finish }, home: home_for(a.practice), practice: a.practice }
+    a.burn = BurnView { active: true, done: a.burn.done }
+    a.burn_ns = a.now_ns
+    std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.job = .Some(w.clone()) })
+}
+
 priv fn App.start(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, move job: Job) needs { std.sys.Env } {
     if !a.running.is_empty() { return }
     a.keep_log = job is .Doctor
@@ -629,7 +687,6 @@ priv fn App.poll(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>) -> b
     a.failed = failed
     a.jobs_seen = done
     a.companion = std.sync.Shared.with_mutex<Board, CompanionView>(board, |mut b: Board| -> CompanionView { b.companion.clone() })
-    if a.running.is_empty() { a.confirm_quit = false }
     // A new tree to choose from opens at the drive's root. The rows change only on the
     // person's clicks, so polls do not read them again.
     let rev = a.pick_rev
@@ -746,7 +803,8 @@ priv fn App.search(mut a: App) needs { sql.Db } {
 
 /// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
 /// (true). The window keeps one connection open: opening one checks the whole file.
-pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    app.limited = std.sys.Fs.exists(h.limit_file()) ?? false
     let problem = ""
     let r1 = try {
         std.sys.Fs.make_dir_all(h.root)?
@@ -754,7 +812,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
             prepare_catalog()?
             let here = h.clone()
             std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.fill_home = .Some(here) })
-            turns(mut app, mut r, board)
+            turns(mut app, mut r, board, burner)
         }
     } catch {
         std.sys.IoError { kind, path } => { problem = "Cannot open the catalog: ${kind.message()}: $path"; false },
@@ -766,19 +824,19 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
     let r2 = try {
         provide { sql.sqlite.Memory } {
             prepare_catalog()?
-            turns(mut app, mut r, board)
+            turns(mut app, mut r, board, burner)
         }
     } catch { _ => false }
     r2
 }
 
-priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let keep = app.problem.clone()
     app.label_mm = load_label_length()
     app.reload()
     if !keep.is_empty() { app.problem = keep }
     app.scan_volumes()
-    while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, board) }) {
+    while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, board, burner) }) {
         if app.reopen {
             app.reopen = false
             return true

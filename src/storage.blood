@@ -1,0 +1,197 @@
+namespace spoon
+
+// Decimal bytes. Keep room for a disc image, a disc of split parts and catalog growth.
+const PROJECT_BYTES: u64 = 1_000_000_000_000
+const BURN_RESERVE: u64 = 250_000_000_000
+const RECOUNT_BYTES: u64 = 8_000_000_000
+const FILE_ALLOWANCE: u64 = 16_384
+
+pub fn Home.limit_file(h: Home) -> str { std.path.join(h.root, "limit-1tb") }
+
+/// Only ingest spends this allowance. The burner's concurrent writes have their own
+/// reserve. Count the whole home, including old images and files outside the catalog.
+pub struct CopySpace {
+    pub limited: bool,
+    remaining: u64 = 0,
+    charged: u64 = 0,
+}
+
+priv fn copy_room(used: u64, free: u64) -> u64 {
+    if used >= PROJECT_BYTES || free <= BURN_RESERVE { return 0 }
+    let available = std.num.min(PROJECT_BYTES - used, free)
+    if available <= BURN_RESERVE { return 0 }
+    available - BURN_RESERVE
+}
+
+/// Charge even uncommitted copies, allowing for block rounding and small-file overhead.
+/// A refresh recovers duplicates and files removed after verification.
+pub fn CopySpace.take(mut s: CopySpace, size: u64) -> bool {
+    if !s.limited { return true }
+    if s.charged > 0 && (s.charged >= RECOUNT_BYTES || size >= RECOUNT_BYTES) { return false }
+    if size > s.remaining || s.remaining - size < FILE_ALLOWANCE { return false }
+    s.remaining -= size + FILE_ALLOWANCE
+    s.charged += size + FILE_ALLOWANCE
+    true
+}
+
+priv fn du_bytes(out: str) -> Option<u64> {
+    let fields = out.trim().replace("\t", " ").split(" ")
+    if fields.len() < 2 { return .None }
+    let .Some(kib) = (try std.num.parse_u64(fields[0])).ok() else { return .None }
+    .Some(kib * 1024)
+}
+
+/// False means this file cannot fit, not that the rest of the drive should stop.
+pub fn CopySpace.reserve(mut s: CopySpace, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Process } fails { Stop, sql.Error } {
+    Operator.check_pause()?
+    if e.size > PROJECT_BYTES - BURN_RESERVE - FILE_ALLOWANCE { return false }
+    let empty = false
+    loop {
+        // Files may disappear mid-walk as a disc settles. Retry once, but never use
+        // a partial total from a failed walk.
+        let args = ["-skH", h.root.clone()]
+        let out = try { run_ok("/usr/bin/du", args) ?? run_ok("/usr/bin/du", args)? } catch {
+            ToolError { detail, .. } => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: $detail" },
+        }
+        let .Some(used) = du_bytes(out) else { fail Stop { reason: "Cannot read disk usage for ${h.root}." } }
+        let free = try { free_space(h.root)? } catch {
+            ToolError { detail, .. } => fail Stop { reason: "Cannot check free space at ${h.root}: $detail" },
+        }
+        s.remaining = copy_room(used, free)
+        s.charged = 0
+        if s.take(e.size) { return true }
+        // Settlement commits before deleting the files. Give cleanup a turn, but do not
+        // wait forever for a nearly 750 GB file that won't fit even after the last disc.
+        let nothing = sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ('queued','packed'))".scalar<i64>()? == 1
+        if nothing && empty {
+            if s.remaining < FILE_ALLOWANCE {
+                fail Stop { reason: "No staging room left after reserving 250 GB for burning. Free space or move Spoon to a larger volume and archive again." }
+            }
+            return false
+        }
+        empty = nothing
+        let note = "Waiting for space for ${e.rel} (${fmt_bytes(e.size)}). If the queue cannot fill a disc, choose Burn everything queued now. Spoon uses ${fmt_bytes(used)} of 1 TB; 250 GB reserved for burning."
+        // Poll the small disc table, not millions of staged paths, during a long burn.
+        let verified = sql"SELECT count(*) FROM discs WHERE state = 'verified'".scalar<i64>()?
+        for _ in 0..20 {
+            Operator.wait_space(note)?
+            if nothing || sql"SELECT count(*) FROM discs WHERE state = 'verified'".scalar<i64>()? != verified { break }
+            if sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ('queued','packed'))".scalar<i64>()? == 1 { break }
+        }
+    }
+}
+
+test "rolling copy room respects both the project limit and actual free space" {
+    assert copy_room(0, PROJECT_BYTES) == 750_000_000_000
+    assert copy_room(600_000_000_000, PROJECT_BYTES) == 150_000_000_000
+    assert copy_room(0, BURN_RESERVE + 1) == 1
+    assert copy_room(0, 0) == 0
+    assert copy_room(PROJECT_BYTES + 1, PROJECT_BYTES) == 0
+    assert du_bytes("123\t/Volumes/A B/Spoon\n") == .Some(125_952)
+    assert du_bytes("") is .None
+}
+
+test "pending files spend the allowance before the next disk measurement" {
+    let s = CopySpace { limited: true, remaining: 2 * FILE_ALLOWANCE + 10 }
+    assert s.take(7)
+    assert !s.take(4)
+    assert s.take(3)
+    assert !s.take(0)
+    let big = CopySpace { limited: true, remaining: PROJECT_BYTES }
+    assert big.take(RECOUNT_BYTES)
+    assert !big.take(1)
+    let unlimited = CopySpace { limited: false }
+    assert unlimited.take(PROJECT_BYTES)
+}
+
+test "a single file over the staging ceiling never waits for a disc" {
+    provide { std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, Operator.Auto, sql.sqlite.Memory } {
+        let space = CopySpace { limited: true }
+        let e = Entry { rel: "large", store: "large", src: "/large", size: 800_000_000_000, mtime_ns: 0, mode: 0 }
+        assert !space.reserve(Home { root: "/home" }, e)?
+    }
+}
+
+/// Report just enough room for one small staged file, with the rest of the home full.
+priv layer SmallVolume: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = ""
+        if cmd.program == "/usr/bin/du" {
+            let staged = std.sys.Fs.list("/home/staging/HDD-001")?
+            let room: u64 = if staged.is_empty() { FILE_ALLOWANCE + 1024 } else { 0 }
+            out = "${(PROJECT_BYTES - BURN_RESERVE - room) / 1024}\t/home\n"
+        } else if cmd.program == "/bin/df" {
+            out = "Filesystem blocks used available\n/dev/test 1000000000 0 1000000000\n"
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+/// Simulate just the effect of verification on the catalog and staging folder.
+priv layer ReleaseSpace: Operator needs { sql.Db, std.sys.Fs } {
+    fn wait_space(message: str) fails { Stop } {
+        let path = sql"SELECT coalesce((SELECT stage_path FROM contents WHERE state = 'queued' LIMIT 1), '')".scalar<str>() ?? ""
+        if path.is_empty() {
+            if std.sys.Fs.exists("/empty") ?? false { fail Stop { reason: message.clone() } }
+            let _ = try std.sys.write_text("/empty", "")
+            return
+        }
+        let _ = try sql"UPDATE contents SET state = 'verified', stage_path = NULL WHERE stage_path = $path".exec()
+        let _ = try std.sys.Fs.remove(path)
+    }
+    fn wait_for(prompt: str) fails { Stop } { fail Stop { reason: prompt.clone() } }
+    fn check_pause() fails { Stop } {}
+    fn notify(title: str, message: str) { let _ = title; let _ = message }
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } { tree }
+}
+
+test "rolling ingest publishes each batch, skips an oversized file and retries it later" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, SmallVolume, FileMeta.None, Source.Local, sql.sqlite.Memory, ReleaseSpace } {
+        migrate()?
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.limit_file(), "")?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/large", Vec.filled(4096, 0u8))?
+        for i in 0..8 { std.sys.write_text("/src/small$i", "data $i")? }
+        let r = ingest(h, "/src", "HDD-001")?
+        assert r.copied == 8 && r.failed == 1
+        assert sql"SELECT count(*) FROM contents WHERE state = 'verified'".scalar<i64>()? >= 7
+        assert !known_files(1)?.contains("large")
+        assert skipped_of(1, 1)?[0].reason.contains("1 TB limit")
+        assert find_drive("HDD-001")?.get()?.state == "ingesting"
+        std.sys.Fs.remove(h.limit_file())?
+        let again = ingest(h, "/src", "HDD-001")?
+        assert again.copied == 1 && again.already == 8 && again.failed == 0
+        assert known_files(1)?.contains("large")
+    }
+}
+
+test "a companion copy interrupted at the budget resumes without copying the first file again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, SmallVolume, FileMeta.None, Link.Direct, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.limit_file(), "")?
+        std.sys.Fs.make_dir_all("/run/spoon/5a1e")?
+        for i in 0..4 { std.sys.write_text("/run/spoon/5a1e/photo$i", "photo $i")? }
+        let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+        defer std.sync.Shared.release_mutex(move seen)
+        let source = "mini:/run/spoon/5a1e"
+        provide { Source.Companion(seen) } {
+            let stopped = provide { Operator.Auto } {
+                try { let _ = ingest(h, source, "HDD-001")?; false } catch { Stop { reason } => reason.contains("Waiting for space"), _ => ? }
+            }
+            assert stopped && known_files(1)?.len() == 1
+            let r = provide { ReleaseSpace } { ingest(h, source, "HDD-001")? }
+            assert r.copied == 3 && r.already == 1 && r.failed == 0
+            assert sql"SELECT count(*) FROM contents WHERE state = 'verified'".scalar<i64>()? == 3
+            assert find_drive("HDD-001")?.get()?.state == "staged"
+        }
+    }
+}

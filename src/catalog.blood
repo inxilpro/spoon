@@ -428,6 +428,21 @@ pub fn skipped_of(drive_id: i64, limit: i64) -> Vec<SkipRow> needs { sql.Db } fa
     sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id ORDER BY bytes DESC, path LIMIT $limit".query_as<SkipRow>()?
 }
 
+/// A drive may have far more links and rule exclusions than failures. Filter before paging.
+pub fn report_problems(drive_id: i64, stderr: bool) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let offset: i64 = 0
+    loop {
+        let page = sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged') ORDER BY id LIMIT $PAGE_ROWS OFFSET $offset".query_as<SkipRow>()?
+        for s in page {
+            let what = if s.kind == "damaged" { "DAMAGED" } else { "NOT COPIED" }
+            let line = "      $what  ${s.path}  ${s.reason}"
+            if stderr { say_err(line) } else { say(line)? }
+        }
+        if page.len().to_i64() < PAGE_ROWS { break }
+        offset += PAGE_ROWS
+    }
+}
+
 /// One search hit: where a file came from and where its bytes live.
 @derive(sql.Row, Eq, Show)
 pub struct Hit {

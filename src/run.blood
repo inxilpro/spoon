@@ -10,6 +10,8 @@ pub service Operator {
     /// at most the file being copied, and never once a burn has started; the next run picks
     /// up from there.
     fn check_pause() fails { Stop };
+    /// Wait for verified discs to release space, or end an unattended pass safely.
+    fn wait_space(message: str) fails { Stop };
     /// After a drive's scan and before its copy: lets the person choose what to leave out of
     /// `tree` (see `pick.blood`), which holds the earlier passes' picks, and returns it with
     /// their choice. Fails `Stop` if they stop the run.
@@ -18,6 +20,7 @@ pub service Operator {
 
 /// Prompts in the terminal, plus a macOS notification and sound when the run needs a hand.
 pub layer Operator.Live: Operator needs { std.sys.Stdio, std.sys.Process } {
+    fn wait_space(message: str) fails { Stop } { fail Stop { reason: message.clone() } }
     fn wait_for(prompt: str) fails { Stop } {
         mac_notify("spoon needs you", prompt)
         std.sys.Stdio.eprintln("\n>>> $prompt")
@@ -53,6 +56,7 @@ priv fn mac_notify(title: str, message: str) needs { std.sys.Process } {
 
 /// For tests and unattended fake runs: never waits; records every prompt.
 pub layer Operator.Auto: Operator needs { std.sys.Stdio } {
+    fn wait_space(message: str) fails { Stop } { fail Stop { reason: message.clone() } }
     fn wait_for(prompt: str) fails { Stop } {
         std.sys.Stdio.eprintln("[auto] $prompt")
     }
@@ -302,8 +306,14 @@ pub fn remove_image(image: str) needs { std.sys.Fs } {
 /// A drive whose copied files are all on verified discs: its staging copy goes, and the person
 /// hears exactly what that covers.
 priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
-    let dir = std.path.join(h.staging(), label)
-    let _ = try std.sys.Fs.remove_tree(dir)
+    // Settlement already removed verified files. Never sweep a reopened drive's new files.
+    let cleanup: Option<std.sys.Fs.Lock> = try take_lock(h, "ingest")
+    if move cleanup is .Some(lock) {
+        defer std.sys.Fs.Lock.release(move lock)
+        if find_drive(label)? is .Some(d) && d.state == "backed_up" {
+            let _ = try std.sys.Fs.remove_tree(std.path.join(h.staging(), label))
+        }
+    }
     let problems = match find_drive(label)? { .Some(d) => problem_count(d.id)?, .None => 0 }
     if problems == 0 {
         say_err("$label: every file spoon copied is on a verified disc; its staging copy is deleted. Each file is on one disc only, so keep the drive until you have a second copy.")

@@ -77,7 +77,7 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
             let tt = a.ov.totals
             v.text("sum", "${count(tt.drives, "drive")} · ${count(tt.files, "file")} · ${count(tt.discs_verified, "verified disc")}", lk.muted)
             v.space()
-            if a.running.is_empty() {
+            if a.running.is_empty() && !a.burn.active {
                 ui.kit.switch_compact(mut v, "practice", "Practice mode", a.practice, Msg.Practice, .Dark)
             } else {
                 // A job runs against one catalog and burner, so the mode cannot change under it.
@@ -95,7 +95,8 @@ pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
         // scrolling past the job log.
         v.row("navigation", ui.Box { gap: 24.0, align: .Center }) { mut v =>
             ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
-            if !a.running.is_empty() { draw_step(a, mut v, lk) }
+            if !a.burn.prompt.is_empty() { v.text("burn-help", "Disc needed on Archive", lk.heading) }
+            if !a.running.is_empty() && a.space_note.is_empty() { draw_step(a, mut v, lk) }
         }
         // A new key starts the Archive page at the top, so a job's progress (or its outcome)
         // shows when the job starts or ends, even if the page was scrolled down to its button.
@@ -172,13 +173,38 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let busy = !a.running.is_empty()
     if a.confirm_quit {
         v.col("quit", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
-            v.text("q1", "Spoon is still working: ${a.running}.", lk.big)
+            v.text("q1", if a.burn.active { "The burner is still working." } else { "Spoon is still working: ${a.running}." }, lk.big)
             v.text("q2", "Quitting now stops it. A copy picks up where it stopped next time, but a disc that is burning is ruined.", lk.body)
             v.row("q3", ui.Box { gap: 10.0 }) { mut v =>
                 ui.kit.button(mut v, "keep", "Keep running", primary(false), .Dark, Msg.KeepRunning)
                 ui.kit.button(mut v, "quit", "Quit anyway", secondary(false), .Dark, Msg.QuitNow)
             }
         }
+    }
+    if a.burn.active {
+        v.col("burning", ui.Box { gap: 8.0, style: if a.burn.prompt.is_empty() { lk.card } else { lk.ask } }) { mut v =>
+            if !a.burn.prompt.is_empty() {
+                v.text("request", a.burn.prompt, lk.big)
+                v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+                    ui.kit.button(mut v, "continue", "Continue burn", primary(false), .Dark, Msg.BurnAnswer(.Continue))
+                    ui.kit.button(mut v, "stop", "Stop burner", secondary(false), .Dark, Msg.BurnAnswer(.Stop))
+                }
+            } else {
+                let p = progress_parts(a.burn.line)
+                v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    ui.kit.spinner(mut v, "spin", 16.0, rgb(BLUE))
+                    v.text("what", if p.label.is_empty() { "Preparing discs" } else { p.label.clone() }, lk.heading)
+                    v.space()
+                    ui.kit.button(mut v, "pause", "Stop before next burn", secondary(false), .Dark, Msg.PauseBurn)
+                }
+                if p.fraction >= 0.0 { ui.kit.progress_bar(mut v, "bar", p.fraction, 0.0, .Dark) }
+                if !p.detail.is_empty() { v.text("detail", p.detail, lk.mono) }
+                let stall = frozen_ns(a.burn.line, a.burn_ns, a.now_ns)
+                if stall > 0 { v.text("stall", "No burner progress for ${fmt_duration(stall)}.", lk.bad) }
+            }
+        }
+    } else if !a.burn.outcome.is_empty() {
+        v.text("burn-result", a.burn.outcome, if a.burn.failed { lk.bad } else { lk.body })
     }
     if !a.prompt.is_empty() {
         v.col("prompt", ui.Box { gap: 12.0, style: lk.ask }) { mut v =>
@@ -200,7 +226,9 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
             draw_phases(a, mut v, lk)
             let p = progress_parts(a.line)
             let took = if a.step_ns != 0 && a.now_ns > a.step_ns { " · ${fmt_duration(a.now_ns - a.step_ns)}" } else { "" }
-            if a.picking {
+            if !a.space_note.is_empty() {
+                v.text("storage", a.space_note, lk.skip)
+            } else if a.picking {
                 v.text("pl", "Waiting for you to choose what to skip, above.", lk.body)
             } else if p.fraction >= 0.0 {
                 v.text("pl", "${p.label} · ${(p.fraction * 100.0).to_u64()}%$took", lk.body)
@@ -213,7 +241,7 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("pl", "Working$took", lk.body)
             }
             let frozen = frozen_ns(a.line, a.line_ns, a.now_ns)
-            if frozen > 0 && a.prompt.is_empty() && !a.picking {
+            if frozen > 0 && a.prompt.is_empty() && !a.picking && a.space_note.is_empty() {
                 v.text("frozen", "No progress for ${fmt_duration(frozen)}. Spoon is waiting for one read or write to finish; a failing drive can take minutes over it.", lk.bad)
             }
             // Pausing is safe while archiving and until the burn starts; a burn has to run to
@@ -242,7 +270,8 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
         v.col("outcome", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
             // A pause is the person's choice, not a failure.
             let paused = a.failed && a.outcome.starts_with("Paused.")
-            v.text("o0", if paused { "Paused" } else if a.failed { "Stopped" } else { "Finished" }, if paused { lk.body } else if a.failed { lk.bad } else { lk.good })
+            let incomplete = a.ov.waiting.any(|u| a.outcome.starts_with("${u.label}:"))
+            v.text("o0", if paused { "Paused" } else if a.failed { "Stopped" } else if incomplete { "Copy incomplete" } else { "Finished" }, if paused { lk.body } else if a.failed || incomplete { lk.bad } else { lk.good })
             v.text("o1", a.outcome, lk.body)
             if a.failed || a.keep_log { draw_log(a, mut v, lk, 12) }
         }
@@ -250,7 +279,7 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     draw_unread(a, mut v, lk, busy)
     draw_drives(a, mut v, lk, busy)
     draw_companion(a, mut v, lk)
-    draw_queue(a, mut v, lk, busy)
+    draw_queue(a, mut v, lk, a.burn.active || (busy && !a.running.starts_with("Copying")))
     draw_discs(a, mut v, lk)
     draw_labels(a, mut v, lk)
 }
@@ -455,10 +484,10 @@ priv fn draw_log(a: App, mut v: ui.View<Msg>, lk: Looks, n: u64) {
 priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
     for u in a.ov.waiting {
         v.col("unread-${u.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
-            v.text("t", "${u.label} has ${count(u.problems, "unreadable item")}", lk.big)
-            v.text("b", "Its other files are copied, but ${u.label} is not archived until you decide. Plug ${u.source} in and archive it again to retry them, or archive it without them.", lk.body)
+            v.text("t", "${u.label} has ${count(u.problems, "copy problem")}", lk.big)
+            v.text("b", "Keep the original. Review the problems, then archive ${u.source} again to retry or explicitly leave those items out.", lk.body)
             v.row("r", ui.Box { gap: 10.0 }) { mut v =>
-                ui.kit.button(mut v, "show", "Show what could not be read", secondary(false), .Dark, Msg.ShowUnread(u.id))
+                ui.kit.button(mut v, "show", "Show copy problems", secondary(false), .Dark, Msg.ShowUnread(u.id))
                 ui.kit.button(mut v, "accept", "Archive ${u.label} without them", secondary(busy), .Dark, Msg.Accept(u.label.clone()))
             }
         }
@@ -478,7 +507,7 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                     if !vol.detail.is_empty() { v.text("detail", vol.detail, lk.muted) }
                     let note = if !vol.problem.is_empty() { "Spoon cannot archive this: ${vol.problem}" } else { match vol.state {
                         "" => "Not archived yet",
-                        "ingesting" => "${vol.label}: not finished. Archive it again to finish the copy or retry what could not be read.",
+                        "ingesting" => "${vol.label}: not finished. Archive it again to resume or retry missing files.",
                         "backed_up" => "${vol.label}: every copied file is on verified discs",
                         _ => "${vol.label}: copied, waiting for discs",
                     } }
@@ -564,13 +593,22 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
     let budget = std.num.max(a.ov.disc_budget, 1)
     let full = queued >= budget / 10 * 9
     v.col("queue", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
-        v.text("h", "Discs", lk.heading)
-        if !a.ov.pending.is_empty() {
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("h", "Discs", lk.heading)
+            v.space()
+            if a.running.is_empty() && !a.burn.active {
+                ui.kit.switch_compact(mut v, "limit", "1 TB storage budget", a.limited, Msg.LimitStorage, .Dark)
+            }
+        }
+        if a.limited { v.text("budget", "Spoon reserves 250 GB for disc images and the catalog. Copying waits for space and resumes after verification.", lk.muted) }
+        if a.burn.active {
+            v.text("pending", "${fmt_bytes(queued)} waiting for another disc. You can copy a drive while the burner works.", lk.body)
+        } else if !a.ov.pending.is_empty() {
             v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", lk.body)
             ui.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), .Dark, Msg.Burn(false))
             if a.ov.pending_state == "planned" || a.ov.pending_state == "built" {
                 v.text("undo-n", "Not burned yet. Putting it back deletes its image and keeps its files in the queue until there is a full disc's worth; nothing is copied again.", lk.muted)
-                ui.kit.button(mut v, "undo", "Put ${a.ov.pending} back in the queue", secondary(busy), .Dark, Msg.Requeue(a.ov.pending.clone()))
+                ui.kit.button(mut v, "undo", "Put ${a.ov.pending} back in the queue", secondary(busy || !a.running.is_empty()), .Dark, Msg.Requeue(a.ov.pending.clone()))
             }
         } else if queued == 0 {
             v.text("empty", "Nothing is waiting for a disc.", lk.muted)
@@ -589,8 +627,8 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
             if !full { ui.kit.button(mut v, "finish", "Burn everything queued now", secondary(busy), .Dark, Msg.Burn(true)) }
         }
         v.row("tools", ui.Box { gap: 10.0 }) { mut v =>
-            ui.kit.button(mut v, "verify", "Verify existing disc", secondary(busy), .Dark, Msg.CheckDisc(""))
-            ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy), .Dark, Msg.Doctor)
+            ui.kit.button(mut v, "verify", "Verify existing disc", secondary(busy || !a.running.is_empty()), .Dark, Msg.CheckDisc(""))
+            ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy || !a.running.is_empty()), .Dark, Msg.Doctor)
         }
     }
 }
@@ -609,7 +647,7 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 if d.state == "verified" {
                     if !d.recheck.is_empty() { v.text("check", d.recheck, if d.recheck.starts_with("Check failed") { lk.bad } else { lk.good }) }
                     v.space()
-                    ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() }, .Dark, Msg.CheckDisc(d.label.clone()))
+                    ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() || a.burn.active }, .Dark, Msg.CheckDisc(d.label.clone()))
                     print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
                 }
             }
@@ -619,7 +657,7 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
 }
 
 priv fn restore_button(a: App, mut v: ui.View<Msg>, title: str, drive: str, path: str) {
-    let style = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() }
+    let style = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: !a.running.is_empty() || a.burn.active }
     ui.kit.button(mut v, "restore", title, style, .Dark, Msg.Restore(drive.clone(), path.clone()))
 }
 
@@ -680,7 +718,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                         v.text("l", d.label, lk.body)
                         v.text("s", "${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())} · from ${d.source} · ${drive_state_text(d.state)}", lk.muted)
                         for u in a.ov.unread {
-                            if u.drive_id == d.id { v.text("u", "${count(u.n, "item")} could not be read", lk.bad) }
+                            if u.drive_id == d.id { v.text("u", "${count(u.n, "copy problem")}", lk.bad) }
                         }
                         for p in a.ov.picked {
                             if p.drive_id == d.id { v.text("p", "${count(p.n, "item")} you left out", lk.skip) }
@@ -714,7 +752,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if !l.unread.is_empty() {
         // Everything the drive could not read, wherever it is, so it is never hunted for.
         v.col("unread", ui.Box { gap: 2.0, style: lk.warn }) { mut v =>
-            v.text("h", "${a.drive_label}: ${count(l.unread.len().to_i64(), "item")} could not be read", lk.heading)
+            v.text("h", "${a.drive_label}: ${count(l.unread.len().to_i64(), "copy problem")}", lk.heading)
             for s in l.unread {
                 v.row("u-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.text("n", s.path, lk.body)

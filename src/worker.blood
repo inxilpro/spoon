@@ -25,6 +25,8 @@ pub struct Board {
     /// The person asked the run to pause at its next safe point: between files or folders
     /// while archiving, or before a burn.
     pub pause: bool = false
+    pub space_note: str = ""
+    pub request_burn: bool = false
     /// The running job lets the person choose what to skip after the scan (`Job.Ingest.choose`).
     pub offer_picks: bool = false
     /// The pick step: the drive's tree while the person chooses (see `Operator.choose_skips`).
@@ -112,6 +114,7 @@ pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, K
                 b.outcome = ""
                 b.failed = false
                 b.pause = false
+                b.space_note = ""
                 b.picking = false
                 b.offer_picks = match w { .Some(x) => match x.job { .Ingest { choose, .. } => choose, _ => false }, .None => false }
             }
@@ -129,6 +132,8 @@ pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, K
             b.prompt = ""
             b.outcome = outcome
             b.failed = failed
+            b.space_note = ""
+            if !failed && (w.job is .Ingest { .. } || w.job is .Accept { .. }) { b.request_burn = true }
             b.jobs_done += 1
         })
     }
@@ -187,9 +192,11 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
                     let (rep, unmounted) = if companion_host(source) is .Some(_) { ingest_from_companion(h, w.companion, source, label)? } else { provide { Source.Local } { (ingest(h, source, label)?, "") } }
                     let copied = "$label: ${count(rep.copied.to_i64(), "file")} copied (${fmt_bytes(rep.bytes)}), ${count(rep.duplicates.to_i64(), "duplicate")}"
                     let left = if rep.picked == 0 { "" } else { " You left out ${count(rep.picked.to_i64(), "item")} (${fmt_bytes(rep.picked_bytes)}); the catalog lists them." }
-                    let unread = if rep.failed == 0 { "" } else { " ${count(rep.failed.to_i64(), "item")} could not be read, so $label waits: plug it in and archive it again to retry them, or archive it without them." }
-                    let b = burn_discs(h, false, w.practice)?
-                    "$copied.$left$unread$unmounted $b"
+                    let unread = if rep.failed == 0 { "" } else { " ${count(rep.failed.to_i64(), "item")} could not be copied. Check the reasons before retrying." }
+                    let next = if rep.failed != 0 || !unmounted.is_empty() { "" } else if companion_host(source) is .Some(_) {
+                        " $label is unmounted. You can connect the next drive. Keep the original."
+                    } else { " You can eject $label and connect the next drive. Keep the original." }
+                    "$copied.$left$unread$unmounted$next"
                 },
                 .Burn { finish } => burn_discs(h, finish, w.practice)?,
                 .CheckDisc { label } => check_existing(h, label)?,
@@ -208,8 +215,7 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
                         defer std.sys.Fs.Lock.release(move lock)
                         accept_failures(label)?
                     }
-                    let b = burn_discs(h, false, w.practice)?
-                    "$label will be archived without the $n files or folders Spoon could not read. $b"
+                    "$label will be archived with $n copy problems. Keep the original."
                 },
                 .Requeue { label } => {
                     let bytes = {
@@ -318,8 +324,18 @@ pub layer Operator.Window(board: std.sync.Shared<std.sync.Mutex<Board>>): Operat
         mac_notify(title, message)
         board_lines(board, "$title: $message")
     }
+    fn wait_space(message: str) fails { Stop } {
+        let stop = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+            if b.space_note.is_empty() { b.request_burn = true }
+            b.space_note = message.clone()
+            b.pause || b.quit
+        })
+        if stop { fail Stop { reason: "Paused. Archive this drive again to resume." } }
+        let _ = try std.tasks.sleep(std.time.seconds(3))
+    }
     fn check_pause() fails { Stop } {
         let asked = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+            b.space_note = ""
             let p = b.pause
             b.pause = false
             p

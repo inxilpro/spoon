@@ -317,18 +317,16 @@ priv struct LabelRow { id: i64, label: str }
 /// labels.
 pub fn close_done_drives() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now_text()
-    let drives: Vec<LabelRow> = []
-    for d in sql"SELECT id, label FROM drives WHERE state = 'staged'".query_as<LabelRow>()? {
-        let did = d.id
-        let open = sql"SELECT count(*) FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $did AND c.state NOT IN ('verified', 'lost')".scalar<i64>()?
-        if open == 0 { drives.push(d.clone()) }
-    }
+    // Check and close in one statement so Archive Again cannot reopen a drive in between.
+    let drives = sql"""
+UPDATE drives SET state = 'backed_up', done_at = $at
+WHERE state = 'staged' AND NOT EXISTS (
+  SELECT 1 FROM files f JOIN contents c ON c.id = f.content_id
+  WHERE f.drive_id = drives.id AND c.state NOT IN ('verified', 'lost')
+) RETURNING id, label
+""".query_as<LabelRow>()?
     let labels: Vec<str> = []
-    for d in drives {
-        let did = d.id
-        let _ = sql"UPDATE drives SET state = 'backed_up', done_at = $at WHERE id = $did".exec()?
-        labels.push(d.label.clone())
-    }
+    for d in drives { labels.push(d.label.clone()) }
     labels
 }
 

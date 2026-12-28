@@ -21,7 +21,9 @@ drag Spoon to Applications. It is signed and notarized.
   folders, tick anything you don't need (old video, render files), see how much that saves, and
   press Start copying, or Copy everything to skip nothing. Nothing is skipped unless you tick it.
   Untick "let me choose" on the form to copy without stopping. Spoon copies and hashes the rest,
-  then burns any disc that is full. What you skipped stays listed in the catalog with its size;
+  asking for blanks as discs fill. Copying and burning can run together. Once the copy
+  finishes without errors, you can eject the source and connect another drive, even while
+  Spoon is burning. What you skipped stays listed in the catalog with its size;
   Archive again on a copied drive shows it still ticked, and copies whatever you untick. When a
   disc needs you, the window says what to do (insert a blank, put a disc back for checking)
   with Continue and Stop buttons, and macOS shows a notification. When less than a full disc is
@@ -74,8 +76,18 @@ Blood needs Clang 16 or later; the Xcode command-line tools provide it.
 ## Use
 
 Spoon keeps everything in `~/Spoon` (set `SPOON_HOME` to use another folder): the catalog,
-the staging copies, the disc images, and `skip-rules.txt`. That folder needs room for the
-largest drive you will copy plus about 200 GB for two disc images.
+the staging copies, the disc images, and `skip-rules.txt`. For a drive larger than the Mac's
+available storage, turn on **1 TB storage budget** under Discs before starting in the app.
+Spoon measures its folder and available space, leaving 250 GB for image preparation and
+catalog growth. This is a working budget, not a filesystem quota. Practice images also use
+space and stay on disk. Restore destinations and separate catalog exports need their own space.
+
+Keep the source connected while the copy waits. Insert blanks when asked. Verified files
+release space automatically, and the same pass resumes without rescanning. If a partial disc
+is blocking the next file, choose **Burn everything queued now**. A single file must fit in staging
+(less than 750 GB with the budget on), even if Spoon will split it across discs. Check
+**Show copy problems** before accepting omissions. The CLI honors the same budget but stops
+at the limit: run `spoon burn` and repeat the same ingest command to resume.
 
 ```sh
 spoon doctor                              # burner, disc in the tray, free space
@@ -84,6 +96,7 @@ spoon ingest /Volumes/Other -l HDD-002    # more drives fill discs together
 spoon burn                                # burn and verify full discs, asking for blanks
 spoon burn --finish                       # also burn the last, partly full disc
 spoon status                              # what is archived, waiting, or could not be read
+spoon export-catalog --to /Volumes/Backup # checked snapshot in a new folder
 spoon check-disc DISC-0001                # recheck an existing disc
 spoon restore HDD-001 Photos/ --to "$HOME/Documents"
 spoon search tax 2019                     # find files across every drive (see Search below)
@@ -146,8 +159,9 @@ at a prompt, or with Ctrl-C; run it again to continue. Ctrl-C during a burn stop
 not the burn: the next run waits for the drive and checks that disc. Only one `burn` and one
 `ingest` run at a time, but an `ingest` can run while a `burn` does.
 
-Each file is stored on one disc. When spoon says a drive is done, keep the drive until you
-have a second copy of its discs.
+Keep the original until you have a second copy. After the last verification, export the
+catalog to a different device. Each disc's snapshot predates its own verification and any
+later duplicate paths. Set `SPOON_HOME` to the exported folder to search that snapshot.
 
 ### Try it without burning
 

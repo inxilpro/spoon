@@ -257,7 +257,11 @@ pub fn skip_rule(rules: [Rule], rel: str) -> Option<str> {
         } else if r.parts.len() == parts.len() {
             let all = true
             for i in 0..parts.len() {
-                if r.parts[i] != "*" && r.parts[i] != parts[i] { all = false }
+                if r.parts[i] == "*" || r.parts[i] == parts[i] { continue }
+                // FAT and NTFS preserve XP's spelling even when the marker lookup succeeds.
+                if r.when.contains("Windows/System32") && r.parts[i].lower() == parts[i].lower() { continue }
+                all = false
+                break
             }
             if all { return .Some(r.text.clone()) }
         }
@@ -334,6 +338,13 @@ test "system-folder rules apply only to a drive that looks like that system" {
         assert skip_rule(data, "Applications") is .None
         assert skip_rule(data, "usr/bin") is .None
         assert skip_rule(data, ".Trashes") == .Some(".Trashes")
+        std.sys.Fs.make_dir_all("/xp/Windows/System32")?
+        let xp = rules_for(rules, "/xp")
+        assert skip_rule(xp, "WINDOWS") == .Some("/Windows")
+        assert skip_rule(xp, "PAGEFILE.SYS") == .Some("/pagefile.sys")
+        assert skip_rule(xp, "Windows.old") is .None
+        assert skip_rule(xp, "Backups/WINDOWS") is .None
+        assert skip_rule(data, "WINDOWS") is .None
         // A Linux system disk has /etc and /bin.
         std.sys.Fs.make_dir_all("/linux/etc")?
         std.sys.Fs.make_dir_all("/linux/bin")?

@@ -1,28 +1,30 @@
 namespace spoon.gui
 
-/// Spoon.app: one window over the same ingest and burn code as the command line. A worker
-/// thread runs one job at a time (`spoon.worker`); the window polls its board, lists mounted
-/// drives, and reads the catalog for search and browsing (`spoon.App`).
+/// A separate board for the burner keeps disc prompts independent of the drive picker.
 pub fn main() -> u8 {
     provide { spoon.Native, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, spoon.XattrSys, spoon.FileMeta.Live, spoon.KeychainSys, spoon.Keychain.Mac } {
         let _ = spoon.Native.start_updater()
         let _ = spoon.Native.install_menus()
         let board = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
+        let burner = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
         scope {
             let w = fork { spoon.worker(board) }
             let settings = spoon.companion_settings()
             let c = fork { spoon.companion_poller(board, settings) }
+            let b = fork { spoon.worker(burner) }
             let app = spoon.App {}
             let r = ui.app.Runner.open<ui.app.Main, spoon.Msg>()
-            while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, board) {}
+            while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, board, burner) {}
             r.close()
             // A copy or burn in progress cannot stop on request; the catalog records every step,
             // so the next run picks up where this one ended.
-            if spoon.quit_worker(board) { std.sys.Process.exit(0) }
+            if spoon.quit_worker(board) || spoon.quit_worker(burner) { std.sys.Process.exit(0) }
             w.join_ok()
             c.join_ok()
+            b.join_ok()
         }
         std.sync.Shared.release_mutex(move board)
+        std.sync.Shared.release_mutex(move burner)
     }
     0
 }

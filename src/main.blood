@@ -58,6 +58,11 @@ pub enum Cmd {
     },
     @cli.Command(help: "Show what is archived, queued, and waiting.")
     Status,
+    @cli.Command(help: "Save and check a standalone catalog in a new folder.")
+    ExportCatalog {
+        @cli.Command(help: "Absolute path to an existing destination folder")
+        to: str,
+    },
     @cli.Command(help: "Find files across every drive by name, drive, disc, type, size and date. Words match the starts of words in paths; filter with drive:, disc:, type: (image, video, audio, document, text, archive, code, font), ext:, mime:, size: and modified: or created:, and join terms with OR.")
     Search {
         @cli.Command(positional: true, help: "Words and filters, such as: tax type:document drive:HDD-001 size:>1MB modified:<2010")
@@ -149,7 +154,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 prepare_catalog()?
                 let r = ingest(h, source, label)?
                 // A copy that left files behind is not done; scripts should not treat it as done.
-                if r.failed > 0 { fail Stop { reason: "$label is not finished: ${r.failed} files or folders could not be read (listed above)." } }
+                if r.failed > 0 { fail Stop { reason: "$label is not finished: ${r.failed} files or folders could not be copied (listed above)." } }
             }
         },
         .Burn { fake, disc_gb, disc_bytes, finish, max_discs } => {
@@ -215,6 +220,22 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 let bytes = requeue_disc(label)?
                 say("$label is gone and its image deleted; its ${fmt_bytes(bytes)} of files are back in the queue for a later disc.")?
             }
+        },
+        .ExportCatalog { to } => {
+            let db = home_from_env().catalog()
+            if !std.sys.Fs.exists(db)? { fail Stop { reason: "No catalog at $db" } }
+            if !to.starts_with("/") { fail Stop { reason: "Choose an absolute destination folder." } }
+            let dir = run_ok("/usr/bin/mktemp", ["-d", std.path.join(to, "Spoon-catalog.XXXXXXXX")])?.trim().clone()
+            let file = std.path.join(dir, "catalog.sqlite")
+            // SQLite takes a consistent snapshot including commits still in the WAL.
+            let quoted = file.replace("'", "''")
+            let p = Progress.start("saving catalog", 0, false)
+            // A closed WAL catalog may need writable -shm and -wal sidecars to reopen.
+            let _ = run_ok("/usr/bin/sqlite3", [db, "VACUUM INTO '$quoted'"])?
+            let result = run_ok("/usr/bin/sqlite3", [file.clone(), "PRAGMA integrity_check"])?
+            if result.trim() != "ok" { fail Stop { reason: "Catalog check failed. Do not use $file." } }
+            p.finish("checked $file")
+            say(file)?
         },
         .Status => {
             let h = home_from_env()
@@ -294,10 +315,7 @@ priv fn status_report(h: Home) needs { sql.Db, std.sys.Stdio, std.sys.Process } 
     say("archived: ${t.verified} contents on ${t.discs_verified} verified discs; ${t.coasters} coasters")?
     for d in sql"SELECT id, label, source, state, files, bytes, volume_uuid FROM drives ORDER BY label".query_as<DriveRow>()? {
         say("  ${d.label}  ${d.state}  ${d.files} files  ${fmt_bytes(d.bytes.to_u64())}  from ${d.source}")?
-        for s in skipped_of(d.id, 1000)? {
-            if s.kind == "failed" || s.kind == "unreadable" { say("      NOT COPIED  ${s.path}  ${s.reason}")? }
-            if s.kind == "damaged" { say("      DAMAGED     ${s.path}  ${s.reason}")? }
-        }
+        report_problems(d.id, false)?
     }
     say("staging:  ${fmt_bytes(free_space(h.root)?)} free at ${h.root}")?
 }
@@ -314,7 +332,7 @@ priv fn search_report(words: str, limit: u64) needs { sql.Db, std.sys.Stdio, std
     }
     let hits = try { search_query(q, limit.to_i64())? } catch { BadQuery { reason } => fail Stop { reason }, _ => ? }
     for hit in hits {
-        let where_ = if hit.discs.is_empty() { hit.state.clone() } else { "on ${hit.discs}" }
+        let where_ = where_text(hit.state, hit.discs)
         say("${hit.drive}/${hit.path}  ${fmt_bytes(hit.size.to_u64())}  ${day_text(hit.mtime_ns)}  $where_")?
     }
     if hits.is_empty() { say("no matches")? }
