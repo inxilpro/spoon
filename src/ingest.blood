@@ -524,7 +524,7 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
         }
     }
     let known = known_files(drive.id)?
-    check_same_drive(label, source, sc.files, known)?
+    check_same_drive(label, source, sc.files, known, rules_for(rules, source))?
     let did = drive.id
     let skipped = with_gone_failures(did, sc)?
     // Seeing a name again does not mean we copied it. Keep earlier failures until the
@@ -651,7 +651,7 @@ priv fn show_skips(skipped: [Skip]) needs { std.sys.Stdio } {
 
 /// Fails when files the catalog already holds for this drive look different on `source`: a
 /// different drive mounted at the same path, or a drive that changed since the copy began.
-priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str, Known>) fails { Stop } {
+priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str, Known>, rules: [Rule]) fails { Stop } {
     if known.is_empty() { return }
     let differ: Vec<str> = []
     let seen: u64 = 0
@@ -660,13 +660,28 @@ priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str
         seen += 1
         if k.size.to_u64() != e.size || k.mtime_ns != e.mtime_ns { differ.push(e.rel.clone()) }
     }
-    // Files 0.0.2 copied that scans now leave out are not missing.
+    // Files an earlier pass copied that scans now leave out are not missing: .DS_Store files
+    // 0.0.2 copied, and files in folders a newer skip rule covers. They stay archived.
     let left_out: u64 = 0
-    for k in known.keys_view() { if finder_settings(k) { left_out += 1 } }
+    for k in known.keys_view() {
+        if known_left_out(rules, k) { left_out += 1 }
+    }
     let missing = known.len() - seen - left_out
     if differ.is_empty() && missing == 0 { return }
     let first = if differ.is_empty() { "" } else { " (first: ${differ[0]})" }
     fail Stop { reason: "$source does not match what $label recorded: ${differ.len()} files differ in size or date$first and $missing are gone. Is this the same drive? Use a new label for a different drive." }
+}
+
+/// Whether a scan with `rules` leaves out `rel`: a Finder settings file, or a file in a folder
+/// a rule skips.
+priv fn known_left_out(rules: [Rule], rel: str) -> bool {
+    if finder_settings(rel) { return true }
+    let prefix = ""
+    for part in rel.split("/") {
+        prefix = join_rel(prefix, part)
+        if skip_rule(rules, prefix) is .Some(_) { return true }
+    }
+    false
 }
 
 /// A file the catalog already holds needs its staged copy until it is on a verified disc. If
@@ -847,6 +862,28 @@ test "a retry interrupted after the scan does not forget an unreadable file" {
         assert ingest(h, "/src", d.label)?.failed == 0
         assert problem_count(d.id)? == 0
         assert std.sys.Fs.read_text("/home/staging/HDD-001/retry")? == "back"
+    }
+}
+
+test "a drive resumes after a new rule covers files an earlier pass copied, and keeps them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        sample_drive("/src")?
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.rules(), "# nothing skipped\n")?
+        // A file that could not be read keeps the drive open for another pass.
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        record_skip(d.id, "retry", .Failed, "read error", 1, 4)?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        assert totals()?.files == 4
+        std.sys.write_text(h.rules(), "/Backup\n")?
+        std.sys.write_text("/src/retry", "back")?
+        let r = ingest(h, "/src", d.label)?
+        assert r.failed == 0
+        assert find_drive(d.label)?.get()?.state == "staged"
+        // Backup/a copy.jpg was recorded before the rule and stays in the catalog.
+        assert totals()?.files == 5
     }
 }
 

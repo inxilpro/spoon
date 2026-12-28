@@ -82,6 +82,10 @@ spoon coaster DISC-0007                   # give up on a burned disc that will n
 `$Recycle.Bin`, on every drive. System folders such as `/System`, `/Windows` and `/dev` are
 skipped only on a drive that looks like that system's startup disk (`/System` only when
 `/System/Library/CoreServices` exists, and so on), so a data drive keeps its own `dev` folder.
+On a Mac startup disk that also means `/Applications`, Xcode, the printer drivers, loops and
+other content Apple installs in `/Library`, and the Unix system files in `/usr`. Everything a
+person adds outside their home folder stays, such as `/usr/local`, fonts, and web roots.
+Changing the rules while a drive is half copied is safe: files already copied stay archived.
 Before copying, it prints what it will leave out, biggest first, and the catalog lists each
 item with its size. Edit `~/Spoon/skip-rules.txt` to change the rules.
 
