@@ -6,13 +6,34 @@ unique file once, packs the files onto 100 GB discs, burns them with the `hdiuti
 with macOS, and then reads every file back from the disc and checks its hash. A disc that fails
 the check becomes a coaster, and its files go onto the next disc.
 
-Spoon is a command-line tool written in [Blood](https://blood-lang.org), which is early
-pre-alpha. **Version 0.0.1 has not yet burned a real disc.** It has been tested with a fake
+Spoon is a Mac app and a command-line tool, both written in [Blood](https://blood-lang.org),
+which is early pre-alpha. **Version 0.0.1 has not yet burned a real disc.** It has been tested with a fake
 burner that builds and mounts real disc images. See [Before you trust it](#before-you-trust-it).
 
-## Install
+## The app
 
-You need a Mac with Apple silicon and macOS 15 or later.
+You need a Mac with Apple silicon and macOS 15 or later. Download
+[Spoon.dmg](https://github.com/inxilpro/spoon/releases/latest/download/Spoon.dmg), open it, and
+drag Spoon to Applications. It is signed and notarized.
+
+- **Archive** lists the drives mounted under `/Volumes`. Pick one, give it a label (Spoon
+  suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start copying. Spoon
+  copies and hashes everything, then burns any disc that is full. When a disc needs you, the
+  window says what to do (insert a blank, put a disc back for checking) with Continue and Stop
+  buttons, and macOS shows a notification. Burn a disc now burns what is waiting even if the
+  disc will not be full.
+- **Catalog** searches every drive by file and folder names, and browses each drive folder by
+  folder, showing where every file is (which disc, or waiting for one) and what was skipped.
+- **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
+  builds and checks real disc images but never writes a disc. Try a whole drive there first.
+
+Each run's log is in `~/Spoon/spoon.log` (or `~/Spoon/Practice/spoon.log`). Quitting while
+Spoon copies resumes the copy next time; quitting while it burns ruins that disc, so the app
+asks first.
+
+## Install the command-line tool
+
+The command line and the app share the same catalog in `~/Spoon`.
 
 ```sh
 curl -fsSL -o /tmp/spoon.zip https://github.com/inxilpro/spoon/releases/latest/download/spoon-macos-arm64.zip
@@ -34,6 +55,7 @@ git clone https://github.com/inxilpro/spoon && cd spoon
 blood pkg fetch
 blood test src/
 scripts/build.sh          # writes build/spoon, ad hoc signed
+scripts/build-app.sh      # writes build/Spoon.app, ad hoc signed
 ```
 
 Blood needs Clang 16 or later; the Xcode command-line tools provide it.
@@ -137,5 +159,4 @@ spoon burn --disc-gb 25 --finish
 ```
 
 Not done yet: building the next image while a disc burns, PAR2 recovery files, a `restore`
-or `check-disc` command, extended attributes and creation dates (not recorded), the native
-browse and search app, and a second copy of each disc.
+or `check-disc` command, and a second copy of each disc.

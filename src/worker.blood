@@ -1,0 +1,296 @@
+namespace spoon
+
+/// What the app's window and its worker thread share. The worker runs one job at a time and
+/// writes its progress, log and prompts here; the window writes the next job and the person's
+/// answers, and reads the rest a few times a second.
+pub struct Board {
+    /// A job the window asked for that the worker has not started.
+    pub job: Option<Work> = .None
+    /// The job the worker is running.
+    pub running: Option<Work> = .None
+    /// The progress line being redrawn in place, without terminal codes; empty between steps.
+    pub line: str = ""
+    /// Finished lines of the current job, oldest first.
+    pub log: Vec<str> = []
+    /// What the run waits for the person to do, or empty.
+    pub prompt: str = ""
+    pub answer: Answer = .Waiting
+    /// Counts finished jobs, so the window knows to reload the catalog.
+    pub jobs_done: u64 = 0
+    /// How the last job ended.
+    pub outcome: str = ""
+    pub failed: bool = false
+    /// The window is closing: stop at the next prompt and leave the loop.
+    pub quit: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Waiting, Continue, Stop }
+
+/// A job for the worker, where it runs, and whether that is practice mode.
+@derive(Eq, Show)
+pub struct Work {
+    pub job: Job,
+    pub home: Home,
+    pub practice: bool,
+}
+
+@derive(Eq, Show)
+pub enum Job {
+    /// Copy a drive into staging, then burn any discs that are full.
+    Ingest { source: str, label: str },
+    /// Burn and verify queued discs; `finish` also burns a last disc that is not full.
+    Burn { finish: bool },
+    /// Check the burner, the disc in it, the tools and free space.
+    Doctor,
+}
+
+/// Practice mode keeps its own catalog, staging and images beside the real ones and burns
+/// with the fake burner, so trying the app never marks real files as archived.
+pub fn home_for(practice: bool) -> Home needs { std.sys.Env } {
+    let h = home_from_env()
+    if practice { Home { root: std.path.join(h.root, "Practice") } } else { h }
+}
+
+pub fn Work.title(w: Work) -> str {
+    let t = match w.job {
+        .Ingest { source, label } => "Copying $label from $source",
+        .Burn { finish } => if finish { "Burning the queued files" } else { "Burning full discs" },
+        .Doctor => "Checking the burner",
+    }
+    if w.practice { "$t (practice)" } else { t }
+}
+
+/// The most lines a job keeps in its log; the log file has all of them.
+const LOG_KEEP: u64 = 400
+
+/// Runs jobs from `board` until the window closes.
+pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let quit = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit })
+        if quit { break }
+        let next = std.sync.Shared.with_mutex<Board, Option<Work>>(board, |mut b: Board| -> Option<Work> {
+            let w = std.mem.take(mut b.job)
+            if w is .Some(_) {
+                b.running = w.clone()
+                b.log.clear()
+                b.line = ""
+                b.prompt = ""
+                b.outcome = ""
+                b.failed = false
+            }
+            w
+        })
+        let .Some(w) = next else {
+            let _ = try std.tasks.sleep(std.time.millis(150))
+            continue
+        }
+        let (outcome, failed) = run_work(w, board)
+        std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+            b.running = .None
+            b.line = ""
+            b.prompt = ""
+            b.outcome = outcome
+            b.failed = failed
+            b.jobs_done += 1
+        })
+    }
+}
+
+/// Runs one job and says how it ended.
+priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let h = w.home.clone()
+    let log_path = std.path.join(h.root, "spoon.log")
+    let r = try {
+        std.sys.Fs.make_dir_all(h.images())?
+        provide { WindowStdio(board, log_path.clone()), Operator.Window(board), sql.sqlite.Open(h.catalog(), .{}) } {
+            say_err("${now_text()}  ${w.title()}")
+            prepare_catalog()?
+            let summary = match w.job {
+                .Ingest { source, label } => {
+                    let rep = ingest(h, source, label)?
+                    let copied = "$label: ${rep.copied} files copied (${fmt_bytes(rep.bytes)}), ${rep.duplicates} duplicates, ${rep.failed} could not be read"
+                    let b = burn_discs(h, false, w.practice)?
+                    "$copied. $b"
+                },
+                .Burn { finish } => burn_discs(h, finish, w.practice)?,
+                .Doctor => {
+                    doctor_report(h.root)?
+                    "Check finished."
+                },
+            }
+            say_err(summary)
+            (summary, false)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => ("${kind.message()}: $path", true),
+        ToolError { tool, detail } => ("$tool failed: $detail", true),
+        std.Malformed { .. } => ("a text file (such as skip-rules.txt) is not valid UTF-8", true),
+        Stop { reason } => (reason, true),
+        e => ("catalog error: $e", true),
+    }
+    if r.1 {
+        provide { WindowStdio(board, log_path) } { say_err(r.0) }
+    }
+    r
+}
+
+/// Burns with the real drive, or with the fake burner in practice mode, and sums it up.
+priv fn burn_discs(h: Home, finish: bool, practice: bool) -> str needs { sql.Db, sql.sqlite.Sqlite, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+    let o = BurnOptions { capacity: BD100_BYTES, finish, max_discs: 0 }
+    let r = if practice {
+        provide { Burner.Fake(h.fake_discs()), PracticeBurner } { burn_loop(h, o)? }
+    } else {
+        provide { Burner.Live } { burn_loop(h, o)? }
+    }
+    let s = if r.verified.is_empty() { "No disc burned: Spoon waits until a disc is nearly full." } else { "Burned and verified: ${std.text.join(r.verified, ", ")}. Write each label on its disc and set it aside." }
+    if !r.coasters.is_empty() { s.push(" Set aside (coasters): ${std.text.join(r.coasters, ", ")}.") }
+    if !r.drives_done.is_empty() { s.push(" Fully archived: ${std.text.join(r.drives_done, ", ")}.") }
+    s
+}
+
+/// Practice mode's drive: the fake burner, which asks for a disc the way a real drive does
+/// before it reports a blank one.
+pub layer PracticeBurner: Burner needs { Burner, Operator } {
+    fn status() -> DriveStatus fails { ToolError } {
+        try {
+            Operator.wait_for("Practice: put a blank BD-R in the burner, then press Continue. (The fake burner writes a disk image to your Mac instead of a disc.)")?
+        } catch {
+            Stop { reason } => fail ToolError { tool: "practice burn", detail: reason },
+        }
+        Burner.status()?
+    }
+    fn make_image(dir: str, volume: str, image: str, expect_bytes: u64) -> u64 fails { ToolError } {
+        Burner.make_image(dir, volume, image, expect_bytes)?
+    }
+    fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } {
+        Burner.burn(image, volume, image_bytes)?
+    }
+    fn mount_disc(volume: str) -> Mounted fails { ToolError } {
+        Burner.mount_disc(volume)?
+    }
+    fn eject(m: Mounted) fails { ToolError } {
+        Burner.eject(m)?
+    }
+}
+
+/// Prompts in the window: `wait_for` shows the prompt and blocks the run until the person
+/// presses Continue or Stop. Notifications also reach Notification Center.
+pub layer Operator.Window(board: std.sync.Shared<std.sync.Mutex<Board>>): Operator needs { std.sys.Process, std.tasks.Tasks } {
+    fn wait_for(prompt: str) fails { Stop } {
+        mac_notify("Spoon needs you", prompt)
+        std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+            b.prompt = prompt.clone()
+            b.answer = .Waiting
+        })
+        loop {
+            let a = std.sync.Shared.with_mutex<Board, Answer>(board, |mut b: Board| -> Answer {
+                let a = if b.quit { Answer.Stop } else { b.answer }
+                if a != .Waiting {
+                    b.prompt = ""
+                    b.answer = .Waiting
+                }
+                a
+            })
+            match a {
+                .Continue => return,
+                .Stop => fail Stop { reason: "Stopped at: $prompt" },
+                .Waiting => { let _ = try std.tasks.sleep(std.time.millis(150)) },
+            }
+        }
+    }
+    fn notify(title: str, message: str) {
+        mac_notify(title, message)
+        board_lines(board, "$title: $message")
+    }
+}
+
+
+/// Standard output and error for a job in the window. Progress redraws (`\r` and a clear-line
+/// code before the line) become the board's progress line; whole lines go to its log and to
+/// `log_path`. It reports a terminal, so progress redraws a few times a second.
+pub layer WindowStdio(board: std.sync.Shared<std.sync.Mutex<Board>>, move log_path: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        append_log(log_path, text)
+        board_text(board, text)
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        board_text(board, std.text.from_utf8_lossy(bytes))
+    }
+    fn eprintln(s: str) {
+        append_log(log_path, "$s\n")
+        board_lines(board, s)
+    }
+    fn is_tty(_fd: i32) -> bool { true }
+}
+
+priv fn append_log(path: str, text: str) needs { std.sys.Fs } {
+    let r = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    }
+    let _ = r
+}
+
+/// Text written without a newline replaces the progress line; each finished line joins the log.
+priv fn board_text(board: std.sync.Shared<std.sync.Mutex<Board>>, text: str) {
+    let (lines, rest) = split_output(text)
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+        for l in lines { push_log(mut b, l.clone()) }
+        if rest is .Some(r) { b.line = r }
+    })
+}
+
+priv fn board_lines(board: std.sync.Shared<std.sync.Mutex<Board>>, text: str) {
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+        for l in text.lines() {
+            let t = l.trim()
+            if !t.is_empty() { push_log(mut b, t.clone()) }
+        }
+    })
+}
+
+priv fn push_log(mut b: Board, move line: str) {
+    b.log.push(move line)
+    if b.log.len() > LOG_KEEP { let _ = try std.Vec.take(mut b.log, 0) }
+}
+
+/// Splits terminal output into finished lines and the line being redrawn (`.None` when the
+/// output does not touch it). Carriage returns and the clear-line code are dropped.
+pub fn split_output(text: str) -> (Vec<str>, Option<str>) {
+    let clean = text.replace("\x1b[K", "")
+    let lines: Vec<str> = []
+    let parts = clean.split("\n")
+    let last = parts.len() - 1
+    for i in 0..last {
+        let t = after_cr(parts[i]).trim()
+        if !t.is_empty() { lines.push(t.clone()) }
+    }
+    let tail = parts[last].clone()
+    let rest = if tail.is_empty() && last > 0 { Option<str>.None } else { Option<str>.Some(after_cr(tail).trim().clone()) }
+    (lines, rest)
+}
+
+/// What a terminal shows after `\r`: the text after the last one.
+priv fn after_cr(s: str) -> str {
+    let parts = s.split("\r")
+    parts[parts.len() - 1].clone()
+}
+
+test "progress redraws become the line; finished lines go to the log" {
+    let (l1, r1) = split_output("\r\x1b[Kcopy HDD-001  [##..] 10.0%")
+    assert l1.is_empty()
+    assert r1 == .Some("copy HDD-001  [##..] 10.0%")
+    let (l2, r2) = split_output("\r\x1b[K")
+    assert l2.is_empty()
+    assert r2 == .Some("")
+    let (l3, r3) = split_output("\nHDD-001: could not copy a.txt\n")
+    assert l3 == ["HDD-001: could not copy a.txt"]
+    assert r3 is .None
+    let (l4, r4) = split_output("one\ntwo\r\x1b[Kthree")
+    assert l4 == ["one"]
+    assert r4 == .Some("three")
+}

@@ -1,9 +1,11 @@
 # Release: triggered by pushing a tag like v1.2.3.
 #
-# Type-checks and tests the Blood source, builds the spoon binary with scripts/build.sh (signed
-# with the Developer ID certificate imported from secrets, hardened runtime on), notarizes it,
-# and uploads a zip to the GitHub Release for the tag. A bare command-line binary cannot be
-# stapled; Gatekeeper checks its notarization ticket online the first time it runs.
+# Type-checks and tests the Blood source, then builds two things, both signed with the Developer
+# ID certificate imported from secrets (hardened runtime on) and notarized:
+#   - the spoon command-line binary (scripts/build.sh), as a zip. A bare binary cannot be
+#     stapled; Gatekeeper checks its notarization ticket online the first time it runs.
+#   - Spoon.app (scripts/build-app.sh), stapled, in a signed, notarized and stapled DMG.
+# Both go to the GitHub Release for the tag.
 #
 # Required repository secrets (see Documentation/RELEASING.md):
 #   MACOS_CERTIFICATE_P12       base64-encoded Developer ID Application .p12
@@ -28,6 +30,7 @@ permissions:
 
 env:
   ASSET_BASENAME: spoon-macos-arm64
+  APP_NAME: Spoon
 
 jobs:
   release:
@@ -47,6 +50,10 @@ jobs:
           PACKAGE_VERSION=$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
           if [[ "$PACKAGE_VERSION" != "$VERSION" ]]; then
             echo "::error::Tag is $VERSION but package.blood says $PACKAGE_VERSION"
+            exit 1
+          fi
+          if ! grep -q "version: \"$VERSION\"" src/main.blood; then
+            echo "::error::Tag is $VERSION but the @cli.Command version in src/main.blood differs"
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -101,23 +108,30 @@ jobs:
           # Fail fast if the identity is unusable.
           security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application"
 
-      - name: Build and sign spoon
-        run: scripts/build.sh --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
+      - name: Build and sign spoon and Spoon.app
+        run: |
+          scripts/build.sh --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
+          scripts/build-app.sh --version "$VERSION" --sign "Developer ID Application" --out "$RUNNER_TEMP/build"
 
-      - name: Verify code signature
+      - name: Verify code signatures
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           BIN="$RUNNER_TEMP/build/spoon"
-          codesign --verify --strict --verbose=2 "$BIN"
-          # The notary service rejects a binary that lacks our Developer ID, a secure timestamp,
-          # or the hardened runtime; catch that before uploading.
-          INFO=$(codesign --display --verbose=2 "$BIN" 2>&1)
-          grep -q "Authority=Developer ID Application" <<< "$INFO"
-          grep -q "TeamIdentifier=$APPLE_TEAM_ID" <<< "$INFO"
-          grep -q "Timestamp=" <<< "$INFO"
-          grep -q "runtime" <<< "$INFO"
+          APP="$RUNNER_TEMP/build/$APP_NAME.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          # The notary service rejects code that lacks our Developer ID, a secure timestamp, or
+          # the hardened runtime; catch that before uploading.
+          for TARGET in "$BIN" "$APP/Contents/MacOS/$APP_NAME" "$APP"; do
+            codesign --verify --strict --verbose=2 "$TARGET"
+            INFO=$(codesign --display --verbose=2 "$TARGET" 2>&1)
+            grep -q "Authority=Developer ID Application" <<< "$INFO"
+            grep -q "TeamIdentifier=$APPLE_TEAM_ID" <<< "$INFO"
+            grep -q "Timestamp=" <<< "$INFO"
+            grep -q "runtime" <<< "$INFO"
+          done
           "$BIN" --version | grep -q "$VERSION"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist" | grep -qx "$VERSION"
 
       - name: Notarize
         env:
@@ -129,35 +143,56 @@ jobs:
           umask 077
           printf '%s\n' "$ASC_PRIVATE_KEY" > "$KEY_PATH"
 
-          mkdir -p "$RUNNER_TEMP/artifacts"
-          ZIP="$RUNNER_TEMP/artifacts/$ASSET_BASENAME-$VERSION.zip"
-          ditto -c -k "$RUNNER_TEMP/build/spoon" "$ZIP"
-
           # notarytool exits 0 even when the verdict is Invalid, so check the status ourselves
           # and surface Apple's log before failing.
-          RESULT=$(xcrun notarytool submit "$ZIP" \
-            --key "$KEY_PATH" \
-            --key-id "$ASC_KEY_ID" \
-            --issuer "$ASC_ISSUER_ID" \
-            --wait --output-format json)
+          cat > "$RUNNER_TEMP/notarize.sh" <<'NOTARIZE'
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          RESULT=$(xcrun notarytool submit "$1" --key "$KEY" --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID" --wait --output-format json)
           echo "$RESULT"
           SUBMISSION_ID=$(jq -r .id <<< "$RESULT")
           STATUS=$(jq -r .status <<< "$RESULT")
           if [[ "$STATUS" != "Accepted" ]]; then
-            echo "::error::Notarization finished with status '$STATUS'"
-            xcrun notarytool log "$SUBMISSION_ID" \
-              --key "$KEY_PATH" \
-              --key-id "$ASC_KEY_ID" \
-              --issuer "$ASC_ISSUER_ID"
+            echo "::error::Notarization of $1 finished with status '$STATUS'"
+            xcrun notarytool log "$SUBMISSION_ID" --key "$KEY" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID"
             exit 1
           fi
+          NOTARIZE
+          chmod +x "$RUNNER_TEMP/notarize.sh"
 
-          # The same zip without a version, so the README can link to
-          # releases/latest/download/spoon-macos-arm64.zip.
-          cp "$ZIP" "$RUNNER_TEMP/artifacts/$ASSET_BASENAME.zip"
-          (cd "$RUNNER_TEMP/artifacts" && shasum -a 256 *.zip) > "$RUNNER_TEMP/SHA256SUMS.txt"
-          mv "$RUNNER_TEMP/SHA256SUMS.txt" "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
-          cat "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"
+          ART="$RUNNER_TEMP/artifacts"
+          mkdir -p "$ART"
+
+          # The command-line binary, zipped.
+          ZIP="$ART/$ASSET_BASENAME-$VERSION.zip"
+          ditto -c -k "$RUNNER_TEMP/build/spoon" "$ZIP"
+          "$RUNNER_TEMP/notarize.sh" "$ZIP"
+
+          # The app: notarize, staple, then a signed DMG that is notarized and stapled too.
+          APP="$RUNNER_TEMP/build/$APP_NAME.app"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/app.zip"
+          "$RUNNER_TEMP/notarize.sh" "$RUNNER_TEMP/app.zip"
+          rm "$RUNNER_TEMP/app.zip"
+          xcrun stapler staple "$APP"
+          spctl -a -t exec -vv "$APP"
+
+          DMG_ROOT="$RUNNER_TEMP/dmg-root"
+          mkdir -p "$DMG_ROOT"
+          cp -R "$APP" "$DMG_ROOT/"
+          ln -s /Applications "$DMG_ROOT/Applications"
+          DMG="$ART/$APP_NAME-$VERSION.dmg"
+          hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG"
+          codesign --sign "Developer ID Application" --timestamp "$DMG"
+          "$RUNNER_TEMP/notarize.sh" "$DMG"
+          xcrun stapler staple "$DMG"
+
+          # Unversioned copies, so the README can link to releases/latest/download/... .
+          cp "$ZIP" "$ART/$ASSET_BASENAME.zip"
+          cp "$DMG" "$ART/$APP_NAME.dmg"
+          (cd "$ART" && shasum -a 256 *.zip *.dmg) > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" "$ART/SHA256SUMS.txt"
+          cat "$ART/SHA256SUMS.txt"
 
       - name: Create GitHub Release
         env:
@@ -166,6 +201,8 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "spoon $VERSION" \
             --generate-notes \
+            "$RUNNER_TEMP/artifacts/$APP_NAME-$VERSION.dmg" \
+            "$RUNNER_TEMP/artifacts/$APP_NAME.dmg" \
             "$RUNNER_TEMP/artifacts/$ASSET_BASENAME-$VERSION.zip" \
             "$RUNNER_TEMP/artifacts/$ASSET_BASENAME.zip" \
             "$RUNNER_TEMP/artifacts/SHA256SUMS.txt"

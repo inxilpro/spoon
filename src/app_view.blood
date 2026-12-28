@@ -1,0 +1,351 @@
+namespace spoon
+
+/// A progress line from `Progress.render`, taken apart for the window: what is running, how far
+/// along (a fraction, or below 0 when the line has no bar), and the rest.
+@derive(Eq, Show)
+pub struct ProgressParts {
+    pub label: str,
+    pub fraction: f32,
+    pub detail: str,
+}
+
+pub fn progress_parts(line: str) -> ProgressParts {
+    let open = line.find("  [") ?? line.len()
+    let label: str = line[..open]
+    let close = line.find_from("] ", open) ?? line.len()
+    let pct = line.find_from("%", close) ?? line.len()
+    if open == line.len() || close == line.len() || pct == line.len() {
+        return ProgressParts { label: line.clone(), fraction: -1.0, detail: "" }
+    }
+    let num: str = line[close + 2..pct]
+    let fraction = ((std.num.parse_f64(num) ?? 0.0) / 100.0).to_f32()
+    let rest: str = line[pct + 1..]
+    ProgressParts { label: label.clone(), fraction, detail: rest.trim().clone() }
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// Style ids last one frame, so `draw` interns them once and passes them down.
+@derive(Copy)
+priv struct Looks {
+    title: ui.StyleId
+    heading: ui.StyleId
+    body: ui.StyleId
+    big: ui.StyleId
+    muted: ui.StyleId
+    mono: ui.StyleId
+    good: ui.StyleId
+    bad: ui.StyleId
+    card: ui.StyleId
+    ask: ui.StyleId
+    warn: ui.StyleId
+    row: ui.StyleId
+    link: ui.StyleId
+    field: ui.StyleId
+}
+
+priv const GREEN: u32 = 0x4ADE80
+priv const RED: u32 = 0xF87171
+priv const AMBER: u32 = 0xFBBF24
+priv const BLUE: u32 = 0x60A5FA
+
+pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let card_base = ui.Style { radius: 10.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(16.0) }
+    let lk = Looks {
+        title: v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }),
+        heading: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }),
+        body: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR) }),
+        big: v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_MEDIUM) }),
+        muted: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) }),
+        mono: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.muted) }),
+        good: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(GREEN)) }),
+        bad: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(RED)) }),
+        card: v.style(card_base),
+        ask: v.style(ui.Style { border: .Some(rgb(BLUE)), border_w: 2.0, ..card_base }),
+        warn: v.style(ui.Style { border: .Some(rgb(AMBER)), border_w: 2.0, ..card_base }),
+        row: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), hover_bg: .Some(t.border) }),
+        link: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(BLUE)) }),
+        field: v.style(ui.Style { radius: 6.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(10.0, 0.0) }),
+    }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 24.0, top: 38.0, right: 24.0, bottom: 20.0 } })
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("title", "Spoon", lk.title)
+            let tt = a.ov.totals
+            v.text("sum", "${count(tt.drives, "drive")} · ${count(tt.files, "file")} · ${count(tt.discs_verified, "verified disc")}", lk.muted)
+            v.space()
+            ui.kit.switch_compact(mut v, "practice", "Practice mode", a.practice, Msg.Practice, .Dark)
+        }
+        if a.practice {
+            v.col("practice-note", ui.Box { style: lk.warn }) { mut v =>
+                v.text("p", "Practice mode: a separate practice catalog, and a fake burner that makes real disc images and checks them but never writes a disc. Files you archive here are not counted as archived for real.", lk.body)
+            }
+        }
+        if !a.problem.is_empty() { v.text("problem", a.problem, lk.bad) }
+        ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
+        v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+            v.col("inner", ui.Box { gap: 14.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+                if a.tab == 0 { draw_archive(a, mut v, lk) } else { draw_catalog(a, mut v, lk) }
+            }
+        }
+    }
+}
+
+priv fn primary(disabled: bool) -> ui.kit.ButtonStyle { ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, disabled } }
+priv fn secondary(disabled: bool) -> ui.kit.ButtonStyle { ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0, disabled } }
+
+priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let busy = !a.running.is_empty()
+    if a.confirm_quit {
+        v.col("quit", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
+            v.text("q1", "Spoon is still working: ${a.running}.", lk.big)
+            v.text("q2", "Quitting now stops it. A copy picks up where it stopped next time, but a disc that is burning is ruined.", lk.body)
+            v.row("q3", ui.Box { gap: 10.0 }) { mut v =>
+                ui.kit.button(mut v, "keep", "Keep running", primary(false), .Dark, Msg.KeepRunning)
+                ui.kit.button(mut v, "quit", "Quit anyway", secondary(false), .Dark, Msg.QuitNow)
+            }
+        }
+    }
+    if !a.prompt.is_empty() {
+        v.col("prompt", ui.Box { gap: 12.0, style: lk.ask }) { mut v =>
+            v.text("p0", "Spoon needs you", lk.muted)
+            v.text("p1", a.prompt, lk.big)
+            v.row("p2", ui.Box { gap: 10.0 }) { mut v =>
+                ui.kit.button(mut v, "continue", "Continue", primary(false), .Dark, Msg.Continue)
+                ui.kit.button(mut v, "stop", "Stop", secondary(false), .Dark, Msg.StopRun)
+            }
+        }
+    }
+    if busy {
+        v.col("job", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
+            v.row("j0", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 16.0, rgb(BLUE))
+                v.text("jt", a.running, lk.heading)
+            }
+            let p = progress_parts(a.line)
+            if p.fraction >= 0.0 {
+                v.text("pl", "${p.label} · ${(p.fraction * 100.0).to_u64()}%", lk.body)
+                ui.kit.progress_bar(mut v, "bar", p.fraction, 0.0, .Dark)
+                v.text("pd", p.detail, lk.mono)
+            } else if !a.line.is_empty() {
+                v.text("pl", a.line, lk.body)
+            }
+            draw_log(a, mut v, lk, 8)
+        }
+    } else if !a.outcome.is_empty() {
+        v.col("outcome", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
+            v.text("o0", if a.failed { "Stopped" } else { "Finished" }, if a.failed { lk.bad } else { lk.good })
+            v.text("o1", a.outcome, lk.body)
+            if a.failed || a.keep_log { draw_log(a, mut v, lk, 12) }
+        }
+    }
+    draw_drives(a, mut v, lk, busy)
+    draw_queue(a, mut v, lk, busy)
+    draw_discs(a, mut v, lk)
+}
+
+priv fn draw_log(a: App, mut v: ui.View<Msg>, lk: Looks, n: u64) {
+    let from = if a.log.len() > n { a.log.len() - n } else { 0 }
+    v.col("log", ui.Box { gap: 2.0 }) { mut v =>
+        for i in from..a.log.len() { v.text("l$i", a.log[i], lk.mono) }
+    }
+}
+
+priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
+    v.col("drives", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
+        v.text("h", "Mounted drives", lk.heading)
+        if a.volumes.is_empty() {
+            v.text("none", "Plug in an old drive. It shows up here as soon as macOS mounts it.", lk.muted)
+        }
+        for vol in a.volumes {
+            v.row("v-${vol.path}", ui.Box { align: .Center, gap: 12.0, style: lk.row }) { mut v =>
+                v.col("n", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("name", vol.name, lk.body)
+                    let note = match vol.state {
+                        "" => "Not archived yet",
+                        "ingesting" => "${vol.label}: partly copied. Archive it again to finish the copy.",
+                        "backed_up" => "${vol.label}: fully archived on verified discs",
+                        _ => "${vol.label}: copied, waiting for discs",
+                    }
+                    v.text("state", note, lk.muted)
+                }
+                let again = vol.state != "" && vol.state != "ingesting"
+                if a.picked != vol.path && !again {
+                    ui.kit.button(mut v, "pick", "Archive…", secondary(busy), .Dark, Msg.Pick(vol.path.clone()))
+                }
+            }
+            if a.picked == vol.path {
+                v.col("pick", ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                    v.text("ph", "Spoon copies everything on ${vol.name} to your Mac, records every file in the catalog, and then asks for discs when it has a full one. Write this label on the drive:", lk.body)
+                    v.row("pr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        v.field("label", "Label", a.label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: lk.field }, { move s => Msg.Label(s) })
+                        ui.kit.button(mut v, "go", "Start copying", primary(busy), .Dark, Msg.Start)
+                        ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.Unpick)
+                    }
+                    if !a.label_note.is_empty() { v.text("pn", a.label_note, lk.bad) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
+    let tt = a.ov.totals
+    let queued = tt.queued_bytes.to_u64()
+    let budget = std.num.max(a.ov.disc_budget, 1)
+    let full = queued >= budget / 10 * 9
+    v.col("queue", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
+        v.text("h", "Discs", lk.heading)
+        if !a.ov.pending.is_empty() {
+            v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", lk.body)
+            ui.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), .Dark, Msg.Burn(false))
+        }
+        if queued == 0 {
+            v.text("empty", "Nothing is waiting for a disc.", lk.muted)
+        } else {
+            v.text("q", "${count(tt.queued, "file")} (${fmt_bytes(queued)}) are waiting for a disc. One disc holds ${fmt_bytes(budget)}.", lk.body)
+            ui.kit.progress_bar(mut v, "fill", (queued.to_f64() / budget.to_f64()).to_f32(), 0.0, .Dark)
+            v.row("b", ui.Box { gap: 10.0 }) { mut v =>
+                if full {
+                    ui.kit.button(mut v, "burn", "Burn full discs", primary(busy), .Dark, Msg.Burn(false))
+                } else {
+                    v.text("wait", "Spoon waits for a full disc. Archive another drive, or burn what is here now.", lk.muted)
+                }
+            }
+            ui.kit.button(mut v, "finish", "Burn a disc now", secondary(busy), .Dark, Msg.Burn(true))
+        }
+        ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy), .Dark, Msg.Doctor)
+    }
+}
+
+priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    if a.ov.discs.is_empty() { return }
+    v.col("discs", ui.Box { gap: 4.0, style: lk.card }) { mut v =>
+        v.text("h", "Disc history", lk.heading)
+        for d in a.ov.discs {
+            v.row("d-${d.label}", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text("l", d.label, lk.body)
+                let st = if d.state == "verified" { lk.good } else if d.state == "coaster" { lk.bad } else { lk.muted }
+                v.text("s", if d.state == "coaster" { "set aside" } else { d.state }, st)
+                v.text("u", fmt_bytes(d.used.to_u64()), lk.muted)
+                v.text("a", short_time(d.at), lk.muted)
+            }
+            if d.state == "coaster" && !d.note.is_empty() { v.text("n-${d.label}", d.note, lk.mono) }
+        }
+    }
+}
+
+priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    v.field("search", "Search every drive by file or folder name", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
+    if !a.query.trim().is_empty() {
+        v.col("hits", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
+            if a.hits.is_empty() { v.text("none", "No matches. Search matches the starts of words in paths.", lk.muted) }
+            for i in 0..a.hits.len() {
+                let h = a.hits[i]
+                v.row("h$i", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                    v.col("p", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("path", "${h.drive}/${h.path}", lk.body)
+                        v.text("w", "${fmt_bytes(h.size.to_u64())} · ${where_text(h.state, h.discs)}", lk.muted)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if a.drive_id == 0 {
+        v.col("drives", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
+            v.text("h", "Drives", lk.heading)
+            if a.ov.drives.is_empty() { v.text("none", "No drives yet. Archive one from the Archive tab.", lk.muted) }
+            for d in a.ov.drives {
+                v.row("d${d.id}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                    v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("l", d.label, lk.body)
+                        v.text("s", "${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())} · from ${d.source} · ${drive_state_text(d.state)}", lk.muted)
+                    }
+                }
+                v.on_click(Msg.OpenDrive(d.id))
+            }
+        }
+        return
+    }
+    v.row("crumbs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text("all", "Drives", lk.link)
+        v.on_click(Msg.Crumb(-1))
+        v.text("s0", "›", lk.muted)
+        v.text("root", a.drive_label, lk.link)
+        v.on_click(Msg.Crumb(0))
+        let depth: i64 = 0
+        for part in a.folder.split("/") {
+            if part.is_empty() { continue }
+            depth += 1
+            v.text("s$depth", "›", lk.muted)
+            v.text("c$depth", part, lk.link)
+            v.on_click(Msg.Crumb(depth))
+        }
+    }
+    let l = a.listing
+    v.col("list", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
+        if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() { v.text("none", "This folder is empty.", lk.muted) }
+        for f in l.folders {
+            v.row("f-${f.name}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                v.text("n", "📁  ${f.name}", lk.body)
+                v.space()
+                v.text("s", "${count(f.files, "file")} · ${fmt_bytes(f.bytes.to_u64())}", lk.muted)
+            }
+            v.on_click(Msg.Into(f.name.clone()))
+        }
+        for f in l.files {
+            v.row("x-${f.name}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                v.text("n", f.name, lk.body)
+                v.space()
+                v.text("s", "${fmt_bytes(f.size.to_u64())} · ${where_text(f.state, f.discs)}", lk.muted)
+            }
+        }
+        for s in l.skipped {
+            v.row("k-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                v.text("n", s.path, lk.muted)
+                v.space()
+                v.text("s", "not copied: ${s.reason} · ${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.bad)
+            }
+        }
+        if l.folders.len().to_i64() >= LIST_MAX || l.files.len().to_i64() >= LIST_MAX {
+            v.text("more", "Showing the first $LIST_MAX; search to find the rest.", lk.muted)
+        }
+    }
+}
+
+/// `n` and the noun, plural unless `n` is 1.
+pub fn count(n: i64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+/// `2026-12-28T03:14:07.98Z` as `2026-12-28 03:14`.
+pub fn short_time(at: str) -> str {
+    if at.len() < 16 { return at.clone() }
+    let s: str = at[..16].clone()
+    s.replace("T", " ")
+}
+
+priv fn drive_state_text(state: str) -> str {
+    match state {
+        "ingesting" => "partly copied",
+        "staged" => "copied, waiting for discs",
+        "backed_up" => "on verified discs",
+        _ => state.clone(),
+    }
+}
+
+test "counts and times read naturally" {
+    assert count(1, "file") == "1 file"
+    assert count(0, "verified disc") == "0 verified discs"
+    assert short_time("2026-12-28T03:14:07.985641Z") == "2026-12-28 03:14"
+}
+
+test "a progress line splits into label, fraction and detail" {
+    let p = progress_parts("copy HDD-001  [#####...............] 25.0%  250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg")
+    assert p.label == "copy HDD-001"
+    assert p.fraction > 0.249 && p.fraction < 0.251
+    assert p.detail == "250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg"
+    let q = progress_parts("waiting for DISC-0001 to mount  (no progress for 1m 30s)")
+    assert q.fraction < 0.0
+    assert q.label == "waiting for DISC-0001 to mount  (no progress for 1m 30s)"
+}

@@ -1,0 +1,165 @@
+namespace spoon
+
+/// What the app shows about the catalog: totals, drives, discs, and the disc a burn run would
+/// pick up next.
+pub struct Overview {
+    pub totals: Totals = Totals { drives: 0, files: 0, contents: 0, queued: 0, queued_bytes: 0, verified: 0, discs_verified: 0, coasters: 0 }
+    pub drives: Vec<DriveRow> = []
+    pub discs: Vec<DiscInfo> = []
+    /// A disc already planned, built or burned that a burn run continues.
+    pub pending: str = ""
+    /// Bytes of queued files that fit on one disc.
+    pub disc_budget: u64 = 0
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct DiscInfo {
+    pub label: str,
+    pub state: str,
+    pub used: i64,
+    pub at: str,
+    pub note: str,
+}
+
+/// A folder inside the folder being browsed, with what it holds.
+@derive(sql.Row, Eq, Show)
+pub struct FolderRow {
+    pub name: str,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// A file directly inside the folder being browsed, and where its bytes are.
+@derive(sql.Row, Eq, Show)
+pub struct FileRow {
+    pub name: str,
+    pub size: i64,
+    pub state: str,
+    pub discs: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct SkippedRow {
+    pub path: str,
+    pub reason: str,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// One folder of a drive: `prefix` is empty for the drive's root, else it ends with `/`.
+pub struct Listing {
+    pub folders: Vec<FolderRow> = []
+    pub files: Vec<FileRow> = []
+    pub skipped: Vec<SkippedRow> = []
+}
+
+/// The most rows a listing shows of each kind.
+pub const LIST_MAX: i64 = 2000
+
+pub fn overview() -> Overview needs { sql.Db } fails { sql.Error } {
+    let drives = sql"SELECT id, label, source, state, files, bytes FROM drives ORDER BY label".query_as<DriveRow>()?
+    let discs = sql"SELECT label, state, used, COALESCE(verified_at, burned_at, created_at) AS at, note FROM discs ORDER BY id DESC".query_as<DiscInfo>()?
+    let pending = match next_disc()? { .Some(d) => d.label, .None => "" }
+    Overview { totals: totals()?, drives, discs, pending }
+}
+
+/// The paths under `prefix` sort between these two strings.
+priv fn prefix_range(prefix: str) -> (str, str) {
+    if prefix.is_empty() { return ("", "\u{10FFFF}") }
+    // `prefix` ends with `/`; the next byte value is `0`.
+    let stem: str = prefix[..prefix.len() - 1]
+    (prefix.clone(), "${stem}0")
+}
+
+/// SQLite counts text positions in characters, not bytes.
+priv fn char_len(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xC0 { n += 1 }
+    }
+    n
+}
+
+pub fn list_folder(drive_id: i64, prefix: str) -> Listing needs { sql.Db } fails { sql.Error } {
+    let (lo, hi) = prefix_range(prefix)
+    let from = char_len(prefix) + 1
+    let max = LIST_MAX
+    let folders = sql"""
+SELECT name, count(*) AS files, sum(size) AS bytes FROM (
+  SELECT substr(rest, 1, instr(rest, '/') - 1) AS name, size FROM (
+    SELECT substr(path, $from) AS rest, size FROM files
+    WHERE drive_id = $drive_id AND path >= $lo AND path < $hi
+  ) WHERE instr(rest, '/') > 0
+) GROUP BY name ORDER BY name LIMIT $max
+""".query_as<FolderRow>()?
+    let files = sql"""
+SELECT substr(f.path, $from) AS name, f.size AS size, c.state AS state,
+  COALESCE(group_concat(DISTINCT dc.label), '') AS discs
+FROM files f JOIN contents c ON c.id = f.content_id
+LEFT JOIN pieces p ON p.content_id = c.id
+LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
+WHERE f.drive_id = $drive_id AND f.path >= $lo AND f.path < $hi AND instr(substr(f.path, $from), '/') = 0
+GROUP BY f.id ORDER BY f.path LIMIT $max
+""".query_as<FileRow>()?
+    let skipped = sql"""
+SELECT path, reason, files, bytes FROM skipped
+WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
+ORDER BY path LIMIT $max
+""".query_as<SkippedRow>()?
+    Listing { folders, files, skipped }
+}
+
+/// Where a file's bytes are, in words.
+pub fn where_text(state: str, discs: str) -> str {
+    if state == "verified" && !discs.is_empty() { return "on ${discs.replace(",", ", ")}" }
+    if state == "queued" { return "waiting for a disc" }
+    if !discs.is_empty() { return "$state, ${discs.replace(",", ", ")}" }
+    state.clone()
+}
+
+test "a listing shows the folder's own files, its subfolders with totals, and what was skipped" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let d = begin_drive("HDD-001", "/Volumes/A", "", "", 0, "")?
+        let other = begin_drive("HDD-002", "/Volumes/B", "", "", 0, "")?
+        let n: u64 = 0
+        for p in ["top.txt", "Photos/a.jpg", "Photos/b.jpg", "Photos/2019/c.jpg", "Photos0/d.txt", "Zoë/é.txt", "Zoë/sub/f.txt"] {
+            n += 1
+            let _ = record_file(d.id, p, n, 0, hash_bytes(std.bytes.of_str(p)), "/s/$p", "HDD-001/$p")?
+        }
+        let _ = record_file(other.id, "Photos/x.jpg", 9, 0, hash_bytes(b"x"), "/s/x", "HDD-002/Photos/x.jpg")?
+        record_skip(d.id, "Photos/.Trashes", "rule .Trashes", 3, 300)?
+
+        let root = list_folder(d.id, "")?
+        assert root.files.len() == 1
+        assert root.files[0].name == "top.txt"
+        assert root.files[0].state == "queued"
+        assert root.folders.len() == 3
+        assert root.folders[0].name == "Photos"
+        assert root.folders[0].files == 3
+        assert root.folders[0].bytes == 2 + 3 + 4
+        assert root.folders[1].name == "Photos0"
+        assert root.folders[2].name == "Zoë"
+        assert root.folders[2].files == 2
+
+        let photos = list_folder(d.id, "Photos/")?
+        assert photos.files.len() == 2
+        assert photos.files[1].name == "b.jpg"
+        assert photos.folders.len() == 1
+        assert photos.folders[0].name == "2019"
+        assert photos.skipped.len() == 1
+        assert photos.skipped[0].path == "Photos/.Trashes"
+
+        // Character positions, not bytes, after a non-ASCII folder name.
+        let zoe = list_folder(d.id, "Zoë/")?
+        assert zoe.files.len() == 1
+        assert zoe.files[0].name == "é.txt"
+        assert zoe.folders[0].name == "sub"
+    }
+}
+
+test "where a file's bytes are, in words" {
+    assert where_text("verified", "DISC-0001,DISC-0002") == "on DISC-0001, DISC-0002"
+    assert where_text("queued", "") == "waiting for a disc"
+}

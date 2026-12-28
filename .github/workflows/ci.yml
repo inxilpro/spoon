@@ -1,4 +1,4 @@
-# CI: type-check, run the tests, and build an ad hoc signed spoon binary.
+# CI: type-check, run the tests, and build an ad hoc signed spoon binary and Spoon.app.
 #
 # Runner image: Blood needs macOS 15+ on Apple silicon and Clang 16+, which `macos-26` provides.
 # The Blood compiler version comes from `toolchain` in package.blood; keep release.yml identical.
@@ -38,8 +38,10 @@ jobs:
       - name: Test
         run: blood test src/
 
-      - name: Build spoon
-        run: scripts/build.sh
+      - name: Build spoon and Spoon.app
+        run: |
+          scripts/build.sh
+          scripts/build-app.sh
 
       # The real hdiutil path with the fake burner: build images, "burn", mount, and check
       # every file. No drive needed.

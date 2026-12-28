@@ -1,10 +1,12 @@
 Spoon is a Blood package (`package.blood`, source in `src/`) that builds the `spoon` command-line
-tool for archiving drives to Blu-ray on macOS.
+tool (`spoon.main`) and Spoon.app (`spoon.gui.main`, drawn with `pkg/ui`) for archiving drives to
+Blu-ray on macOS.
 Run `blood guide` for syntax, `blood guide std` for stdlib signatures, and `blood guide list` for all topics.
 Run `blood pkg fetch` on a fresh checkout, `blood check` after edits, and `blood test src/` for the tests.
-`scripts/build.sh` builds `build/spoon` (needs a Mac with Apple silicon).
+`scripts/build.sh` builds `build/spoon` and `scripts/build-app.sh` builds `build/Spoon.app`
+(both need a Mac with Apple silicon).
 
-Layout (all `namespace spoon`):
+Layout (all `namespace spoon` except `src/gui/`):
 - `main.blood`: the CLI (`Cmd`) and error reporting.
 - `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
@@ -21,6 +23,13 @@ Layout (all `namespace spoon`):
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
 - `tools.blood`: parsers for drutil, hdiutil and df output, tested against captured output.
 - `sim_tests.blood`: whole runs in memory with injected failures.
+- `worker.blood`: the app's worker thread. It runs ingest and `burn_loop` unchanged, with its
+  own `std.sys.Stdio` layer (progress and log lines go to a shared `Board`) and `Operator.Window`
+  (prompts wait for the window's Continue or Stop). Practice mode is a separate home and the
+  fake burner.
+- `app.blood`, `app_view.blood`, `browse.blood`: the window's state and updates, its drawing,
+  and the catalog queries for browsing. `gui/main.blood` (`spoon.gui.main`) starts both threads.
+  `mac/` holds Info.plist and the icon.
 
 Every long step reports progress through `Progress` (`progress.blood`); keep it that way, and keep
 the stall notice. Do not commit real catalogs, drive serials, or personal paths; this repository

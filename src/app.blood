@@ -1,0 +1,304 @@
+namespace spoon
+
+/// Everything the window shows.
+pub struct App {
+    /// Practice mode: a separate catalog and the fake burner (see `home_for`).
+    pub practice: bool = false
+    /// 0: Archive, 1: Catalog.
+    pub tab: u64 = 0
+    pub ov: Overview = Overview {}
+    /// Why the catalog could not be read, or empty.
+    pub problem: str = ""
+    pub volumes: Vec<Volume> = []
+    /// The mounted drive picked for archiving, and the label it gets.
+    pub picked: str = ""
+    pub label: str = ""
+    pub label_note: str = ""
+    // The worker's board, copied a few times a second.
+    pub running: str = ""
+    pub line: str = ""
+    pub log: Vec<str> = []
+    pub prompt: str = ""
+    pub outcome: str = ""
+    pub failed: bool = false
+    /// Show the finished job's log, not just how it ended: a check's report is its log.
+    pub keep_log: bool = false
+    pub jobs_seen: u64 = 0
+    pub polls: u64 = 0
+    /// The window was asked to close while a job runs.
+    pub confirm_quit: bool = false
+    // Catalog: search, or browse one drive's folders.
+    pub query: str = ""
+    pub hits: Vec<Hit> = []
+    pub drive_id: i64 = 0
+    pub drive_label: str = ""
+    pub folder: str = ""
+    pub listing: Listing = Listing {}
+}
+
+/// A volume mounted under /Volumes, and what the catalog knows about it.
+@derive(Eq, Show)
+pub struct Volume {
+    pub name: str,
+    pub path: str,
+    /// The label of the drive copied from this path, or empty.
+    pub label: str,
+    /// That drive's state: ingesting (partly copied), staged, burning or backed_up.
+    pub state: str,
+}
+
+pub enum Msg {
+    Poll,
+    Volumes,
+    Tab(u64),
+    Practice,
+    Pick(str),
+    Unpick,
+    Label(str),
+    Start,
+    Burn(bool),
+    Doctor,
+    Continue,
+    StopRun,
+    Close,
+    KeepRunning,
+    QuitNow,
+    Query(str),
+    OpenDrive(i64),
+    Into(str),
+    /// Back to the folder `n` levels deep (0: the drive's root; -1: the list of drives).
+    Crumb(i64),
+    Reveal(str),
+}
+
+pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "Spoon", 980.0, 720.0)
+    sh.on_close(.Close)
+    sh.every("poll", std.time.millis(250), .Poll)
+    sh.every("volumes", std.time.seconds(3), .Volumes)
+}
+
+pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move m {
+        .Poll => {
+            let done = a.poll(board)
+            if done || (!a.running.is_empty() && a.polls % 12 == 0) {
+                a.reload()
+                a.scan_volumes()
+            }
+        },
+        .Volumes => a.scan_volumes(),
+        .Tab(t) => a.tab = t,
+        .Practice => {
+            if !a.running.is_empty() { return }
+            a.practice = !a.practice
+            a.drive_id = 0
+            a.query = ""
+            a.hits = []
+            a.picked = ""
+            a.outcome = ""
+            a.log = []
+            a.reload()
+            a.scan_volumes()
+        },
+        .Pick(path) => {
+            a.label = a.label_for(path)
+            a.picked = path
+            a.label_note = ""
+        },
+        .Unpick => a.picked = "",
+        .Label(l) => {
+            a.label = l
+            a.label_note = ""
+        },
+        .Start => {
+            let label = a.label.trim().clone()
+            if !valid_label(label) {
+                a.label_note = "Use letters, digits, - _ or . (up to 32), such as HDD-017."
+                return
+            }
+            for d in a.ov.drives {
+                if d.label == label && d.source != a.picked {
+                    a.label_note = "$label is already used for ${d.source}."
+                    return
+                }
+            }
+            a.start(board, Job.Ingest { source: a.picked.clone(), label })
+            a.picked = ""
+        },
+        .Burn(finish) => a.start(board, Job.Burn { finish }),
+        .Doctor => a.start(board, Job.Doctor),
+        .Continue => answer(board, .Continue),
+        .StopRun => answer(board, .Stop),
+        .Close => {
+            if a.running.is_empty() { cmds.quit() } else { a.confirm_quit = true }
+        },
+        .KeepRunning => a.confirm_quit = false,
+        .QuitNow => cmds.quit(),
+        .Query(q) => {
+            a.query = q
+            a.search()
+        },
+        .OpenDrive(id) => {
+            a.drive_id = id
+            a.folder = ""
+            for d in a.ov.drives { if d.id == id { a.drive_label = d.label.clone() } }
+            a.reload()
+        },
+        .Into(name) => {
+            a.folder.push("$name/")
+            a.reload()
+        },
+        .Crumb(n) => {
+            if n < 0 {
+                a.drive_id = 0
+            } else {
+                a.folder = folder_prefix(a.folder, n.to_u64())
+            }
+            a.reload()
+        },
+        .Reveal(path) => { let _ = try run_tool("/usr/bin/open", ["-R", path]) },
+    }
+}
+
+/// The first `depth` folders of `prefix` (which ends with `/`).
+pub fn folder_prefix(prefix: str, depth: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for part in prefix.split("/") {
+        if n >= depth || part.is_empty() { break }
+        out.push("$part/")
+        n += 1
+    }
+    out
+}
+
+priv fn answer(board: std.sync.Shared<std.sync.Mutex<Board>>, a: Answer) {
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.answer = a })
+}
+
+priv fn App.start(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, move job: Job) needs { std.sys.Env } {
+    if !a.running.is_empty() { return }
+    a.keep_log = job is .Doctor
+    let w = Work { job, home: home_for(a.practice), practice: a.practice }
+    a.running = w.title()
+    a.outcome = ""
+    a.log = []
+    a.line = ""
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.job = .Some(w.clone()) })
+}
+
+/// Copies the worker's board. Returns whether a job finished since the last poll.
+priv fn App.poll(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
+    a.polls += 1
+    let seen = a.jobs_seen
+    let snap = std.sync.Shared.with_mutex<Board, (str, str, Vec<str>, str, str, bool, u64)>(board, |mut b: Board| -> (str, str, Vec<str>, str, str, bool, u64) {
+        let title = match b.job {
+            .Some(w) => w.title(),
+            .None => match b.running { .Some(w) => w.title(), .None => "" },
+        }
+        (title, b.line.clone(), b.log.clone(), b.prompt.clone(), b.outcome.clone(), b.failed, b.jobs_done)
+    })
+    let (title, line, log, prompt, outcome, failed, done) = snap
+    a.running = title
+    a.line = line
+    a.log = log
+    a.prompt = prompt
+    a.outcome = outcome
+    a.failed = failed
+    a.jobs_seen = done
+    if a.running.is_empty() { a.confirm_quit = false }
+    done != seen
+}
+
+/// Reads the catalog: the overview, and the folder being browsed.
+pub fn App.reload(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let h = home_for(a.practice)
+    let id = a.drive_id
+    let folder = a.folder.clone()
+    let r = try {
+        std.sys.Fs.make_dir_all(h.root)?
+        provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            prepare_catalog()?
+            let ov = overview()?
+            let listing = if id != 0 { list_folder(id, folder)? } else { Listing {} }
+            ("", ov, listing)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => ("Cannot open the catalog: ${kind.message()}: $path", Overview {}, Listing {}),
+        e => ("Cannot read the catalog: $e", Overview {}, Listing {}),
+    }
+    let (problem, ov, listing) = r
+    a.problem = problem
+    if a.problem.is_empty() {
+        a.ov = ov
+        a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - (match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 })
+        a.listing = listing
+    }
+}
+
+priv fn App.search(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let h = home_for(a.practice)
+    let q = a.query.clone()
+    a.hits = try {
+        provide { sql.sqlite.Open(h.catalog(), .{}) } { search(q, 300)? }
+    } catch { _ => [] }
+}
+
+/// Lists mounted volumes, leaving out the startup disk, hidden ones and Spoon's own discs.
+pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs } {
+    let entries = try std.sys.Fs.list("/Volumes")
+    let found: Vec<Volume> = []
+    if entries is .Ok(list) {
+        for e in list {
+            if e.hidden || e.kind != .Dir || e.name.starts_with("DISC-") || e.name.starts_with(".") { continue }
+            let path = "/Volumes/${e.name}"
+            let label = ""
+            let state = ""
+            for d in a.ov.drives {
+                if d.source == path { label = d.label.clone(); state = d.state.clone() }
+            }
+            found.push(Volume { name: e.name.clone(), path, label, state })
+        }
+    }
+    a.volumes = found
+    let still = false
+    for v in a.volumes { if v.path == a.picked { still = true } }
+    if !still { a.picked = "" }
+}
+
+/// The label a drive gets: the one it had if it was copied before, else the next free HDD-NNN.
+priv fn App.label_for(a: App, path: str) -> str {
+    for d in a.ov.drives { if d.source == path { return d.label.clone() } }
+    let n = a.ov.drives.len() + 1
+    loop {
+        let pad = if n < 10 { "00" } else if n < 100 { "0" } else { "" }
+        let l = "HDD-$pad$n"
+        let used = false
+        for d in a.ov.drives { if d.label == l { used = true } }
+        if !used { return l }
+        n += 1
+    }
+}
+
+test "folder crumbs" {
+    assert folder_prefix("Photos/2019/Trip/", 0) == ""
+    assert folder_prefix("Photos/2019/Trip/", 2) == "Photos/2019/"
+    assert folder_prefix("Photos/", 5) == "Photos/"
+}
+
+/// The window's first state: the catalog and the mounted drives.
+pub fn App.open() -> App needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let a = App {}
+    a.reload()
+    a.scan_volumes()
+    a
+}
+
+/// Tells the worker to stop; returns whether a job is still running.
+pub fn quit_worker(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
+    std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+        b.quit = true
+        b.running is .Some(_)
+    })
+}
