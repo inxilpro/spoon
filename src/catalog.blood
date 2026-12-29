@@ -194,6 +194,11 @@ pub struct VolumeId {
     pub volume_uuid: str,
     pub model: str,
     pub capacity: u64,
+    /// The physical disk the volume is on, such as disk4, so its other partitions can be
+    /// named with it. Not recorded in the catalog.
+    pub disk: str = "",
+    /// The partition on that disk, such as disk4s2, for putting partitions in order.
+    pub slice: str = "",
 }
 
 /// Starts recording a drive, or returns the one already being recorded under `label`.
@@ -620,10 +625,14 @@ GROUP BY f.id ORDER BY d.label, f.path
 """.query_as<Hit>()?
 }
 
-priv fn drive_id(label: str) -> i64 needs { sql.Db } fails { sql.Error, BadQuery } {
-    let found = sql"SELECT id FROM drives WHERE lower(label) = lower($label)".query_opt<IdRow>()?
-    let .Some(r) = found else { fail BadQuery { reason: "No drive is labelled $label." } }
-    r.id
+/// The drive labelled `label`, and the partitions named after it (`HDD-007` gives HDD-007.1,
+/// HDD-007.2, … but not HDD-0071).
+priv fn drive_ids(label: str) -> Vec<i64> needs { sql.Db } fails { sql.Error, BadQuery } {
+    let (one, two) = partition_globs(label)
+    let ids: Vec<i64> = []
+    for r in sql"SELECT id FROM drives WHERE lower(label) = lower($label) OR lower(label) GLOB $one OR lower(label) GLOB $two".query_as<IdRow>()? { ids.push(r.id) }
+    if ids.is_empty() { fail BadQuery { reason: "No drive is labelled $label." } }
+    ids
 }
 
 priv fn disc_id(label: str) -> i64 needs { sql.Db } fails { sql.Error, BadQuery } {
@@ -641,8 +650,8 @@ priv fn term_sql(t: Term) -> sql.Query needs { sql.Db } fails { sql.Error, BadQu
             sql"f.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $m)"
         },
         .Drive => {
-            let id = drive_id(t.value)?
-            sql"f.drive_id = $id"
+            let ids = drive_ids(t.value)?
+            sql"f.drive_id IN ${sql.list(ids)}"
         },
         .Disc => {
             let id = disc_id(t.value)?
@@ -884,6 +893,14 @@ test "searches filter by drive, disc, type, size and dates, with OR" {
         let nodisc: Option<Vec<Hit>> = try search("disc:DISC-0009", 5)
         assert nodisc.is_none()
         assert search("   ", 5)?.is_empty()
+        // A physical drive's name finds its partitions, and only them.
+        for (label, path) in [("HDD-007.1", "System/a.txt"), ("HDD-007.12", "Photos/b.txt"), ("HDD-0071", "Other/c.txt"), ("HDD-007.01", "Odd/d.txt")] {
+            let d = begin_drive(label, "/Volumes/$label", no_volume_id(), "")?
+            let _ = record_file(d.id, path, 1, y2015, plain_file(), hash_bytes(std.bytes.of_str(path)), "/s/$path", "$label/$path")?
+        }
+        assert hit_paths("drive:hdd-007 ext:txt")? == ["HDD-007.1/System/a.txt", "HDD-007.12/Photos/b.txt"]
+        assert hit_paths("drive:HDD-007.12")? == ["HDD-007.12/Photos/b.txt"]
+        assert hit_paths("drive:HDD-0071")? == ["HDD-0071/Other/c.txt"]
     }
 }
 

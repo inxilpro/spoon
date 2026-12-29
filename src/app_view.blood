@@ -653,10 +653,23 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                         ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.Unpick)
                     }
                     if !a.label_note.is_empty() { v.text("pn", a.label_note, lk.bad) }
+                    if !again { draw_partitions(a, mut v, lk) }
                 }
             }
         }
     }
+}
+
+/// For a volume that shares its physical disk with others: how to name them, so one label on
+/// the drive covers them all.
+priv fn draw_partitions(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let (vols, taken) = a.naming()
+    let parts = disk_labels(vols, taken, a.picked, a.label)
+    if parts.is_empty() { return }
+    let base = match partition_of(parts[0].label) { .Some((b, _)) => b, .None => parts[0].label.clone() }
+    let names: Vec<str> = []
+    for p in parts { names.push(if p.path == a.picked { "${p.label} (this one)" } else { "${p.label} ${p.name}" }) }
+    v.text("parts", "This drive has ${parts.len()} partitions: ${std.text.join(names, ", ")}. They share the name $base, and Print label makes one label for the drive that lists them all.", lk.muted)
 }
 
 /// Setting up the Linux companion, and how it is doing.

@@ -42,6 +42,94 @@ pub fn new_drive_label(label: str, volume: str, now: str) -> LabelText {
     LabelText { code: "spoon://drive/$label", title: label.clone(), lines: [day_of(now), volume.clone()] }
 }
 
+/// `HDD-007.2` as `.Some(("HDD-007", 2))`: the second partition of the physical drive HDD-007.
+/// The number is 1 to 99, without a leading zero, so `Photos.2019` stays a name of its own.
+pub fn partition_of(label: str) -> Option<(str, u64)> {
+    let dot = label.len()
+    let i = label.len()
+    while i > 0 {
+        i -= 1
+        if label.byte(i) == '.' { dot = i; break }
+    }
+    if dot == 0 || dot == label.len() || dot + 1 == label.len() { return .None }
+    let digits: str = label[dot + 1..].clone()
+    if digits.len() > 2 || digits.byte(0) == '0' { return .None }
+    for k in 0..digits.len() { if digits.byte(k) < '0' || digits.byte(k) > '9' { return .None } }
+    let n = std.num.parse_u64(digits) ?? 0
+    let base: str = label[..dot].clone()
+    .Some((base, n))
+}
+
+/// The partition number in `label`, or 0 when it names no partition.
+pub fn partition_number(label: str) -> u64 {
+    match partition_of(label) { .Some((_, n)) => n, .None => 0 }
+}
+
+/// The next HDD-NNN that is neither a drive's label nor the name of a drive with partitions.
+/// A drive with partitions counts once.
+pub fn next_base(taken: [str]) -> str {
+    let bases: Vec<str> = []
+    for l in taken {
+        let b = match partition_of(l) { .Some((b, _)) => b.lower(), .None => l.lower() }
+        if !bases.contains(b) { bases.push(b) }
+    }
+    let n = bases.len() + 1
+    loop {
+        let pad = if n < 10 { "00" } else if n < 100 { "0" } else { "" }
+        let l = "HDD-$pad$n"
+        if !bases.contains(l.lower()) { return l }
+        n += 1
+    }
+}
+
+/// Why `label` cannot name a new drive beside the catalog's `taken` labels, or empty. A
+/// partition's drive name and a drive's label must differ, since searching for one finds both.
+pub fn label_clash(label: str, taken: [str]) -> str {
+    let l = label.lower()
+    for t in taken {
+        if t.lower() == l { return "$label is already used for another drive." }
+        if partition_of(label) is .Some((b, _)) && t.lower() == b.lower() {
+            return "$t is already a drive's label, so it cannot also name a drive with partitions. Choose another name, such as ${next_base(taken)}.${partition_number(label)}."
+        }
+        if partition_of(t) is .Some((b, _)) && b.lower() == l {
+            return "$label already names a drive with partitions ($t). Choose another label."
+        }
+    }
+    ""
+}
+
+/// The label of a physical drive with several partitions: its name, the day, and its
+/// partitions by number and name, two to a line. `parts` holds each partition's label and
+/// name; past four, the last place says how many more there are.
+pub fn disk_label_text(base: str, day: str, parts: [(str, str)]) -> LabelText {
+    let items: Vec<str> = []
+    for (label, name) in parts {
+        let mine = match partition_of(label) { .Some((b, _)) => b.lower() == base.lower(), .None => false }
+        let tag = if mine { ".${partition_number(label)}" } else { label.clone() }
+        items.push("$tag ${short_name(name)}".trim())
+    }
+    if items.len() > 4 {
+        let more = items.len() - 3
+        items = items.slice(0, 3)
+        items.push("+$more more")
+    }
+    let lines: Vec<str> = [day_of(day)]
+    let at: u64 = 0
+    while at < items.len() {
+        lines.push(if at + 1 < items.len() { "${items[at]}  ${items[at + 1]}" } else { items[at].clone() })
+        at += 2
+    }
+    LabelText { code: "spoon://drive/$base", title: base.clone(), lines }
+}
+
+/// A partition's name cut to fit beside another on a line.
+priv fn short_name(name: str) -> str {
+    let n = one_line(name).trim()
+    if n.len() <= 12 { return n }
+    let end = n.floor_char_boundary(11)
+    "${n[..end]}…"
+}
+
 /// What a spoon:// link opens: `.Some((true, label))` for `spoon://drive/LABEL`, `.Some((false,
 /// label))` for `spoon://disc/LABEL`, `.None` for anything else. Labels are letters, digits and
 /// `-_.`, so they need no escaping.
@@ -111,7 +199,19 @@ pub fn disc_label_text(d: DiscLabelRow) -> LabelText {
 }
 
 /// What the label for the drive or disc `label` says, or `.None` when the catalog has neither.
+/// A partition's label, or the base name of a drive with partitions, gives the one label for
+/// the whole physical drive.
 pub fn label_text_for(label: str) -> Option<LabelText> needs { sql.Db } fails { sql.Error } {
+    let base = match partition_of(label) { .Some((b, _)) => b, .None => label.clone() }
+    let parts = partitions_of(base)?
+    if !parts.is_empty() {
+        let first = parts[0].added_at.clone()
+        // As the catalog spells it, whatever case the request used.
+        let base = match partition_of(parts[0].label) { .Some((b, _)) => b.clone(), .None => base.clone() }
+        let names: Vec<(str, str)> = []
+        for p in parts { names.push((p.label.clone(), partition_name(p))) }
+        return .Some(disk_label_text(base, first, names))
+    }
     let drives = sql"SELECT label, source, state, files, bytes, added_at FROM drives WHERE label = $label".query_as<DriveLabelRow>()?
     if !drives.is_empty() { return .Some(drive_label_text(drives[0])) }
     let discs = sql"""
@@ -127,6 +227,31 @@ FROM discs d WHERE d.label = $label
 """.query_as<DiscLabelRow>()?
     if !discs.is_empty() { return .Some(disc_label_text(discs[0])) }
     .None
+}
+
+/// The drives named as partitions of `base` (`base.1`, `base.2`, …), by number, earliest first.
+pub fn partitions_of(base: str) -> Vec<DriveLabelRow> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<DriveLabelRow> = []
+    let (one, two) = partition_globs(base)
+    for r in sql"SELECT label, source, state, files, bytes, added_at FROM drives WHERE lower(label) GLOB $one OR lower(label) GLOB $two ORDER BY added_at".query_as<DriveLabelRow>()? {
+        if partition_of(r.label) is .Some(_) { rows.push(r.clone()) }
+    }
+    rows.sort_by { a, b => partition_number(a.label).cmp(partition_number(b.label)) }
+    rows
+}
+
+/// GLOB patterns, on lowercased labels, for `base.1` to `base.9` and `base.10` to `base.99`.
+/// Labels hold no GLOB characters (see `valid_label`).
+pub fn partition_globs(base: str) -> (str, str) {
+    let b = base.lower()
+    ("$b.[1-9]", "$b.[1-9][0-9]")
+}
+
+/// A catalog partition's name on its drive's label: the volume's name, or for a companion
+/// drive (whose source names a folder by UUID), what it holds.
+priv fn partition_name(d: DriveLabelRow) -> str {
+    if d.source.starts_with("/") { return std.path.file_name(d.source) ?? d.source.clone() }
+    if d.files > 0 { fmt_bytes(d.bytes.to_u64()) } else { "" }
 }
 
 /// `2026-12-28T03:14:07Z` as `2026-12-28`.
@@ -207,4 +332,50 @@ test "a label's link opens its drive or disc, and nothing else does" {
 test "a line break in a name cannot add a field" {
     let l = new_drive_label("HDD-009", "Two\nLines", "2026-12-28T00:00:00Z")
     assert l.fields() == "spoon://drive/HDD-009\nHDD-009\n2026-12-28\nTwo Lines"
+}
+
+test "a partition's label is its drive's name and a number" {
+    assert partition_of("HDD-007.2") == .Some(("HDD-007", 2))
+    assert partition_of("HDD-007.12") == .Some(("HDD-007", 12))
+    assert partition_of("old.mac.3") == .Some(("old.mac", 3))
+    for l in ["HDD-007", "Photos.2019", "HDD-007.0", "HDD-007.01", "HDD-007.", ".1", "HDD-007.1a"] { assert partition_of(l).is_none() }
+    // A drive with partitions counts once, and a name in use is passed over.
+    assert next_base(["HDD-001", "HDD-002.1", "HDD-002.2"]) == "HDD-003"
+    assert next_base(["HDD-002"]) == "HDD-003"
+    assert next_base(["hdd-003.1"]) == "HDD-002"
+}
+
+test "a drive's name and a partitioned drive's name cannot be the same" {
+    assert !label_clash("HDD-007.1", ["HDD-007"]).is_empty()
+    assert !label_clash("hdd-007", ["HDD-007.3"]).is_empty()
+    assert !label_clash("HDD-007.1", ["hdd-007.1"]).is_empty()
+    assert label_clash("HDD-0071", ["HDD-007.1"]).is_empty()
+    assert label_clash("HDD-007.2", ["HDD-007.1", "HDD-0071"]).is_empty()
+}
+
+test "one label lists a drive's partitions, two to a line" {
+    let l = disk_label_text("HDD-007", "2026-12-29T10:00:00Z", [("HDD-007.1", "Macintosh HD"), ("HDD-007.2", "Photos"), ("HDD-007.3", "A very long volume name"), ("HDD-007.4", "")])
+    assert l.code == "spoon://drive/HDD-007"
+    assert l.title == "HDD-007"
+    assert l.lines == ["2026-12-29", ".1 Macintosh HD  .2 Photos", ".3 A very long…  .4"]
+    let five = disk_label_text("HDD-008", "2026-12-29", [("HDD-008.1", "a"), ("HDD-008.2", "b"), ("HDD-008.3", "c"), ("HDD-008.4", "d"), ("HDD-008.5", "e")])
+    assert five.lines == ["2026-12-29", ".1 a  .2 b", ".3 c  +2 more"]
+    // A partition named before, under another drive name, keeps its whole label.
+    let mixed = disk_label_text("HDD-009", "2026-12-29", [("HDD-004.1", "Old"), ("HDD-009.2", "New")])
+    assert mixed.lines[1] == "HDD-004.1 Old  .2 New"
+}
+
+test "a partition's printed label is its drive's, from the catalog" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql"INSERT INTO drives(label, source, state, files, bytes, added_at) VALUES('HDD-007.2', '/Volumes/Photos', 'staged', 3, 3000000000, '2026-12-29T02:00:00Z'), ('HDD-007.1', '/Volumes/System', 'staged', 1, 1, '2026-12-29T01:00:00Z'), ('HDD-0071', '/Volumes/X', 'staged', 1, 1, '2026-12-29T00:00:00Z'), ('HDD-007.3', 'mini.local:/run/spoon/ab-12', 'ingesting', 0, 0, '2026-12-29T03:00:00Z')".exec()?
+        for asked in ["HDD-007", "HDD-007.2", "hdd-007.3"] {
+            let l = label_text_for(asked)?.get()?
+            assert l.title == "HDD-007"
+            assert l.code == "spoon://drive/HDD-007"
+            assert l.lines == ["2026-12-29", ".1 System  .2 Photos", ".3"]
+        }
+        assert label_text_for("HDD-0071")?.get()?.title == "HDD-0071"
+        assert label_text_for("HDD-008")?.is_none()
+    }
 }

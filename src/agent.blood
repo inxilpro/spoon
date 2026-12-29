@@ -177,7 +177,7 @@ priv fn in_use(d: Lsblk) -> bool {
     false
 }
 
-priv fn collect(d: Lsblk, model: str, mut out: Vec<Device>) {
+priv fn collect(d: Lsblk, model: str, disk: str, mut out: Vec<Device>) {
     let fstype = d.fstype.clone() ?? ""
     let seen = false
     for o in out { if o.path == d.path { seen = true } }
@@ -187,9 +187,9 @@ priv fn collect(d: Lsblk, model: str, mut out: Vec<Device>) {
         let uuid = d.uuid.clone() ?? ""
         let label = d.label.clone() ?? ""
         let problem = device_problem(fstype, uuid, d.size)
-        out.push(Device { path: d.path.clone(), name: if label.is_empty() { model.clone() } else { label }, fstype, uuid, size: d.size, model: model.clone(), root, problem })
+        out.push(Device { path: d.path.clone(), name: if label.is_empty() { model.clone() } else { label }, fstype, uuid, size: d.size, model: model.clone(), root, problem, disk: disk.clone() })
     }
-    for c in d.children { collect(c, model, mut out) }
+    for c in d.children { collect(c, model, disk, mut out) }
 }
 
 /// The file systems on drives that are not the machine's own, from `lsblk -J` output.
@@ -197,7 +197,7 @@ pub fn parse_devices(json: str) -> Vec<Device> fails { std.json.Bad } {
     let out: Vec<Device> = []
     for d in std.json.decode<LsblkOut>(json)?.blockdevices {
         if in_use(d) { continue }
-        collect(d, (d.model.clone() ?? "").trim(), mut out)
+        collect(d, (d.model.clone() ?? "").trim(), d.path, mut out)
     }
     out
 }
@@ -449,6 +449,8 @@ test "the machine's own disk and volume containers are never offered" {
     assert ds[0].model == "WDC WD10EARS"
     assert ds[0].root == "/run/spoon/5a1e-77"
     assert ds[0].problem.is_empty()
+    assert ds[0].disk == "/dev/sdb" && ds[1].disk == "/dev/sdb"
+    assert ds[2].disk == "/dev/sdc"
     assert !ds[1].problem.is_empty()
     assert ds[2].fstype == "btrfs"
     assert ds[2].model == "ST2000DM001"

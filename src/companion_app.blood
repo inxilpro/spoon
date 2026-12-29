@@ -168,7 +168,7 @@ pub fn companion_volumes(view: CompanionView, drives: [DriveRow]) -> Vec<Volume>
         let name = if d.name.is_empty() { d.path.clone() } else { d.name.clone() }
         let kind = if d.fstype.is_empty() { "unknown format" } else { d.fstype.clone() }
         let detail = if d.size == 0 { "empty · on ${view.host}" } else { "$kind · ${fmt_bytes(d.size)} · on ${view.host}" }
-        out.push(Volume { name, path, label, state, device: d.path.clone(), uuid: d.uuid.clone(), host: view.host.clone(), detail, problem: d.problem.clone() })
+        out.push(Volume { name, path, label, state, device: d.path.clone(), uuid: d.uuid.clone(), disk: d.disk.clone(), host: view.host.clone(), detail, problem: d.problem.clone() })
     }
     out
 }

@@ -155,6 +155,12 @@ pub struct Volume {
     pub device: str,
     /// The volume's UUID from diskutil, or empty when it did not say.
     pub uuid: str,
+    /// The physical disk it is on, such as disk4 or /dev/sdb, or empty when unknown. Volumes
+    /// on the same disk (and host) are partitions of one drive.
+    pub disk: str = "",
+    /// Where on the disk it is, such as disk4s2 (an APFS volume's physical store), for
+    /// numbering partitions in order; the device when empty.
+    pub slice: str = "",
     /// For a drive on the companion: its host, what it is (such as "ext4 · 1.0 TB · on
     /// mini.local"), and why it cannot be archived, if it cannot.
     pub host: str = "",
@@ -398,6 +404,14 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                     return
                 }
             }
+            if mine.is_empty() {
+                let (_, taken) = a.naming()
+                let clash = label_clash(label, taken)
+                if !clash.is_empty() {
+                    a.label_note = clash
+                    return
+                }
+            }
             for c in a.copies {
                 if !c.running.is_empty() && c.source == a.picked {
                     a.label_note = "Spoon is already copying this drive."
@@ -579,7 +593,17 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             }
             let name = ""
             for v in a.volumes { if v.path == a.picked { name = v.name.clone() } }
-            a.print(new_drive_label(label, name, now_text()))
+            // A partition's label is the one label for its whole drive.
+            let (vols, taken) = a.naming()
+            let parts = disk_labels(vols, taken, a.picked, label)
+            match partition_of(label) {
+                .Some((base, _)) if !parts.is_empty() => {
+                    let names: Vec<(str, str)> = []
+                    for p in parts { names.push((p.label.clone(), p.name.clone())) }
+                    a.print(disk_label_text(base, now_text(), names))
+                },
+                _ => a.print(new_drive_label(label, name, now_text())),
+            }
         },
         .LabelLength(mm) => {
             a.label_mm = mm
@@ -711,6 +735,14 @@ priv fn App.open_link(mut a: App, link: str) needs { sql.Db } {
             if d.label.lower() == label.lower() {
                 a.disc = ""
                 a.open_drive(d.id)
+                return
+            }
+        }
+        // A drive with partitions opens as a search for all of them.
+        for d in a.ov.drives {
+            if partition_of(d.label) is .Some((b, _)) && b.lower() == label.lower() {
+                a.query = "drive:$label"
+                a.search()
                 return
             }
         }
@@ -1006,17 +1038,24 @@ pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs, std.sys.Process } {
             if device.is_empty() { continue }
             // diskutil takes a moment, so a volume keeps its UUID while the same device stays mounted.
             let uuid = ""
+            let disk = ""
+            let slice = ""
             let known = false
             for v in a.volumes {
-                if v.path == path && v.device == device { uuid = v.uuid.clone(); known = true }
+                if v.path == path && v.device == device { uuid = v.uuid.clone(); disk = v.disk.clone(); slice = v.slice.clone(); known = true }
             }
-            if !known { uuid = volume_id(path).volume_uuid }
+            if !known {
+                let id = volume_id(path)
+                uuid = id.volume_uuid.clone()
+                disk = id.disk.clone()
+                slice = id.slice.clone()
+            }
             let label = ""
             let state = ""
             for d in a.ov.drives {
                 if same_drive(d, path, uuid) { label = d.label.clone(); state = d.state.clone() }
             }
-            found.push(Volume { name: e.name.clone(), path, label, state, device, uuid })
+            found.push(Volume { name: e.name.clone(), path, label, state, device, uuid, disk, slice })
         }
     }
     for cv in companion_volumes(a.companion, a.ov.drives.view_of()) { found.push(cv.clone()) }
@@ -1064,20 +1103,80 @@ pub fn App.picked_on(a: App, label: str) -> i64 {
     0
 }
 
-/// The label a drive gets: the one it had if it was copied before, else the next free HDD-NNN.
+/// The label a drive gets: the one it had if it was copied before, its place among the other
+/// partitions on its disk (HDD-007.2), else the next free HDD-NNN.
 priv fn App.label_for(a: App, path: str) -> str {
     for v in a.volumes { if v.path == path && !v.label.is_empty() { return v.label.clone() } }
-    let n = a.ov.drives.len() + 1
-    loop {
-        let pad = if n < 10 { "00" } else if n < 100 { "0" } else { "" }
-        let l = "HDD-$pad$n"
-        let used = false
-        for d in a.ov.drives { if d.label == l { used = true } }
-        // A copy that just started may not be in the overview yet.
-        for c in a.copies { if c.running.contains(" $l ") { used = true } }
-        if !used { return l }
-        n += 1
+    let (vols, taken) = a.naming()
+    for p in disk_labels(vols, taken, path, "") { if p.path == path { return p.label.clone() } }
+    next_base(taken)
+}
+
+/// The volumes and the labels in use, for naming a drive: the catalog's, and those of copies
+/// that just started and may not be in the overview yet (their titles read "Copying LABEL
+/// from …"), which the volumes they copy also get.
+pub fn App.naming(a: App) -> (Vec<Volume>, Vec<str>) {
+    let taken: Vec<str> = []
+    for d in a.ov.drives { taken.push(d.label.clone()) }
+    let vols = a.volumes.clone()
+    for c in a.copies {
+        if !c.running.starts_with("Copying ") { continue }
+        let rest: str = c.running["Copying ".len()..].clone()
+        let end = rest.find(" ") ?? rest.len()
+        let l: str = rest[..end].clone()
+        if !valid_label(l) { continue }
+        if !taken.contains(l) { taken.push(l.clone()) }
+        for i in 0..vols.len() { if vols[i].path == c.source && vols[i].label.is_empty() { vols[i].label = l.clone() } }
     }
+    (vols, taken)
+}
+
+/// One partition of a drive with several, and the label it has or gets.
+@derive(Eq, Show)
+pub struct Partition {
+    pub path: str,
+    pub name: str,
+    pub label: str,
+}
+
+/// The volumes mounted from the same physical disk as the one at `path`, in partition order,
+/// each with its label: the catalog's, `typed` for `path` when it names a partition, else the
+/// next free number after the drive's name. The name comes from `typed`, a partition already
+/// named, or the next free HDD-NNN. Empty when the disk shows only one volume, or is unknown.
+pub fn disk_labels(vols: [Volume], taken: [str], path: str, typed: str) -> Vec<Partition> {
+    let key = ""
+    for v in vols { if v.path == path && !v.disk.is_empty() { key = "${v.host}|${v.disk}" } }
+    if key.is_empty() { return [] }
+    let on: Vec<Volume> = []
+    for v in vols { if v.problem.is_empty() && "${v.host}|${v.disk}" == key { on.push(v.clone()) } }
+    if on.len() < 2 { return [] }
+    // disk4s2 before disk4s10.
+    on.sort_by { x, y => {
+        let a = if x.slice.is_empty() { x.device.replace("/dev/", "") } else { x.slice.clone() }
+        let b = if y.slice.is_empty() { y.device.replace("/dev/", "") } else { y.slice.clone() }
+        if a.len() != b.len() { a.len().cmp(b.len()) } else { a.cmp(b) }
+    } }
+    let mine = partition_of(typed.trim())
+    let base = ""
+    if mine is .Some((b, _)) { base = b.clone() }
+    if base.is_empty() { for v in on { if base.is_empty() && partition_of(v.label) is .Some((b, _)) { base = b.clone() } } }
+    if base.is_empty() { base = next_base(taken) }
+    let used: Vec<str> = []
+    for t in taken { used.push(t.lower()) }
+    let out: Vec<Partition> = []
+    for v in on {
+        let label = if !v.label.is_empty() { v.label.clone() } else if v.path == path && mine.is_some() { typed.trim() } else { "" }
+        if !label.is_empty() { used.push(label.lower()) }
+        out.push(Partition { path: v.path.clone(), name: v.name.clone(), label })
+    }
+    let n: u64 = 1
+    for i in 0..out.len() {
+        if !out[i].label.is_empty() { continue }
+        while used.contains("$base.$n".lower()) { n += 1 }
+        out[i].label = "$base.$n"
+        used.push(out[i].label.lower())
+    }
+    out
 }
 
 test "a volume belongs to a catalog drive only when its UUID matches" {
@@ -1131,4 +1230,50 @@ pub fn quit_worker(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
         b.quit = true
         b.running is .Some(_)
     })
+}
+
+priv fn test_volume(path: str, name: str, device: str, disk: str) -> Volume {
+    Volume { name: name.clone(), path: path.clone(), label: "", state: "", device: device.clone(), uuid: "", disk: disk.clone() }
+}
+
+test "partitions on one disk are named after one drive" {
+    let vols: Vec<Volume> = [
+        test_volume("/Volumes/Photos", "Photos", "/dev/disk4s3", "disk4"),
+        test_volume("/Volumes/Data", "Data", "/dev/disk4s10", "disk4"),
+        test_volume("/Volumes/System", "System", "/dev/disk9s1", "disk4"),
+        test_volume("/Volumes/Other", "Other", "/dev/disk5s1", "disk5"),
+        test_volume("/Volumes/Old", "Old", "/dev/disk6", ""),
+    ]
+    // System is an APFS volume: its device is in a container disk, its store is disk4s2.
+    vols[2].slice = "disk4s2"
+    let taken = ["HDD-001", "HDD-002"]
+    let p = disk_labels(vols, taken, "/Volumes/Photos", "")
+    assert p == [
+        Partition { path: "/Volumes/System", name: "System", label: "HDD-003.1" },
+        Partition { path: "/Volumes/Photos", name: "Photos", label: "HDD-003.2" },
+        Partition { path: "/Volumes/Data", name: "Data", label: "HDD-003.3" },
+    ]
+    assert disk_labels(vols, taken, "/Volumes/Other", "").is_empty()
+    assert disk_labels(vols, taken, "/Volumes/Old", "").is_empty()
+    // A partition copied before sets the drive's name; the person's typing wins for this one.
+    vols[2].label = "HDD-009.1"
+    let named = ["HDD-001", "HDD-002", "HDD-009.1"]
+    let q = disk_labels(vols, named, "/Volumes/Data", "")
+    assert q[0].label == "HDD-009.1" && q[1].label == "HDD-009.2" && q[2].label == "HDD-009.3"
+    let t = disk_labels(vols, named, "/Volumes/Photos", "HDD-009.5")
+    assert t[1].label == "HDD-009.5" && t[2].label == "HDD-009.2"
+    // The same device name on the companion is another disk.
+    let remote = Volume { name: "media", path: "mini:/run/spoon/a", label: "", state: "", device: "/dev/disk4s3", uuid: "a", disk: "disk4", host: "mini" }
+    vols.push(remote)
+    assert disk_labels(vols, named, "mini:/run/spoon/a", "").is_empty()
+}
+
+test "a partition being copied keeps its number before the catalog lists it" {
+    let a = App {}
+    a.volumes = [test_volume("/Volumes/A", "A", "/dev/disk4s1", "disk4"), test_volume("/Volumes/B", "B", "/dev/disk4s2", "disk4")]
+    a.copies = [CopyView { running: "Copying HDD-005.1 from /Volumes/A", source: "/Volumes/A" }]
+    let (vols, taken) = a.naming()
+    assert taken == ["HDD-005.1"]
+    let p = disk_labels(vols, taken, "/Volumes/B", "")
+    assert p[0].label == "HDD-005.1" && p[1].label == "HDD-005.2"
 }

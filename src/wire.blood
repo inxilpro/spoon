@@ -63,6 +63,8 @@ pub struct Device {
     pub model: str = "",
     /// Where the agent mounted it, or empty.
     pub root: str = "",
+    /// The whole disk it is on, such as /dev/sdb. Agents before 0.0.26 leave it empty.
+    pub disk: str = "",
     /// Why it cannot be archived, or empty when it can.
     pub problem: str = "",
 }

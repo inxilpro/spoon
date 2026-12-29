@@ -111,9 +111,20 @@ pub fn plist_integer(xml: str, name: str) -> u64 {
     std.num.parse_u64(raw.trim()) ?? 0
 }
 
-/// Parses `diskutil info -plist` for a volume's identity.
+/// Parses `diskutil info -plist` for a volume's identity. An APFS volume's parent is a
+/// container disk that diskutil makes up, so its disk is the one holding its physical store.
 pub fn parse_volume_id(xml: str) -> VolumeId {
-    VolumeId { volume_uuid: plist_string(xml, "VolumeUUID"), model: plist_string(xml, "MediaName"), capacity: plist_integer(xml, "TotalSize") }
+    let store = plist_string(xml, "APFSPhysicalStore")
+    let slice = if store.is_empty() { plist_string(xml, "DeviceIdentifier") } else { store.clone() }
+    let disk = if store.is_empty() { plist_string(xml, "ParentWholeDisk") } else { whole_disk(store) }
+    VolumeId { volume_uuid: plist_string(xml, "VolumeUUID"), model: plist_string(xml, "MediaName"), capacity: plist_integer(xml, "TotalSize"), disk, slice }
+}
+
+/// `disk4s2` as `disk4`.
+priv fn whole_disk(id: str) -> str {
+    if !id.starts_with("disk") { return id.clone() }
+    let at = id.find_from("s", 4) ?? id.len()
+    id[..at].clone()
 }
 
 /// The identity of the volume mounted at `path`, for drives under /Volumes. Anything else (or
@@ -261,7 +272,16 @@ test "diskutil info gives the volume's identity" {
     assert v.volume_uuid == "5B1F3A0C-1111-2222-3333-444455556666"
     assert v.model == "WD My Passport 0820"
     assert v.capacity == 1_000_170_586_112
+    assert v.disk == ""
     assert parse_volume_id("<dict></dict>") == no_volume_id()
+    let hfs = "<dict><key>DeviceIdentifier</key><string>disk4s3</string><key>ParentWholeDisk</key><string>disk4</string><key>VolumeUUID</key><string>A</string></dict>"
+    assert parse_volume_id(hfs).disk == "disk4"
+    assert parse_volume_id(hfs).slice == "disk4s3"
+    // An APFS volume on disk7s2 sits in the made-up container disk8.
+    let apfs = "<dict><key>APFSPhysicalStores</key><array><dict><key>APFSPhysicalStore</key><string>disk7s2</string></dict></array><key>ParentWholeDisk</key><string>disk8</string></dict>"
+    assert parse_volume_id(apfs).disk == "disk7"
+    assert parse_volume_id(apfs).slice == "disk7s2"
+    assert parse_volume_id("<dict><key>APFSPhysicalStore</key><string>disk12s10</string></dict>").disk == "disk12"
 }
 
 test "df avail and burn list" {

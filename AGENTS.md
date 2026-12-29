@@ -32,7 +32,9 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `filemeta.blood`: the `FileMeta` service (creation time, extended attributes) over `lstat` and
   `listxattr`/`getxattr`; `main` provides the C services, tests use `FileMeta.None`.
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
-- `label.blood`: what drive and disc labels say, for the NIIMBOT D11 label printer; `mac/native_mac.m`
+- `label.blood`: what drive and disc labels say, for the NIIMBOT D11 label printer, and partition
+  names: volumes on one physical disk are `HDD-007.1`, `HDD-007.2`, … with one label for the
+  disk, and `drive:HDD-007` finds them all (`partition_of`). `mac/native_mac.m`
   draws them and prints over Bluetooth LE on a queue of its own, so printing never waits on a job.
 - `tools.blood`: parsers for drutil, hdiutil and df output, tested against captured output.
 - `sim_tests.blood`: whole runs in memory with injected failures.

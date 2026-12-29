@@ -16,7 +16,10 @@ You need a Mac with Apple silicon and macOS 15 or later. Download
 drag Spoon to Applications. It is signed and notarized.
 
 - **Archive** lists the drives mounted under `/Volumes`. Pick one, give it a label (Spoon
-  suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start scanning. After the
+  suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start scanning. A drive
+  with several partitions shows each one as a volume; Spoon names them after one drive
+  (`HDD-007.1`, `HDD-007.2`, …), and Print label makes one label for the drive that lists them
+  all. Each partition is archived and listed on its own. After the
   scan, Spoon shows the drive's folders and files biggest first, the way DaisyDisk does: open
   folders, tick anything you don't need (old video, render files), see how much that saves, and
   press Start copying, or Copy everything to skip nothing. Nothing is skipped unless you tick it.
@@ -162,7 +165,7 @@ narrow it down:
 
 | Filter | Example | Matches |
 |---|---|---|
-| `drive:` | `drive:HDD-001` | files copied from that drive |
+| `drive:` | `drive:HDD-001`, `drive:HDD-007` | files copied from that drive, or from every partition of HDD-007 (HDD-007.1, HDD-007.2, …) |
 | `disc:` | `disc:DISC-0003` | files with bytes on that disc |
 | `type:` | `type:image` | a kind: image, video, audio, document, text, archive, code or font |
 | `ext:` | `ext:psd` | an extension |
