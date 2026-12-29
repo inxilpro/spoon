@@ -411,30 +411,43 @@ pub fn write_inventory(path: str, label: str) needs { sql.Db, std.sys.Fs } fails
     }
 }
 
-/// Copies the catalog, compressed, onto the disc. The write-ahead log is folded into the main
-/// file first (and must fold in completely), and the copy is checked with Apple's own sqlite3.
+/// Copies the catalog, compressed, onto the disc, and checks the copy with Apple's own sqlite3.
 /// Returns the catalog's size and its gzipped copy's.
-priv fn copy_catalog(h: Home, to: str) -> (u64, u64) needs { sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ToolError, Stop } {
+priv fn copy_catalog(h: Home, to: str) -> (u64, u64) needs { sql.Db, sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ToolError, Stop } {
     let file = h.catalog()
     if !std.sys.Fs.exists(file)? { return (0, 0) }
-    // An ingest running alongside commits every couple of seconds; wait for a quiet moment.
-    let folded = false
-    for _ in 0..60 {
-        let st = try sql.sqlite.Sqlite.wal_checkpoint_mode(sql.sqlite.CheckpointMode.Truncate)
-        if st is .Ok(c) { if c.busy == 0 && c.log == c.checkpointed { folded = true } }
-        if folded { break }
-        std.sys.Clock.sleep(std.time.nanos(500_000_000))
-    }
-    if !folded {
-        fail Stop { reason: "the catalog stayed busy for 30 seconds, so its copy for the disc could not be taken. Run burn again; if it keeps happening, let a running ingest finish first." }
-    }
-    let bytes = std.sys.Fs.read(file)?
+    let bytes = catalog_snapshot(file)?
     let raw = bytes.len()
     let packed = std.compress.gzip.compress(bytes)
     let gz = packed.len()
     std.sys.Fs.write(to, packed)?
     Burner.check_catalog(to)?
     (raw, gz)
+}
+
+/// A write-ahead log that holds no commit is empty, or only its header.
+priv const WAL_HEADER: u64 = 32
+
+/// The catalog file's bytes as of one moment. The write-ahead log is folded into the main file
+/// first (and must fold in completely), and the file is read with the catalog's write lock
+/// held: a copy running alongside commits every couple of seconds, and a commit folded into
+/// the file while it is being read would leave a copy that is part old and part new.
+priv fn catalog_snapshot(file: str) -> Vec<u8> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Stop } {
+    for _ in 0..60 {
+        let st = try sql.sqlite.Sqlite.wal_checkpoint_mode(sql.sqlite.CheckpointMode.Truncate)
+        let folded = match st { .Ok(c) => c.busy == 0 && c.log == c.checkpointed, .Err(_) => false }
+        if folded {
+            if (try sql.Db.begin(sql.TxMode.Immediate)) is .Ok(tx) {
+                // A commit between the checkpoint and the lock sits in the log, not the file.
+                let quiet = match try std.sys.Fs.stat("$file-wal") { .Ok(w) => w.len <= WAL_HEADER, .Err(e) => e.kind is .NotFound }
+                let got: Option<Result<Vec<u8>, std.sys.IoError>> = if quiet { .Some(try std.sys.Fs.read(file)) } else { .None }
+                let _ = try sql.Db.rollback(tx)
+                if move got is .Some(r) { return r? }
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(500_000_000))
+    }
+    fail Stop { reason: "the catalog stayed busy for 30 seconds, so its copy for the disc could not be taken. Run burn again; if it keeps happening, let a running ingest finish first." }
 }
 
 pub fn readme(label: str, pieces: u64, at: str) -> str {
@@ -498,4 +511,71 @@ Resource forks and renamed files
   Two files whose names differed only by upper and lower case are stored as
   NAME and NAME~case2; INVENTORY.tsv gives each one's original path.
 """
+}
+
+/// One commit that changes the first and the last row of `pair`.
+priv fn bump_pair(rows: i64) needs { sql.Db } fails { sql.Error } {
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            let _ = sql"UPDATE pair SET n = n + 1 WHERE id = 1".exec()?
+            let _ = sql"UPDATE pair SET n = n + 1 WHERE id = $rows".exec()?
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+}
+
+test "the catalog copy for a disc is one moment's catalog, even while a copy commits beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("spoon-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "catalog.sqlite")
+        let copy = std.path.join(t.path(), "copy.sqlite")
+        let pad = ""
+        for _ in 0..4000 { pad.push("x") }
+        let rows: i64 = 6000
+        let torn: u64 = 0
+        provide { sql.sqlite.Open(file, .{}) } {
+            // Two counters a whole file apart, always changed in one commit.
+            sql.exec_script("CREATE TABLE pair(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad TEXT NOT NULL)")?
+            let tx = sql.Db.begin(sql.TxMode.Immediate)?
+            provide { sql.InTx(tx) } {
+                for id in 1..rows + 1 { let _ = sql"INSERT INTO pair(id, n, pad) VALUES($id, 0, $pad)".exec()? }
+            }
+            sql.Db.commit(tx)?
+            // Every commit folds into the file at once, as a batch of a few hundred files does.
+            sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 1")?
+            let stop = std.sync.Atomic.new<bool>(false)
+            scope {
+                let w = fork {
+                    while !stop.load(std.sync.Ordering.Acquire) {
+                        let _ = try bump_pair(rows)
+                        let _ = try std.tasks.sleep(std.time.millis(2))
+                    }
+                }
+                for _ in 0..25 {
+                    let taken = try { catalog_snapshot(file)? } catch { _ => Vec<u8>.new() }
+                    let _ = try std.sys.Fs.remove(copy)
+                    let _ = try std.sys.Fs.write(copy, taken)
+                    // A copy that will not open is as bad as one that is part old and part new.
+                    let apart: Option<i64> = try {
+                        provide { sql.sqlite.Open(copy, .{}) } {
+                            sql"SELECT (SELECT n FROM pair WHERE id = 1) - (SELECT n FROM pair WHERE id = $rows)".scalar<i64>()?
+                        }
+                    }
+                    if !(apart is .Some(0)) { torn += 1 }
+                }
+                stop.store(true, std.sync.Ordering.Release)
+                w.join_ok()
+            }
+        }
+        // The copies were taken while commits landed, and each is whole.
+        let commits = provide { sql.sqlite.Open(file, .{}) } { sql"SELECT n FROM pair WHERE id = 1".scalar<i64>()? }
+        assert commits >= 25
+        assert torn == 0
+    }
 }
