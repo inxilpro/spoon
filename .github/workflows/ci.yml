@@ -76,7 +76,7 @@ jobs:
       - name: Install build tools
         run: |
           apt-get update -q
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl git clang lld
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl git clang lld binutils
 
       - name: Check out source
         uses: actions/checkout@v7
@@ -92,7 +92,9 @@ jobs:
         run: |
           blood pkg fetch
           blood test src/agent.blood src/wire.blood src/companion.blood
-          blood build spoon.agent.main --release -o spoon-agent
+          # Blood targets x86-64-v3 by default; older Intel machines need generic code.
+          BLOOD_CPU=generic blood build spoon.agent.main --release -o spoon-agent
+          sh scripts/check-agent-cpu.sh spoon-agent
           ./spoon-agent --version
           sh -n scripts/install-companion.sh
 
