@@ -2,7 +2,7 @@ namespace spoon
 
 /// The phone page: a read-only web page of what Spoon is doing, for a phone on the same home
 /// network. It is off until the person turns it on in the window. It listens only on the
-/// Mac's private network address (192.168.x, 172.16-31.x or 10.x) and answers only at a path
+/// Mac's private addresses on its home network (`lan_addrs`) and answers only at a path
 /// holding a random secret, since the page shows drive labels and file names.
 ///
 /// The window owns what the page shows: each poll it writes a `PhoneView` built from what it
@@ -163,22 +163,57 @@ pub fn route(head: str, token: str) -> Want {
     if tail == "" || tail == "/" { .Page } else if tail == "/live" { .Live } else { .Missing }
 }
 
-/// The address to listen on: the Mac's private network address, preferring a home router's
-/// 192.168.x, then 172.16-31.x, then 10.x. Other addresses (the loopback, link-local, a VPN's
-/// shared range) never reach the page.
-pub fn pick_lan(addrs: [std.sys.Ipv4Addr]) -> Option<std.sys.Ipv4Addr> {
-    for rank in 0..3 {
+/// The addresses to listen on: the Mac's private network address (192.168.x, 172.16-31.x or
+/// 10.x) on the network of its router (`gateway`), else preferring 192.168.x, then 172.16-31.x,
+/// then 10.x, and its other addresses on that same network (a Mac on both Ethernet and Wi-Fi
+/// has one on each, and a phone may find either by name). Other addresses (the loopback,
+/// link-local, a VPN's shared range, another private network such as a virtual machine's)
+/// never reach the page.
+pub fn lan_addrs(addrs: [std.sys.Ipv4Addr], gateway: Option<std.sys.Ipv4Addr>) -> Vec<std.sys.Ipv4Addr> {
+    let out: Vec<std.sys.Ipv4Addr> = []
+    for rank in 0..4 {
         for a in addrs {
             let o = a.octets()
-            let fits = match rank {
-                0 => o[0] == 192 && o[1] == 168,
-                1 => o[0] == 172 && o[1] >= 16 && o[1] <= 31,
+            let private = (o[0] == 192 && o[1] == 168) || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || o[0] == 10
+            let fits = private && match rank {
+                0 => match gateway { .Some(g) => g.octets()[0] == o[0] && g.octets()[1] == o[1] && g.octets()[2] == o[2], .None => false },
+                1 => o[0] == 192,
+                2 => o[0] == 172,
                 _ => o[0] == 10,
             }
-            if fits { return .Some(a) }
+            if fits {
+                out.push(a)
+                for b in addrs {
+                    let p = b.octets()
+                    if b != a && p[0] == o[0] && p[1] == o[1] && p[2] == o[2] && !out.contains(b) { out.push(b) }
+                }
+                return out
+            }
         }
     }
+    out
+}
+
+/// The router's address from `route -n get default`.
+pub fn default_gateway(route: str) -> Option<std.sys.Ipv4Addr> {
+    for line in route.lines() {
+        let t = line.trim()
+        if t.starts_with("gateway:") { return match try std.sys.Ipv4Addr.parse(t[8..].trim()) { .Ok(g) => .Some(g), .Err(_) => .None } }
+    }
     .None
+}
+
+/// The page's host from `scutil --get LocalHostName`: the Mac's Bonjour name, such as
+/// `Chris-Mac-mini.local`, which phones on the network find whatever address the router gives
+/// the Mac. Empty when the name is missing or not one a link can hold.
+pub fn local_host(scutil: str) -> str {
+    let name = scutil.trim()
+    if name.is_empty() || name.len() > 63 || name.starts_with("-") || name.ends_with("-") { return "" }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') { return "" }
+    }
+    "$name.local"
 }
 
 /// Text for HTML, with every character that could end an element or attribute escaped.
@@ -451,37 +486,48 @@ priv fn close_raw(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-/// Listens on `ip` at the first free port of the page's few; returns the listener and port.
-priv fn listen_lan(ip: std.sys.Ipv4Addr) -> Option<(i32, u16)> needs { std.sys.Net } {
+/// Listens on every one of `ips` at the first of the page's few ports free on all of them;
+/// returns the listeners and port.
+priv fn listen_lan(ips: [std.sys.Ipv4Addr]) -> Option<(Vec<i32>, u16)> needs { std.sys.Net } {
     for i in 0..PHONE_PORTS {
         let port = PHONE_PORT + i
-        let got = try std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 16 })
-        match move got {
-            .Ok(fd) => {
-                let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
-                let raw = std.os.into_raw(move fd)
-                if ok { return .Some((raw, port)) }
-                close_raw(raw)
-            },
-            .Err(_) => {},
+        let fds: Vec<i32> = []
+        for ip in ips {
+            let got = try std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 16 })
+            match move got {
+                .Ok(fd) => {
+                    let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+                    let raw = std.os.into_raw(move fd)
+                    if ok { fds.push(raw) } else { close_raw(raw) }
+                },
+                .Err(_) => {},
+            }
         }
+        if fds.len() == ips.len() { return .Some((fds, port)) }
+        for fd in fds { close_raw(fd) }
     }
     .None
 }
 
+priv fn close_all(mut fds: Vec<i32>) needs { std.sys.Net } {
+    for fd in fds { close_raw(fd) }
+    fds = []
+}
+
 /// The phone page's thread: listens while the page is on, and answers one request at a time.
 /// A request that has not arrived whole after 2 seconds is dropped, so a stuck phone cannot
-/// hold the page up for long.
-pub fn web_server(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Net, std.sys.Clock } {
-    let listener: i32 = -1
+/// hold the page up for long. The link names the Mac by its Bonjour name, so it stays the
+/// same when the router gives the Mac a new address; with no name it falls back to the address.
+pub fn web_server(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let listeners: Vec<i32> = []
     let bound = ""
+    let port: u16 = 0
     let checked_ns: u64 = 0
     while !web_quitting(web) {
         let (on, token) = std.sync.Shared.with_mutex<Web, (bool, str)>(web, |mut w: Web| -> (bool, str) { (w.on && !w.token.is_empty(), w.token.clone()) })
         if !on {
-            if listener >= 0 {
-                close_raw(listener)
-                listener = -1
+            if !listeners.is_empty() {
+                close_all(mut listeners)
                 bound = ""
                 set_address(web, "", "")
             }
@@ -489,45 +535,60 @@ pub fn web_server(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Net
             continue
         }
         let now = std.sys.Clock.now()
-        if listener < 0 || now - checked_ns >= RECHECK_ADDRESS_NS {
+        if listeners.is_empty() || now - checked_ns >= RECHECK_ADDRESS_NS {
             checked_ns = now
             // The router can hand the Mac a new address, or the Mac can leave the network.
-            let ip = match try std.sys.Net.local_addrs() { .Ok(list) => pick_lan(list.view_of()), .Err(_) => Option<std.sys.Ipv4Addr>.None }
-            let text = match ip { .Some(a) => a.text(), .None => "" }
-            if text != bound {
-                close_raw(listener)
-                listener = -1
+            let gateway = default_gateway(run_ok("/sbin/route", ["-n", "get", "default"]) ?? "")
+            let ips = match try std.sys.Net.local_addrs() { .Ok(list) => lan_addrs(list.view_of(), gateway), .Err(_) => Vec<std.sys.Ipv4Addr>.new() }
+            let texts: Vec<str> = []
+            for ip in ips { texts.push(ip.text()) }
+            let key = std.text.join(texts, " ")
+            if key != bound {
+                close_all(mut listeners)
                 bound = ""
-                match ip {
-                    .None => set_address(web, "", "This Mac has no home network address (192.168.x, 172.16-31.x or 10.x), so the page is not reachable. Connect to Wi-Fi or Ethernet."),
-                    .Some(a) => match listen_lan(a) {
-                        .Some((fd, port)) => {
-                            listener = fd
-                            bound = text.clone()
-                            set_address(web, "http://$text:$port/$token", "")
+                if ips.is_empty() {
+                    set_address(web, "", "This Mac has no home network address (192.168.x, 172.16-31.x or 10.x), so the page is not reachable. Connect to Wi-Fi or Ethernet.")
+                } else {
+                    match listen_lan(ips.view_of()) {
+                        .Some((fds, p)) => {
+                            listeners = fds
+                            port = p
+                            bound = key.clone()
                         },
-                        .None => set_address(web, "", "Spoon could not listen on $text, ports $PHONE_PORT to ${PHONE_PORT + PHONE_PORTS - 1}: other programs have them."),
-                    },
+                        .None => set_address(web, "", "Spoon could not listen on ${texts[0]}, ports $PHONE_PORT to ${PHONE_PORT + PHONE_PORTS - 1}: other programs have them."),
+                    }
                 }
             }
+            if !listeners.is_empty() {
+                // Asked each round, since the person can rename the Mac in System Settings.
+                let host = local_host(run_ok("/usr/sbin/scutil", ["--get", "LocalHostName"]) ?? "")
+                let shown = if host.is_empty() { texts[0].clone() } else { host }
+                let note = if port == PHONE_PORT { "" } else { "Another program has port $PHONE_PORT, so this link uses $port and an older bookmark will not open." }
+                set_address(web, "http://$shown:$port/$token", note)
+            }
         }
-        if listener < 0 {
+        if listeners.is_empty() {
             std.sys.Clock.sleep(std.time.millis(500))
             continue
         }
-        let l = std.os.from_raw(listener)
-        let got = try std.sys.Net.accept_nonblocking(l)
-        let _ = std.os.into_raw(move l)
-        match move got {
-            .Ok(fd) => {
-                let raw = std.os.into_raw(move fd)
-                answer_phone(web, raw, token)
-                close_raw(raw)
-            },
-            .Err(_) => std.sys.Clock.sleep(std.time.millis(100)),
+        let answered = false
+        for listener in listeners {
+            let l = std.os.from_raw(listener)
+            let got = try std.sys.Net.accept_nonblocking(l)
+            let _ = std.os.into_raw(move l)
+            match move got {
+                .Ok(fd) => {
+                    let raw = std.os.into_raw(move fd)
+                    answer_phone(web, raw, token)
+                    close_raw(raw)
+                    answered = true
+                },
+                .Err(_) => {},
+            }
         }
+        if !answered { std.sys.Clock.sleep(std.time.millis(100)) }
     }
-    close_raw(listener)
+    close_all(mut listeners)
 }
 
 /// Reads one request's head and answers it.
@@ -628,17 +689,37 @@ test "only the secret path answers" {
     assert route("GET // HTTP/1.1\r\n\r\n", "") == .Missing
 }
 
-test "the page listens only on a private network address" {
+test "the page listens only on the home network's addresses" {
     let lo = std.sys.Ipv4Addr.parse("127.0.0.1")?
     let vpn = std.sys.Ipv4Addr.parse("100.101.4.2")?
     let ten = std.sys.Ipv4Addr.parse("10.8.0.3")?
     let home = std.sys.Ipv4Addr.parse("192.168.1.23")?
+    let wifi = std.sys.Ipv4Addr.parse("192.168.1.40")?
+    let vm = std.sys.Ipv4Addr.parse("192.168.64.1")?
     let not_private = std.sys.Ipv4Addr.parse("172.32.0.1")?
     let link = std.sys.Ipv4Addr.parse("169.254.10.1")?
-    assert pick_lan([lo, ten, home]) == .Some(home)
-    assert pick_lan([lo, vpn, ten]) == .Some(ten)
-    assert pick_lan([lo, vpn, not_private, link]) is .None
-    assert pick_lan([std.sys.Ipv4Addr.parse("172.20.1.9")?, ten]) == .Some(std.sys.Ipv4Addr.parse("172.20.1.9")?)
+    let none = Option<std.sys.Ipv4Addr>.None
+    assert lan_addrs([lo, ten, home], none) == [home]
+    assert lan_addrs([lo, vpn, ten], none) == [ten]
+    assert lan_addrs([lo, vpn, not_private, link], none) == []
+    assert lan_addrs([lo, vpn, not_private, link], .Some(std.sys.Ipv4Addr.parse("172.32.0.9")?)) == []
+    assert lan_addrs([std.sys.Ipv4Addr.parse("172.20.1.9")?, ten], none) == [std.sys.Ipv4Addr.parse("172.20.1.9")?]
+    // The router's network wins over a virtual machine's or another private one listed first,
+    // and Ethernet and Wi-Fi on it both answer.
+    let router = Option<std.sys.Ipv4Addr>.Some(std.sys.Ipv4Addr.parse("192.168.1.1")?)
+    assert lan_addrs([vm, ten, home, wifi, home], router) == [home, wifi]
+    assert lan_addrs([vm, ten], .Some(std.sys.Ipv4Addr.parse("10.8.0.1")?)) == [ten]
+    assert lan_addrs([vm, home], .Some(std.sys.Ipv4Addr.parse("10.1.1.1")?)) == [vm]
+    assert default_gateway("   route to: default\n    gateway: 192.168.1.1\n  interface: en0\n") == router
+    assert default_gateway("route: writing to routing socket: not in table\n") is .None
+}
+
+test "the link names the Mac by its Bonjour name" {
+    assert local_host("Chris-Mac-mini\n") == "Chris-Mac-mini.local"
+    assert local_host("") == ""
+    assert local_host("bad name") == ""
+    assert local_host("evil.example.com") == ""
+    assert local_host("-x") == ""
 }
 
 test "file names cannot add markup to the page" {

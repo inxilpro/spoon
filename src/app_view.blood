@@ -388,7 +388,7 @@ priv fn draw_phone(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     ui.kit.button(mut v, "copy", "Copy link", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: false }, .Dark, Msg.PhoneCopy)
                     ui.kit.button(mut v, "new", "New link", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: false }, .Dark, Msg.PhoneNewLink)
                 }
-                v.text("who", "Anyone on your network with this link can see progress and file names. New link stops the old one working. The phone must be on the same Wi-Fi as this Mac.", lk.muted)
+                v.text("who", "Bookmark it: the link stays the same until you press New link. Anyone on your network with it can see progress and file names, and New link stops the old one working. The phone must be on the same Wi-Fi as this Mac.", lk.muted)
             }
         }
     }

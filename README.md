@@ -52,10 +52,14 @@ drag Spoon to Applications. It is signed and notarized.
   follow along: each job's step, percent and time left, the file or disc it is on, whether
   Spoon is waiting for you (a blank disc, what to skip), stalls and errors, recent drives and
   discs, and how much space staging uses. It updates every few seconds and changes nothing.
-  It is off until you turn it on; then scan the QR code or open the address shown. The page
-  listens only on the Mac's home network address (192.168.x, 172.16-31.x or 10.x), never on
-  the internet, and its address carries a secret, since it shows drive and file names. New
-  link changes the secret. The setting is kept in `~/Spoon/phone-page.txt`.
+  It is off until you turn it on; then scan the QR code or open the address shown, and
+  bookmark it. The address names the Mac by its network name (such as
+  `http://Chris-Mac-mini.local:8642/…`), so it stays the same when you turn the page off and
+  on, restart or update Spoon, or the router gives the Mac a new address. The page listens
+  only on the Mac's home network addresses (192.168.x, 172.16-31.x or 10.x), never on the
+  internet, and its address carries a secret, since it shows drive and file names. New link
+  changes the secret, so old links stop working. The setting is kept in
+  `~/Spoon/phone-page.txt`.
 
 Each run's log is in `~/Spoon/spoon.log` (or `~/Spoon/Practice/spoon.log`). Quitting while
 Spoon copies resumes the copy next time; quitting while it burns ruins that disc, so the app
