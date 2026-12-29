@@ -391,76 +391,89 @@ priv fn retry_damaged(label: str, retry_dir: str, drive_id: i64, e: Entry, k: Kn
         return meter
     }
     try { std.sys.Fs.make_dir_all(retry_dir)? } catch { err => fail staging_error(retry_dir, err) }
-    let tmp = std.path.join(retry_dir, "$cid")
+    // Two drives can retry the same zero-filled content at once.
+    let path = e.rel.clone()
+    let fid = sql"SELECT id FROM files WHERE drive_id = $drive_id AND path = $path".scalar<i64>()?
+    let tmp = std.path.join(retry_dir, "$fid.tmp")
+    defer { let _ = try std.sys.Fs.remove(tmp) }
     let got: Option<(Digest, CopyMeter, str)> = try { .Some(copy_and_hash(label, e.src, tmp, e.size, m, e.rel)?) } catch {
         Stop { reason } => fail Stop { reason },
         std.sys.IoError { .. } => .None,
     }
     let .Some(g) = got else {
-        let _ = try std.sys.Fs.remove(tmp)
         say_err("\n$label: ${e.rel} still cannot be read; keeping the earlier copy")
         return meter
     }
-    if !g.2.is_empty() || g.0.len != e.size {
-        let _ = try std.sys.Fs.remove(tmp)
+    let after = (try Source.stat(e.src)).ok()
+    if !g.2.is_empty() || g.0.len != e.size || after.is_none() ||
+        (after is .Some(s) && (s.len != e.size || (!e.src.ends_with(FORK_PATH) && s.modified.ns != e.mtime_ns))) {
         say_err("\n$label: ${e.rel} still has parts that cannot be read; keeping the earlier copy")
         return g.1
     }
     let sha = g.0.sha256.clone()
     let b3 = g.0.blake3.clone()
-    // The content that holds the clean bytes from now on, and whether those bytes still need
-    // this copy: they do unless another content already has them staged or archived.
-    let to = cid
-    let keep = true
-    if sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()? is .Some(r) {
-        if r.id != cid {
-            if state != "queued" && state != "lost" {
-                let _ = try std.sys.Fs.remove(tmp)
-                say_err("\n$label: ${e.rel} read cleanly, but its earlier copy is already planned for a disc; it stays noted")
-                return g.1
-            }
-            to = r.id
-            let other = to
-            keep = sql"SELECT state FROM contents WHERE id = $other".scalar<str>()? == "lost"
-        }
-    }
-    let lost = sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? == "lost"
-    let disc_path = sql"SELECT disc_path FROM contents WHERE id = $cid".scalar<str>()?
-    let stage = k.stage_path.clone()
+    // Decide ownership under the write lock: a concurrent copy can have found either
+    // digest while we read. Never change the bytes of another file that really had zeros.
+    let stage = ""
+    let discard_old = false
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let done = try {
+    try {
         provide { sql.InTx(tx) } {
-            if to == cid {
-                let _ = sql"UPDATE contents SET sha256 = $sha, blake3 = $b3 WHERE id = $cid".exec()?
-            } else {
-                // Every name of the damaged copy points at the clean bytes, and it goes.
-                let _ = sql"UPDATE files SET content_id = $to WHERE content_id = $cid".exec()?
-                let _ = sql"DELETE FROM pieces WHERE content_id = $cid".exec()?
-                let _ = sql"DELETE FROM contents WHERE id = $cid".exec()?
+            let current = sql"SELECT count(*) FROM contents WHERE id = $cid AND state = $state AND stage_path = ${k.stage_path}".scalar<i64>()?
+            let shared = sha != k.sha256 && sql"SELECT EXISTS(SELECT 1 FROM files WHERE content_id = $cid AND id <> $fid)".scalar<i64>()? != 0
+            let existing = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
+            let planned = state == "packed" && sha != k.sha256 && (shared || existing.is_some())
+            if current == 0 || planned || (state == "packed" && sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state <> 'planned'".scalar<i64>()? > 0) {
+                fail Stop { reason: "$label: $path read cleanly, but its earlier copy changed or was planned for a disc; it stays noted" }
             }
-            // Bytes the archive had lost come back with this copy.
-            if lost { rescue_lost(to, stage, disc_path)? }
+            let disc_path = sql"SELECT disc_path FROM contents WHERE id = $cid".scalar<str>()?
+            stage = k.stage_path.clone()
+            if shared {
+                // Neither a drive label nor a normal staging folder can claim these names.
+                stage = std.path.join(retry_dir, "$fid.clean")
+                disc_path = disc_safe("Recovered~$fid/${e.store}")
+            }
+            let to = cid
+            if existing is .Some(r) {
+                to = r.id
+                if to != cid && sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? != "lost" { stage = "" }
+            } else if shared {
+                let n = k.size
+                to = sql"INSERT INTO contents(sha256, blake3, size, stage_path, disc_path, state) VALUES($sha, $b3, $n, $stage, $disc_path, 'queued') RETURNING id".returning_one<IdRow>()?.id
+            } else {
+                let _ = sql"UPDATE contents SET sha256 = $sha, blake3 = $b3, stage_checked = 0 WHERE id = $cid".exec()?
+            }
+            if to != cid {
+                let _ = sql"UPDATE files SET content_id = $to WHERE id = $fid".exec()?
+                if !shared {
+                    let _ = sql"DELETE FROM pieces WHERE content_id = $cid".exec()?
+                    let _ = sql"DELETE FROM contents WHERE id = $cid".exec()?
+                    discard_old = stage.is_empty()
+                }
+                let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id AND path = $path AND reason LIKE 'not archived:%'".exec()?
+            }
+            if sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? == "lost" { rescue_lost(to, stage, disc_path)? }
             clear_damage(drive_id, e.rel)?
         }
-    }
-    if done is .Err(err) {
-        let _ = try sql.Db.rollback(tx)
-        let _ = try std.sys.Fs.remove(tmp)
-        fail err
+    } catch {
+        Stop { reason } => {
+            sql.Db.rollback(tx)?
+            say_err(reason)
+            return g.1
+        },
+        err => {
+            let _ = try sql.Db.rollback(tx)
+            fail err
+        },
     }
     // A crash between the swap and the commit leaves a staged copy that no longer matches
     // the catalog, which the image check catches and mends from the drive.
-    let swapped = if keep {
-        try std.sys.Fs.rename(tmp, k.stage_path)
-    } else {
-        let _ = try std.sys.Fs.remove(tmp)
-        try std.sys.Fs.remove(k.stage_path)
-    }
-    if swapped is .Err(err) {
+    if !stage.is_empty() && (try std.sys.Fs.rename(tmp, stage)) is .Err(err) {
         sql.Db.rollback(tx)?
-        fail staging_error(k.stage_path, err)
+        fail staging_error(stage, err)
     }
     sql.Db.commit(tx)?
+    if discard_old { let _ = try std.sys.Fs.remove(k.stage_path) }
     say_err("\n$label: ${e.rel} read cleanly this time; the copy with holes is replaced")
     g.1
 }
@@ -1168,6 +1181,8 @@ test "a retry reads a damaged file again and keeps the clean copy" {
         migrate()?
         let h = Home { root: "/home" }
         sample_drive("/src")?
+        // Only the damaged file had these bytes on the first pass.
+        std.sys.Fs.remove("/src/Backup/a copy.jpg")?
         let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
         record_skip(d.id, "retry", .Failed, "read error", 1, 4)?
         assert ingest(h, "/src", d.label)?.failed == 1
@@ -1188,6 +1203,28 @@ test "a retry reads a damaged file again and keeps the clean copy" {
         assert sql"SELECT count(*) FROM contents WHERE sha256 = $gsha".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM contents WHERE sha256 = $hsha".scalar<i64>()? == 0
         assert std.sys.Fs.list("/home/staging/.retry")?.is_empty()
+    }
+}
+
+test "a clean retry leaves a different file with genuine zeros intact on disc" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory, Burner.Sim(SimFaults { fail_burn: [], corrupt: [], blocks: 50000000 }) } {
+        migrate()?
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/a", b"x\x00")?
+        std.sys.Fs.write("/src/b", b"x\x00")?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        record_skip(d.id, "retry", .Failed, "read error", 1, 4)?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        record_skip(d.id, "b", .Damaged, "partly unreadable", 1, 2)?
+        std.sys.Fs.write("/src/b", b"xy")?
+        std.sys.write_text("/src/retry", "back")?
+        assert ingest(h, "/src", d.label)?.failed == 0
+        let _ = burn_loop(h, BurnOptions { capacity: BD100_BYTES, finish: true, max_discs: 0 })?
+        for path in ["a", "b"] {
+            let stored = sql"SELECT p.disc_path FROM pieces p JOIN files f ON f.content_id = p.content_id WHERE f.path = $path AND p.verified = 1".scalar<str>()?
+            assert std.sys.Fs.read("/sim-drive/DISC-0001/$stored")? == std.sys.Fs.read("/src/$path")?
+        }
     }
 }
 

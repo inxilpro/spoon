@@ -321,7 +321,13 @@ priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, 
     if move cleanup is .Some(lock) {
         defer std.sys.Fs.Lock.release(move lock)
         if find_drive(label)? is .Some(d) && d.state == "backed_up" {
-            let _ = try std.sys.Fs.remove_tree(std.path.join(h.staging(), label))
+            // Repairing a damaged file can leave another drive as the sole user of
+            // the old bytes. Settlement will remove them when that disc verifies.
+            let dir = std.path.join(h.staging(), label)
+            let root = "$dir/"
+            if sql"SELECT count(*) FROM contents WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($root)) = $root AND state IN ('queued', 'packed')".scalar<i64>()? == 0 {
+                let _ = try std.sys.Fs.remove_tree(dir)
+            }
         }
     }
     let problems = match find_drive(label)? { .Some(d) => problem_count(d.id)?, .None => 0 }
