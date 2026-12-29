@@ -12,6 +12,7 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     if std.sys.Fs.exists(src)? { std.sys.Fs.remove_tree(src)? }
     std.sys.Fs.make_dir_all(src)?
     let pieces = pieces_of(d.id)?
+    ask_before_leaving_out(d, pieces)?
     let total: u64 = 0
     for p in pieces { total += p.length.to_u64() }
     let now = std.sys.Clock.now()
@@ -116,21 +117,39 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     .Some(bytes)
 }
 
+/// One or two staged files going missing is a stray deletion, and the disc burns without
+/// them. More than this many on one disc means staging itself is gone.
+priv const MISSING_FEW: u64 = 3
+
+/// Before a disc is laid out, counts the whole files on it that would be left off: their staged
+/// copy is gone and no mounted drive has the file to copy again. When that is more than a few,
+/// or every file on the disc, the staging folder was probably deleted or its disk is not
+/// connected, so the person decides: stop and put it back, or burn without those files.
+priv fn ask_before_leaving_out(d: DiscRow, pieces: [PieceRow]) needs { sql.Db, Operator, std.sys.Fs } fails { sql.Error, Stop } {
+    let gone: u64 = 0
+    let first = ""
+    for p in pieces {
+        // A split file with no staged copy stops the build by itself.
+        if p.parts > 1 || p.stage_path.is_empty() || (try std.sys.Fs.stat(p.stage_path)) is .Ok(_) { continue }
+        if !drive_copies(p.content_id)?.is_empty() { continue }
+        if gone == 0 { first = p.disc_path.clone() }
+        gone += 1
+    }
+    if gone == 0 || (gone <= MISSING_FEW && gone < pieces.len()) { return }
+    let which = if gone == pieces.len() { "All ${count(gone.to_i64(), "file")}" } else { "$gone of the ${pieces.len()} files" }
+    Operator.wait_for("$which planned for ${d.label} are missing from staging (the first is $first), and no connected drive has them. If the Spoon folder's staging folder was deleted, moved or is on a disk that is not connected, stop, put it back or connect the drives those files came from, and burn again. Continuing burns ${d.label} without them and lists them as not archived.")?
+}
+
 @derive(sql.Row)
 priv struct SourceRow {
     source: str,
     path: str,
 }
 
-/// A whole file whose staged copy no longer matches the catalog (as when Finder rewrites a
-/// `.DS_Store` in the staging folder) or is gone (as when antivirus software removes it).
-/// Copies it again from a mounted drive that still holds the same bytes; otherwise leaves it
-/// off the disc and records it like a file that could not be read, so the rest of the disc
-/// still burns. Returns whether the staged copy was mended.
-priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop } {
-    let cid = p.content_id
-    let size = p.content_size.to_u64()
-    for s in sql"SELECT dr.source AS source, f.path AS path FROM files f JOIN drives dr ON dr.id = f.drive_id WHERE f.content_id = $cid".query_as<SourceRow>()? {
+/// Where the files with these bytes are on drives mounted now.
+priv fn drive_copies(content_id: i64) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let out: Vec<str> = []
+    for s in sql"SELECT dr.source AS source, f.path AS path FROM files f JOIN drives dr ON dr.id = f.drive_id WHERE f.content_id = $content_id".query_as<SourceRow>()? {
         // A real file named NAME.rsrcfork is itself; otherwise that name is NAME's fork.
         let plain = std.path.join(s.source, s.path)
         let src = if std.sys.Fs.exists(plain) ?? false {
@@ -141,7 +160,19 @@ priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, s
         } else {
             std.path.join(s.source, s.path)
         }
-        if !(std.sys.Fs.exists(src) ?? false) { continue }
+        if std.sys.Fs.exists(src) ?? false { out.push(src) }
+    }
+    out
+}
+
+/// A whole file whose staged copy no longer matches the catalog (as when Finder rewrites a
+/// `.DS_Store` in the staging folder) or is gone (as when antivirus software removes it).
+/// Copies it again from a mounted drive that still holds the same bytes; otherwise leaves it
+/// off the disc and records it like a file that could not be read, so the rest of the disc
+/// still burns. Returns whether the staged copy was mended.
+priv fn mend_staged(d: DiscRow, p: PieceRow, why: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop } {
+    let size = p.content_size.to_u64()
+    for src in drive_copies(p.content_id)? {
         // The staged copy is wrong already, so copying over it loses nothing.
         let again = try {
             if std.sys.Fs.exists(p.stage_path)? { std.sys.Fs.remove(p.stage_path)? }

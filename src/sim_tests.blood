@@ -933,3 +933,73 @@ test "a drive renamed after the Spoon folder moved takes its staged files along"
         assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-009/Photos/b.jpg")? == "photo b!"
     }
 }
+
+/// A person who stops at every prompt.
+priv layer Refuses: Operator {
+    fn wait_for(prompt: str) fails { Stop } { fail Stop { reason: prompt.clone() } }
+    fn wait_space(message: str) fails { Stop } { fail Stop { reason: message.clone() } }
+    fn check_pause() fails { Stop } {}
+    fn notify(title: str, message: str) { let _ = title; let _ = message }
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } { tree }
+}
+
+priv fn five_photos(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/Photos")?
+    for i in 0..5 { std.sys.Fs.write("$root/Photos/p$i.jpg", std.bytes.of_str("photo number $i"))? }
+}
+
+test "a burn asks before leaving many missing staged files off a disc, and stopping loses nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        five_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // Most of the staging folder is deleted while the drive is unplugged.
+        for i in 0..4 { std.sys.Fs.remove("/home/staging/HDD-001/Photos/p$i.jpg")? }
+        std.sys.Fs.rename("/src", "/unplugged")?
+        let o = BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 }
+        let asked = provide { Refuses } {
+            try { let _ = burn_loop(h, o)?; "" } catch { Stop { reason } => reason, _ => ? }
+        }
+        assert asked.starts_with("4 of the 5 files planned for DISC-0001 are missing from staging (the first is HDD-001/Photos/p0.jpg)")
+        // Stopping left every file as it was: none is written off, and no disc was made.
+        assert sql"SELECT count(*) FROM contents WHERE state = 'lost'".scalar<i64>()? == 0
+        assert problem_count(1)? == 0
+        assert disc_states()? == "DISC-0001=planned"
+        assert !std.sys.Fs.exists("/sim-drive/DISC-0001")?
+        // With the drive connected again the files are copied again, and nobody is asked.
+        std.sys.Fs.rename("/unplugged", "/src")?
+        let r = provide { Refuses } { burn_loop(h, o)? }
+        assert r.verified == ["DISC-0001"]
+        assert totals()?.verified == 5
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/p3.jpg")? == "photo number 3"
+    }
+}
+
+test "continuing at that question burns the disc without the missing files, and a few missing files do not ask" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        five_photos("/src")?
+        five_photos("/src2")?
+        std.sys.Fs.write("/src2/Photos/p0.jpg", b"another photo")?
+        std.sys.Fs.write("/src2/Photos/p1.jpg", b"one more photo")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        for i in 0..4 { std.sys.Fs.remove("/home/staging/HDD-001/Photos/p$i.jpg")? }
+        std.sys.Fs.remove_tree("/src")?
+        let o = BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 }
+        // The automatic operator continues at every prompt.
+        let r = burn_loop(h, o)?
+        assert r.verified == ["DISC-0001"]
+        assert totals()?.verified == 1
+        assert sql"SELECT count(*) FROM contents WHERE state = 'lost'".scalar<i64>()? == 4
+        assert problem_count(1)? == 4
+        // One file missing of two is a stray deletion: the disc burns without asking.
+        let _ = ingest(h, "/src2", "HDD-002")?
+        std.sys.Fs.remove("/home/staging/HDD-002/Photos/p0.jpg")?
+        std.sys.Fs.remove_tree("/src2")?
+        let next = provide { Refuses } { burn_loop(h, o)? }
+        assert next.verified == ["DISC-0002"]
+        assert problem_count(2)? == 1
+    }
+}
