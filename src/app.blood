@@ -105,6 +105,8 @@ pub struct App {
     pub polls: u64 = 0
     /// The window was asked to close while a job runs.
     pub confirm_quit: bool = false
+    /// Only the drive and problem count shown in the current warning may be accepted.
+    pub confirm_omit: Option<Unread> = .None
     /// Practice mode changed: the window opens the other catalog.
     pub reopen: bool = false
     // Catalog: search, or browse one drive's folders.
@@ -203,7 +205,9 @@ pub enum Msg {
     Doctor,
     CheckDisc(str),
     Restore(str, str),
-    Accept(str),
+    AskOmit(Unread),
+    CancelOmit,
+    Accept(Unread),
     /// Put a disc that is not burned yet back in the queue.
     Requeue(str),
     /// The copy slot's prompt or pick step: go on, or stop the run; pause it; hide its result.
@@ -312,7 +316,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.print_state = ps
             a.print_note = pn
             let link = take_link()
-            if !link.is_empty() { a.open_link(link) }
+            if !link.is_empty() { a.confirm_omit = .None; a.open_link(link) }
             let fill = std.sync.Shared.with_mutex<Board, f64>(copies[0], |mut b: Board| -> f64 { b.fill_fraction })
             // Older files' types are all in: a type search may find more now.
             if a.fill >= 0.0 && fill < 0.0 && !a.query.trim().is_empty() { a.search() }
@@ -331,9 +335,10 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.sync_web(web)
         },
         .Volumes => a.scan_volumes(),
-        .Tab(t) => a.tab = t,
+        .Tab(t) => { a.confirm_omit = .None; a.tab = t },
         .Practice => {
             if a.busy() || a.burn.active { return }
+            a.confirm_omit = .None
             a.burn = BurnView { done: a.burn.done }
             std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.outcome = ""; b.failed = false })
             a.practice = !a.practice
@@ -491,7 +496,15 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.tab = 0
             a.start_other(copies, Job.Restore { drive, path, dest })
         },
-        .Accept(label) => a.start_other(copies, Job.Accept { label }),
+        .AskOmit(u) => {
+            if !a.busy() && a.ov.waiting.contains(u) { a.confirm_omit = .Some(move u) }
+        },
+        .CancelOmit => a.confirm_omit = .None,
+        .Accept(u) => {
+            let confirmed = a.confirm_omit is .Some(pending) && pending == u
+            a.confirm_omit = .None
+            if confirmed && a.ov.waiting.contains(u) { a.start_other(copies, Job.Accept { label: u.label.clone() }) }
+        },
         .Requeue(label) => a.start_other(copies, Job.Requeue { label }),
         .Continue(i) => if i < copies.len() { answer(copies[i], .Continue) },
         .StopRun(i) => if i < copies.len() { answer(copies[i], .Stop) },
@@ -593,6 +606,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         },
         .OpenDrive(id) => a.open_drive(id),
         .ShowUnread(id) => {
+            a.confirm_omit = .None
             a.tab = 1
             a.query = ""
             a.open_drive(id)
@@ -858,6 +872,7 @@ priv fn App.start_other(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Boar
 
 priv fn App.start(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>], slot: u64, move job: Job) needs { std.sys.Env } {
     if slot >= copies.len() || slot >= a.copies.len() || !a.copies[slot].running.is_empty() { return }
+    a.confirm_omit = .None
     let w = Work { job, home: home_for(a.practice), practice: a.practice, companion: companion_settings() }
     let c = CopyView { running: w.title(), keep_log: w.job is .Doctor, jobs_seen: a.copies[slot].jobs_seen, pick_rev: a.copies[slot].pick_rev }
     if w.job is .Ingest { source, .. } { c.source = source.clone() }

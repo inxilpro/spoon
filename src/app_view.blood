@@ -623,12 +623,26 @@ priv fn draw_log(a: CopyView, mut v: ui.View<Msg>, lk: Looks, n: u64) {
 priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
     for u in a.ov.waiting {
         v.col("unread-${u.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
-            v.text("t", "${u.label} has ${count(u.problems, "copy problem")}", lk.big)
-            v.text("b", "Keep the original. Archive ${u.source} again to retry the unreadable items.", lk.body)
+            let confirming = a.confirm_omit is .Some(pending) && pending == u
+            if confirming {
+                v.text("t", "Archive ${u.label} without ${count(u.problems, "unreadable item")}?", lk.big)
+                v.text("b", "Spoon will stop asking you to retry. Keep the original drive. To retry, cancel and archive ${u.source} again.", lk.body)
+            } else {
+                v.text("t", "${u.label} has ${count(u.problems, "copy problem")}", lk.big)
+                v.text("b", "Keep the original. Archive ${u.source} again to retry the unreadable items.", lk.body)
+            }
             v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 ui.kit.button(mut v, "show", "Review copy problems", secondary(false), .Dark, Msg.ShowUnread(u.id))
-                v.space()
-                ui.kit.button(mut v, "accept", "Archive ${u.label} without these items", secondary(busy), .Dark, Msg.Accept(u.label.clone()))
+                if confirming {
+                    ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.CancelOmit)
+                } else {
+                    v.space()
+                    ui.kit.button(mut v, "ask", "Archive ${u.label} without these items…", secondary(busy), .Dark, Msg.AskOmit(u.clone()))
+                }
+            }
+            // A separate row keeps a double-click on the first button from confirming.
+            if confirming {
+                ui.kit.button(mut v, "accept", "Leave out ${count(u.problems, "item")}", ui.kit.ButtonStyle { kind: .Danger, disabled: busy }, .Dark, Msg.Accept(u.clone()))
             }
         }
     }
