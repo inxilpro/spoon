@@ -304,7 +304,7 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
                     let next = if rep.failed != 0 || !unmounted.is_empty() { "" } else if companion_host(source) is .Some(_) {
                         " $label is unmounted. You can connect the next drive. Keep the original."
                     } else { " You can eject $label and connect the next drive. Keep the original." }
-                    "$copied.$left$unread$unmounted$next"
+                    "$copied.$left$unread$unmounted${already_archived(h, label)?}$next"
                 },
                 .Burn { finish } => burn_discs(h, finish, w.practice)?,
                 .CheckDisc { label } => check_existing(h, label)?,
@@ -323,7 +323,7 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
                         defer std.sys.Fs.Lock.release(move lock)
                         accept_failures(label)?
                     }
-                    "$label will be archived with $n copy problems. Keep the original."
+                    "$label will be archived with $n copy problems.${already_archived(h, label)?} Keep the original."
                 },
                 .Requeue { label } => {
                     let bytes = {
@@ -350,6 +350,12 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
         provide { WindowStdio(board, log_path) } { say_err(r.0) }
     }
     r
+}
+
+/// After a copy or an accepted drive: closes the drives with nothing left to burn (see
+/// `close_finished_drives`), and says so when `label` is one of them.
+priv fn already_archived(h: Home, label: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if close_finished_drives(h)?.contains(label) { " Every file Spoon copied from it is on verified discs already, so nothing waits to be burned." } else { "" }
 }
 
 /// Burns with the real drive, or with the fake burner in practice mode, and sums it up.
@@ -660,5 +666,58 @@ test "a progress redraw shows on the board while the step runs" {
         let parts = progress_parts(line)
         assert parts.label == "copy HDD-001"
         assert parts.fraction > 0.249 && parts.fraction < 0.251
+    }
+}
+
+test "a drive that brings only files already on verified discs is backed up when its copy ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FileMeta.None } {
+        let t = std.r#test.TempDir.with_prefix("spoon-clone")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let h = Home { root: std.path.join(root, "home") }
+        let drive = std.path.join(root, "drive")
+        std.sys.Fs.make_dir_all("$drive/Photos")?
+        std.sys.write_text("$drive/Photos/p.jpg", "photo")?
+        std.sys.Fs.make_dir_all(h.root)?
+        // The same photo came from an earlier drive and is on a verified disc.
+        provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            migrate()?
+            let first = begin_drive("HDD-001", "/gone", no_volume_id(), "")?
+            let _ = record_file(first.id, "p.jpg", 5, 0, plain_file(), hash_bytes(b"photo"), "", "HDD-001/p.jpg")?
+            let _ = sql"UPDATE contents SET state = 'verified', stage_path = NULL".exec()?
+            let _ = sql"UPDATE drives SET state = 'backed_up'".exec()?
+        }
+        let boards: Vec<std.sync.Shared<std.sync.Mutex<Board>>> = []
+        for _ in 0..COPY_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
+        let burner = std.sync.Shared.new_mutex<Board>(Board {})
+        let ledger = new_ledger()
+        std.sync.Shared.with_mutex<Board, ()>(boards[0], |mut b: Board| {
+            b.job = .Some(Work { job: .Ingest { source: drive.clone(), label: "HDD-002", choose: false }, home: h.clone(), practice: false })
+        })
+        provide { Keychain.File(std.path.join(root, "keys")) } {
+            scope {
+                let w = fork { copy_workers(boards.view_of(), burner, ledger) }
+                let waited: u64 = 0
+                while waited < 200 {
+                    if std.sync.Shared.with_mutex<Board, bool>(boards[0], |mut b: Board| -> bool { b.jobs_done == 1 }) { break }
+                    let _ = try std.tasks.sleep(std.time.millis(100))
+                    waited += 1
+                }
+                for board in boards { std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.quit = true }) }
+                std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.quit = true })
+                w.join_ok()
+            }
+        }
+        let (outcome, failed) = std.sync.Shared.with_mutex<Board, (str, bool)>(boards[0], |mut b: Board| -> (str, bool) { (b.outcome.clone(), b.failed) })
+        for board in move boards { std.sync.Shared.release_mutex(move board) }
+        std.sync.Shared.release_mutex(move burner)
+        release_ledger(move ledger)
+        assert !failed
+        assert outcome.starts_with("HDD-002: 1 file copied (5 B), 1 duplicate.")
+        // Nothing of it waits for a disc, and no burn would come to say so.
+        assert outcome.contains("on verified discs already")
+        let state = provide { sql.sqlite.Open(h.catalog(), .{}) } { find_drive("HDD-002")?.get()?.state.clone() }
+        assert state == "backed_up"
+        assert !std.sys.Fs.exists(std.path.join(h.staging(), "HDD-002"))?
     }
 }

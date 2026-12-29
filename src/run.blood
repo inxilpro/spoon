@@ -343,6 +343,16 @@ priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, 
     report.drives_done.push(label.clone())
 }
 
+/// Closes the drives whose copied files are all on verified discs with no burn to come, as
+/// when a drive brought only files that are archived already, and deletes what is left of
+/// their staging folders. A burn does the same as it starts and ends; a copy that queued
+/// nothing is followed by no burn. Returns their labels.
+pub fn close_finished_drives(h: Home) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let report = BurnReport { verified: [], coasters: [], drives_done: [] }
+    for label in close_done_drives()? { drive_done(h, label, mut report)? }
+    report.drives_done
+}
+
 /// Room for the gzipped catalog copy each disc carries (see `catalog_room`).
 priv fn catalog_reserve(h: Home) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let raw = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
