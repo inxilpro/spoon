@@ -18,6 +18,18 @@ pub struct Overview {
     pub unread: Vec<DriveUnread> = []
     /// How many items the person left out of each drive, for drives with any.
     pub picked: Vec<DriveUnread> = []
+    /// The drives whose copy finished most recently, newest first.
+    pub recent: Vec<RecentDrive> = []
+}
+
+/// A drive whose copy finished: when it finished copying, or when its last disc was verified.
+@derive(sql.Row, Eq, Show)
+pub struct RecentDrive {
+    pub label: str,
+    pub state: str,
+    pub files: i64,
+    pub bytes: i64,
+    pub at: str,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -111,7 +123,13 @@ GROUP BY d.id ORDER BY d.label
 """.query_as<Unread>()?
     let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable', 'damaged') GROUP BY drive_id".query_as<DriveUnread>()?
     let picked = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind = 'picked' GROUP BY drive_id".query_as<DriveUnread>()?
-    Overview { totals: totals()?, drives, discs, pending, pending_state, waiting, unread, picked }
+    let recent = sql"""
+SELECT d.label AS label, d.state AS state, d.files AS files, d.bytes AS bytes,
+  COALESCE(d.done_at, (SELECT max(e.at) FROM events e WHERE e.kind = 'drive'
+    AND (e.detail = 'staged drive ' || d.id OR e.detail LIKE 'staged ' || d.label || ' accepting %')), d.added_at) AS at
+FROM drives d WHERE d.state IN ('staged', 'burning', 'backed_up') ORDER BY at DESC LIMIT 6
+""".query_as<RecentDrive>()?
+    Overview { totals: totals()?, drives, discs, pending, pending_state, waiting, unread, picked, recent }
 }
 
 /// The paths under `prefix` sort between these two strings.

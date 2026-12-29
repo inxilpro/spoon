@@ -136,7 +136,7 @@ priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
 /// Progress.render separates fields with two spaces. A stall notice wins over the time left,
 /// which it makes stale; without either, how long the step has taken. `frozen` is how long
 /// the whole line has stood still (see `frozen_ns`), which is a stall the line cannot report.
-priv fn step_timing(detail: str, elapsed: str, frozen: u64) -> str {
+pub fn step_timing(detail: str, elapsed: str, frozen: u64) -> str {
     if frozen > 0 { return "(no progress for ${fmt_duration(frozen)})" }
     let timing = elapsed.clone()
     for field in detail.split("  ") {
@@ -281,7 +281,61 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     draw_companion(a, mut v, lk)
     draw_queue(a, mut v, lk, a.burn.active || (busy && !a.running.starts_with("Copying")))
     draw_discs(a, mut v, lk)
+    draw_phone(a, mut v, lk)
     draw_labels(a, mut v, lk)
+}
+
+/// The phone page: on or off, and while on its address and a QR code of it.
+priv fn draw_phone(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    v.col("phone", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("h", "Phone progress page", lk.heading)
+            v.space()
+            ui.kit.switch_compact(mut v, "on", "Let phones see progress", a.web_on, Msg.PhonePage, .Dark)
+        }
+        if !a.web_on {
+            v.text("off", "Check on Spoon from a phone on the same home network. The page only shows progress; nothing on it changes anything. Its address holds a secret, since it shows drive and file names.", lk.muted)
+            return
+        }
+        if !a.web_note.is_empty() { v.text("note", a.web_note, lk.skip) }
+        if a.web_url.is_empty() {
+            if a.web_note.is_empty() { v.text("wait", "Starting…", lk.muted) }
+            return
+        }
+        v.row("link", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            if a.web_qr_n > 0 {
+                let n = a.web_qr_n
+                // A light square with four modules of margin, as phone cameras expect, drawn
+                // as boxes a whole number of points wide so no seams show between modules.
+                let unit = std.num.max(148 / (n + 8), 2).to_f32()
+                let white = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), pad: ui.Insets.all(unit * 4.0) })
+                let dark = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+                v.col("qr", ui.Box { w: .Fixed(unit * (n + 8).to_f32()), gap: 0.0, style: white }) { mut v =>
+                    for r in 0..n {
+                        v.row("r$r", ui.Box { w: .Fixed(unit * n.to_f32()), h: .Fixed(unit), gap: 0.0 }) { mut v =>
+                            let col: u64 = 0
+                            while col < n {
+                                let start = col
+                                let on = a.web_qr[r * n + col] != 0
+                                while col < n && (a.web_qr[r * n + col] != 0) == on { col += 1 }
+                                let w = ui.Box { w: .Fixed(unit * (col - start).to_f32()), h: .Fixed(unit), style: if on { dark } else { ui.StyleId.none() } }
+                                v.rect("c$start", w)
+                            }
+                        }
+                    }
+                }
+            }
+            v.col("text", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("scan", "Scan with your phone's camera, or open:", lk.body)
+                v.text("url", a.web_url, lk.mono)
+                v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+                    ui.kit.button(mut v, "copy", "Copy link", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: false }, .Dark, Msg.PhoneCopy)
+                    ui.kit.button(mut v, "new", "New link", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: false }, .Dark, Msg.PhoneNewLink)
+                }
+                v.text("who", "Anyone on your network with this link can see progress and file names. New link stops the old one working. The phone must be on the same Wi-Fi as this Mac.", lk.muted)
+            }
+        }
+    }
 }
 
 /// `part` as a whole percentage of `whole`, never 0% or 100% unless it is.
@@ -944,7 +998,7 @@ pub fn short_time(at: str) -> str {
     s.replace("T", " ")
 }
 
-priv fn drive_state_text(state: str) -> str {
+pub fn drive_state_text(state: str) -> str {
     match state {
         "ingesting" => "partly copied",
         "staged" => "copied, waiting for discs",

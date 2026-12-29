@@ -19,6 +19,9 @@ pub extern service Native {
     pub fn restore_folder(mut out: [u8]) -> i32 = "spoon_restore_folder"
     /// Puts text on the clipboard; 1 when it did.
     pub fn copy_text(text: [u8]) -> i32 = "spoon_copy_text"
+    /// The QR code of `text`, one byte per module (1 dark), row by row; returns the modules on
+    /// a side, or 0 when it could not make one.
+    pub fn qr_modules(text: [u8], mut out: [u8]) -> i32 = "spoon_qr_modules"
 }
 
 pub struct BurnView {
@@ -116,6 +119,14 @@ pub struct App {
     /// The Linux companion, as its poller last saw it, and the host being typed to set one up.
     pub companion: CompanionView = CompanionView {}
     pub companion_input: str = ""
+    /// The phone page (see `Web`): on or off, its address or why it has none, and the QR
+    /// code of that address (`web_qr_n` modules a side) once made.
+    pub web_on: bool = false
+    pub web_url: str = ""
+    pub web_note: str = ""
+    pub web_qr: Vec<u8> = []
+    pub web_qr_n: u64 = 0
+    pub web_qr_for: str = ""
 }
 
 /// A volume mounted under /Volumes, and what the catalog knows about it.
@@ -207,6 +218,10 @@ pub enum Msg {
     SearchDisc(str),
     /// Typing paused: search, unless the text changed again since edit `rev`.
     SearchNow(u64),
+    /// Turn the phone page on or off, copy its address, or give it a new secret.
+    PhonePage,
+    PhoneCopy,
+    PhoneNewLink,
 }
 
 /// One change in the advanced search.
@@ -237,7 +252,7 @@ pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.every("volumes", std.time.seconds(3), .Volumes)
 }
 
-pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     match move m {
         .Poll => {
             let line = a.line.clone()
@@ -299,6 +314,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
                 }
                 if !a.query.trim().is_empty() { a.search() }
             }
+            a.sync_web(web)
         },
         .Volumes => a.scan_volumes(),
         .Tab(t) => a.tab = t,
@@ -564,6 +580,30 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
                 b.pick.refresh(f, rows)
             })
         },
+        .PhonePage => {
+            let on = !a.web_on
+            let fresh = new_token()
+            let token = std.sync.Shared.with_mutex<Web, str>(web, |mut w: Web| -> str {
+                if w.token.is_empty() { w.token = fresh.clone() }
+                w.on = on && !w.token.is_empty()
+                w.token.clone()
+            })
+            a.web_on = on && !token.is_empty()
+            if !save_web(a.web_on, token) { a.problem = "Cannot save the phone page's setting in ${phone_settings_path()}." }
+            a.sync_web(web)
+        },
+        .PhoneCopy => { if !a.web_url.is_empty() { let _ = Native.copy_text(std.bytes.of_str(a.web_url).view_of()) } },
+        .PhoneNewLink => {
+            let fresh = new_token()
+            if fresh.is_empty() { return }
+            // The server listens again at the next look, under the new secret.
+            std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
+                w.token = fresh.clone()
+                w.url = ""
+            })
+            if !save_web(a.web_on, fresh) { a.problem = "Cannot save the phone page's setting in ${phone_settings_path()}." }
+            a.web_url = ""
+        },
         .PickClear => {
             let f = a.pick_folder
             let rows: Vec<u64> = []
@@ -574,6 +614,35 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
             })
         },
     }
+}
+
+/// Hands the phone page what the window shows, and takes its address and the QR code for it.
+priv fn App.sync_web(mut a: App, web: std.sync.Shared<std.sync.Mutex<Web>>) needs { Native, std.sys.Env } {
+    let root = home_for(a.practice).root
+    let view = if a.web_on { phone_view(a) } else { PhoneView {} }
+    let (on, url, note) = std.sync.Shared.with_mutex<Web, (bool, str, str)>(web, |mut w: Web| -> (bool, str, str) {
+        if w.on {
+            w.view = view.clone()
+            if w.space.root != root { w.space = PhoneSpace { root: root.clone() } }
+        }
+        (w.on, w.url.clone(), w.note.clone())
+    })
+    a.web_on = on
+    a.web_url = url
+    a.web_note = note
+    if a.web_url == a.web_qr_for { return }
+    a.web_qr_for = a.web_url.clone()
+    a.web_qr = []
+    a.web_qr_n = 0
+    if a.web_url.is_empty() { return }
+    let cells = std.bytes.Bytes.zeroed(32768)
+    let n = Native.qr_modules(std.bytes.of_str(a.web_url).view_of(), mut cells.slice_mut(0, 32768))
+    if n <= 0 { return }
+    let side = n.to_u64()
+    let out: Vec<u8> = []
+    for i in 0..side * side { out.push(cells.view_of()[i]) }
+    a.web_qr = out
+    a.web_qr_n = side
 }
 
 /// The first `depth` folders of `prefix` (which ends with `/`).
@@ -803,7 +872,7 @@ priv fn App.search(mut a: App) needs { sql.Db } {
 
 /// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
 /// (true). The window keeps one connection open: opening one checks the whole file.
-pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     app.limited = std.sys.Fs.exists(h.limit_file()) ?? false
     let problem = ""
     let r1 = try {
@@ -812,7 +881,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
             prepare_catalog()?
             let here = h.clone()
             std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.fill_home = .Some(here) })
-            turns(mut app, mut r, board, burner)
+            turns(mut app, mut r, board, burner, web)
         }
     } catch {
         std.sys.IoError { kind, path } => { problem = "Cannot open the catalog: ${kind.message()}: $path"; false },
@@ -824,19 +893,19 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
     let r2 = try {
         provide { sql.sqlite.Memory } {
             prepare_catalog()?
-            turns(mut app, mut r, board, burner)
+            turns(mut app, mut r, board, burner, web)
         }
     } catch { _ => false }
     r2
 }
 
-priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, board: std.sync.Shared<std.sync.Mutex<Board>>, burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let keep = app.problem.clone()
     app.label_mm = load_label_length()
     app.reload()
     if !keep.is_empty() { app.problem = keep }
     app.scan_volumes()
-    while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, board, burner) }) {
+    while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, board, burner, web) }) {
         if app.reopen {
             app.reopen = false
             return true

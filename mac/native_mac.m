@@ -1,5 +1,5 @@
 // macOS services Blood's pkg/ui does not offer: Spoon's own menu items, Sparkle, the label
-// printer, the Keychain item holding the companion's SSH key, and copying text.
+// printer, the Keychain item holding the companion's SSH key, copying text, and QR codes.
 //
 // Sparkle is loaded at runtime from Contents/Frameworks/Sparkle.framework instead of being
 // linked, so a bare `blood build` binary (no bundle, no framework) still runs; it just has no
@@ -7,6 +7,7 @@
 // SUPublicEDKey. The same pattern as inxilpro/napkin.
 
 #import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
 #import <Security/Security.h>
 #import <objc/message.h>
 #include <stdatomic.h>
@@ -109,6 +110,35 @@ int32_t spoon_copy_text(const uint8_t *text, size_t len) {
     };
     if ([NSThread isMainThread]) copy(); else dispatch_sync(dispatch_get_main_queue(), copy);
     return ok ? 1 : 0;
+}
+
+/// The QR code of `text` as modules: writes one byte per module (1 dark, 0 light), row by row
+/// from the top, and returns how many modules a side has, or 0 when it does not fit in `cap`.
+int32_t spoon_qr_modules(const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        CIFilter *qr = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+        if (qr == nil || len == 0) return 0;
+        [qr setValue:[NSData dataWithBytes:text length:len] forKey:@"inputMessage"];
+        [qr setValue:@"M" forKey:@"inputCorrectionLevel"];
+        CIImage *code = qr.outputImage;
+        CIContext *ci = [CIContext contextWithOptions:@{ kCIContextUseSoftwareRenderer: @YES }];
+        CGImageRef img = code ? [ci createCGImage:code fromRect:code.extent] : NULL;
+        if (img == NULL) return 0;
+        size_t n = CGImageGetWidth(img);
+        if (n == 0 || n * n > cap || CGImageGetHeight(img) != n) { CGImageRelease(img); return 0; }
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(NULL, n, n, 8, n, gray, (CGBitmapInfo)kCGImageAlphaNone);
+        CGColorSpaceRelease(gray);
+        if (ctx == NULL) { CGImageRelease(img); return 0; }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, n, n), img);
+        CGImageRelease(img);
+        // A bitmap context's first row in memory is the image's top row.
+        const uint8_t *px = CGBitmapContextGetData(ctx);
+        for (size_t i = 0; i < n * n; i++) out[i] = px[i] < 128 ? 1 : 0;
+        CGContextRelease(ctx);
+        return (int32_t)n;
+    }
 }
 
 // ---- spoon:// links -----------------------------------------------------------------------
@@ -278,7 +308,6 @@ int32_t spoon_updater_start(void) {
 // up the window or a copy or burn, and the window polls spoon_label_status for how it went.
 
 #import <CoreBluetooth/CoreBluetooth.h>
-#import <CoreImage/CoreImage.h>
 
 enum { LABEL_IDLE = 0, LABEL_WORKING = 1, LABEL_PRINTED = 2, LABEL_FAILED = 3 };
 

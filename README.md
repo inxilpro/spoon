@@ -39,6 +39,14 @@ drag Spoon to Applications. It is signed and notarized.
   the location you choose. Insert the requested discs as prompted.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
   builds and checks real disc images but never writes a disc. Try a whole drive there first.
+- **Phone progress page**, at the bottom of Archive, lets a phone on the same home network
+  follow along: each job's step, percent and time left, the file or disc it is on, whether
+  Spoon is waiting for you (a blank disc, what to skip), stalls and errors, recent drives and
+  discs, and how much space staging uses. It updates every few seconds and changes nothing.
+  It is off until you turn it on; then scan the QR code or open the address shown. The page
+  listens only on the Mac's home network address (192.168.x, 172.16-31.x or 10.x), never on
+  the internet, and its address carries a secret, since it shows drive and file names. New
+  link changes the secret. The setting is kept in `~/Spoon/phone-page.txt`.
 
 Each run's log is in `~/Spoon/spoon.log` (or `~/Spoon/Practice/spoon.log`). Quitting while
 Spoon copies resumes the copy next time; quitting while it burns ruins that disc, so the app

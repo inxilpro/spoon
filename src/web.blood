@@ -1,0 +1,710 @@
+namespace spoon
+
+/// The phone page: a read-only web page of what Spoon is doing, for a phone on the same home
+/// network. It is off until the person turns it on in the window. It listens only on the
+/// Mac's private network address (192.168.x, 172.16-31.x or 10.x) and answers only at a path
+/// holding a random secret, since the page shows drive labels and file names.
+///
+/// The window owns what the page shows: each poll it writes a `PhoneView` built from what it
+/// shows itself. `web_server` only renders the latest one, and `web_measure` adds how much
+/// space Spoon's folders take. Nothing on the page changes anything.
+pub struct Web {
+    pub on: bool = false
+    /// The secret in the page's path, as 32 hex digits; empty until the page is first turned on.
+    pub token: str = ""
+    /// The page's address while it listens, else empty and `note` says why.
+    pub url: str = ""
+    pub note: str = ""
+    pub view: PhoneView = PhoneView {}
+    pub space: PhoneSpace = PhoneSpace {}
+    pub quit: bool = false
+}
+
+/// How much space Spoon's folders take, from `du`, and the space left on the Mac, from `df`.
+@derive(Eq, Show)
+pub struct PhoneSpace {
+    pub root: str = ""
+    pub staging: u64 = 0
+    pub images: u64 = 0
+    pub free: u64 = 0
+    /// When it was measured, by `std.sys.Clock`; 0 until it has been.
+    pub at_ns: u64 = 0
+}
+
+/// One worker as the page shows it: the copy (archiving and other jobs) or the burner.
+@derive(Eq, Show)
+pub struct PhoneJob {
+    pub active: bool = false
+    pub title: str = ""
+    pub phase: str = ""
+    /// The progress line's label, such as `copy HDD-004` or `burn DISC-0007`.
+    pub step: str = ""
+    /// From 0 to 1, or below 0 when the step does not say.
+    pub fraction: f32 = -1.0
+    /// The time left, else how long the step has taken.
+    pub timing: str = ""
+    /// Sizes, rate and file counts, and the file being copied.
+    pub stats: str = ""
+    pub current: str = ""
+    /// What the job waits for the person to do, or empty.
+    pub waiting: str = ""
+    /// Why the job is waiting without needing the person, such as for storage space.
+    pub note: str = ""
+    pub stall: str = ""
+    /// How the last job ended, while none runs.
+    pub outcome: str = ""
+    pub failed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PhoneRow {
+    pub label: str,
+    pub state: str,
+    pub size: str,
+    /// An ISO time, such as `2026-12-28T03:14:07.98Z`.
+    pub at: str,
+    pub bad: bool = false,
+}
+
+/// Everything the phone page shows except storage space.
+@derive(Eq, Show)
+pub struct PhoneView {
+    /// False until the window first writes one.
+    pub ready: bool = false
+    pub practice: bool = false
+    /// One entry per copy worker (one today), then the burner.
+    pub copies: Vec<PhoneJob> = []
+    pub burn: PhoneJob = PhoneJob {}
+    /// Why the catalog could not be read, and drives waiting on the person's decision.
+    pub problem: str = ""
+    pub attention: Vec<str> = []
+    pub queued: str = ""
+    pub limited: bool = false
+    pub drives: Vec<PhoneRow> = []
+    pub discs: Vec<PhoneRow> = []
+}
+
+/// The page's first port; when another program has it, the next few.
+pub const PHONE_PORT: u16 = 8642
+const PHONE_PORTS: u16 = 8
+/// How often the page measures Spoon's folders; `du` walks every staged file.
+const MEASURE_EVERY_NS: u64 = 60_000_000_000
+const RECHECK_ADDRESS_NS: u64 = 30_000_000_000
+const ROWS_SHOWN: u64 = 5
+
+/// The page's settings, kept beside the real catalog (practice mode shares them): `on` or
+/// `off`, then the secret, so a bookmarked page keeps working after a restart.
+pub fn phone_settings_path() -> str needs { std.sys.Env } {
+    std.path.join(home_from_env().root, "phone-page.txt")
+}
+
+pub fn load_web() -> Web needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(phone_settings_path()) ?? ""
+    let lines = text.lines()
+    let on = lines.len() > 0 && lines[0].trim() == "on"
+    let token = if lines.len() > 1 && valid_token(lines[1].trim()) { lines[1].trim().clone() } else { "" }
+    Web { on: on && !token.is_empty(), token }
+}
+
+pub fn save_web(on: bool, token: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = phone_settings_path()
+    let r: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path))?
+        std.sys.write_text(path, "${if on { "on" } else { "off" }}\n$token\n")?
+    }
+    r is .Some(_)
+}
+
+/// A new secret: 16 random bytes as hex.
+pub fn new_token() -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(16) {
+        .Ok(b) => std.text.to_hex(b),
+        .Err(_) => "",
+    }
+}
+
+priv fn valid_token(t: str) -> bool {
+    if t.len() != 32 { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Whether two secrets match, taking the same time wherever they differ.
+pub fn same_secret(given: str, token: str) -> bool {
+    if token.is_empty() || given.len() != token.len() { return false }
+    let diff: u32 = 0
+    for i in 0..token.len() { diff = diff | (given.byte(i) ^ token.byte(i)).to_u32() }
+    diff == 0
+}
+
+/// What a request asks for.
+@derive(Copy, Eq, Show)
+pub enum Want { Page, Live, Missing }
+
+/// The request's path holds the secret: `/SECRET` is the page and `/SECRET/live` what it
+/// reloads. Every other request, including a wrong secret, is the same 404.
+pub fn route(head: str, token: str) -> Want {
+    let first = head.lines()
+    if first.is_empty() { return .Missing }
+    let parts = first[0].split(" ")
+    if parts.len() < 3 || parts[0] != "GET" { return .Missing }
+    let target = parts[1]
+    let q = target.find("?") ?? target.len()
+    let path: str = target[..q]
+    if !path.starts_with("/") { return .Missing }
+    let rest: str = path[1..]
+    let slash = rest.find("/") ?? rest.len()
+    let secret: str = rest[..slash]
+    let tail: str = rest[slash..]
+    if !same_secret(secret, token) { return .Missing }
+    if tail == "" || tail == "/" { .Page } else if tail == "/live" { .Live } else { .Missing }
+}
+
+/// The address to listen on: the Mac's private network address, preferring a home router's
+/// 192.168.x, then 172.16-31.x, then 10.x. Other addresses (the loopback, link-local, a VPN's
+/// shared range) never reach the page.
+pub fn pick_lan(addrs: [std.sys.Ipv4Addr]) -> Option<std.sys.Ipv4Addr> {
+    for rank in 0..3 {
+        for a in addrs {
+            let o = a.octets()
+            let fits = match rank {
+                0 => o[0] == 192 && o[1] == 168,
+                1 => o[0] == 172 && o[1] >= 16 && o[1] <= 31,
+                _ => o[0] == 10,
+            }
+            if fits { return .Some(a) }
+        }
+    }
+    .None
+}
+
+/// Text for HTML, with every character that could end an element or attribute escaped.
+pub fn html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// Splits a progress line's detail into its numbers and the file it is on. Fields are
+/// separated by two spaces (see `Progress.render`); the time left and stall notice are shown
+/// apart, and the file is the last field when it is none of the others.
+pub fn split_detail(detail: str) -> (str, str) {
+    let fields: Vec<str> = []
+    for f in detail.split("  ") {
+        let t = f.trim()
+        if !t.is_empty() { fields.push(t.clone()) }
+    }
+    let stats: Vec<str> = []
+    let current = ""
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.starts_with("~") && f.ends_with(" left") { continue }
+        if f.starts_with("(no progress for ") { continue }
+        let number = f.ends_with("/s") || f.ends_with(" files") || (f.contains(" / ") && f.ends_with("B")) || f.ends_with(" B") || f.ends_with(" KB") || f.ends_with(" MB") || f.ends_with(" GB")
+        if !number && i == fields.len() - 1 { current = f.clone() } else { stats.push(f.clone()) }
+    }
+    (std.text.join(stats, " · "), current)
+}
+
+/// The page's view of the window: what it shows on the Archive tab, as plain text.
+pub fn phone_view(a: App) -> PhoneView {
+    let copy = PhoneJob { active: !a.running.is_empty(), title: a.running.clone(), outcome: a.outcome.clone(), failed: a.failed }
+    if copy.active {
+        let p = progress_parts(a.line)
+        let elapsed = if a.step_ns != 0 && a.now_ns > a.step_ns { "${fmt_duration(a.now_ns - a.step_ns)} on this step" } else { "" }
+        let timing = step_timing(p.detail, elapsed, frozen_ns(a.line, a.line_ns, a.now_ns))
+        let (stats, current) = split_detail(p.detail)
+        copy.phase = if a.phase >= 0 { phase_name(a.phase) } else { "" }
+        copy.step = if p.fraction >= 0.0 { p.label.clone() } else { a.line.clone() }
+        copy.fraction = p.fraction
+        copy.stats = stats
+        copy.current = current
+        if timing.starts_with("(no progress") { copy.stall = "No progress for ${timing["(no progress for ".len()..timing.len() - 1]}." } else { copy.timing = timing }
+        copy.waiting = if a.picking { "The drive is scanned. Choose what to skip on the Mac, then start copying." } else { a.prompt.clone() }
+        copy.note = a.space_note.clone()
+        copy.outcome = ""
+        hold(mut copy)
+    }
+    let burn = PhoneJob { active: a.burn.active, title: "Burner", outcome: a.burn.outcome.clone(), failed: a.burn.failed }
+    if burn.active {
+        let p = progress_parts(a.burn.line)
+        let ph = phase_of(p.label, a.burn.prompt)
+        let timing = step_timing(p.detail, "", 0)
+        let (stats, current) = split_detail(p.detail)
+        burn.phase = if ph >= 0 { phase_name(ph) } else { "" }
+        burn.step = if a.burn.line.is_empty() { "Preparing discs" } else if p.fraction >= 0.0 { p.label.clone() } else { a.burn.line.clone() }
+        burn.fraction = p.fraction
+        burn.stats = stats
+        burn.current = current
+        let stall = frozen_ns(a.burn.line, a.burn_ns, a.now_ns)
+        if stall > 0 { burn.stall = "No burner progress for ${fmt_duration(stall)}." } else if timing.starts_with("(no progress") { burn.stall = "No progress for ${timing["(no progress for ".len()..timing.len() - 1]}." } else { burn.timing = timing }
+        burn.waiting = a.burn.prompt.clone()
+        burn.outcome = ""
+        hold(mut burn)
+    }
+    let attention: Vec<str> = []
+    for u in a.ov.waiting {
+        attention.push("${u.label}: ${count(u.problems, "item")} could not be read. Retry it, or archive it without them, on the Mac.")
+    }
+    let tt = a.ov.totals
+    let queued = if !a.ov.pending.is_empty() && !a.burn.active {
+        "${a.ov.pending} is waiting to be burned."
+    } else if tt.queued_bytes > 0 {
+        "${count(tt.queued, "file")} (${fmt_bytes(tt.queued_bytes.to_u64())}) waiting for a disc."
+    } else { "Nothing is waiting for a disc." }
+    let drives: Vec<PhoneRow> = []
+    for d in a.ov.recent {
+        if drives.len() >= ROWS_SHOWN { break }
+        drives.push(PhoneRow { label: d.label.clone(), state: drive_state_text(d.state), size: "${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())}", at: d.at.clone() })
+    }
+    let discs: Vec<PhoneRow> = []
+    for d in a.ov.discs {
+        if discs.len() >= ROWS_SHOWN { break }
+        let state = if d.state == "coaster" { "set aside" } else if d.state == "verified" && d.recheck.starts_with("Check failed") { "verified, then a check failed" } else { d.state.clone() }
+        discs.push(PhoneRow { label: d.label.clone(), state, size: fmt_bytes(d.used.to_u64()), at: d.at.clone(), bad: d.state == "coaster" || d.recheck.starts_with("Check failed") })
+    }
+    PhoneView { ready: true, practice: a.practice, copies: [copy], burn, problem: a.problem.clone(), attention, queued, limited: a.limited, drives, discs }
+}
+
+/// A job waiting for the person or for space shows that, as the window does: its last
+/// progress line is from before the wait, and standing still is no stall.
+priv fn hold(mut j: PhoneJob) {
+    if j.waiting.is_empty() && j.note.is_empty() { return }
+    j.stall = ""
+    if j.waiting.is_empty() { return }
+    j.step = "Waiting for you on the Mac"
+    j.fraction = -1.0
+    j.timing = ""
+    j.stats = ""
+    j.current = ""
+}
+
+priv const PAGE_STYLE: str = """
+:root{color-scheme:dark;--bg:#111214;--card:#1b1c1f;--line:#2c2e33;--text:#ececee;--muted:#9a9ba1;--blue:#4c8dff;--green:#3ecf72;--amber:#f0b429;--red:#ff5c5c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+header{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:10px;padding:calc(12px + env(safe-area-inset-top)) 16px 12px;background:rgba(17,18,20,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+h1{font-size:20px;margin:0}
+#live{margin-left:auto;font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}
+#live::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--green)}
+#live.off{color:var(--red)}#live.off::before{background:var(--red)}
+main{padding:12px 12px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:12px;max-width:640px;margin:0 auto}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+section.ask{border:2px solid var(--blue)}section.warn{border:2px solid var(--amber)}section.bad{border:2px solid var(--red)}
+h2{font-size:13px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 8px}
+.title{font-size:17px;font-weight:600;margin:0 0 6px;overflow-wrap:anywhere}
+.ask .title{font-size:18px}
+.phase{display:inline-block;font-size:12px;font-weight:600;color:var(--blue);border:1px solid var(--blue);border-radius:999px;padding:1px 8px;margin-bottom:8px}
+.big{display:flex;align-items:baseline;gap:10px;margin:2px 0 6px}
+.pct{font-size:34px;font-weight:700;font-variant-numeric:tabular-nums}
+.time{font-size:16px;color:var(--text)}
+.bar{height:10px;border-radius:5px;background:var(--line);overflow:hidden;margin:4px 0 8px}
+.bar i{display:block;height:100%;background:var(--blue);border-radius:5px}
+.muted{color:var(--muted);font-size:14px}
+.file{font:13px/1.35 ui-monospace,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere;margin-top:4px}
+.stall{color:var(--red);font-weight:600;margin-top:6px}
+.note{color:var(--amber);margin-top:6px}
+.ok{color:var(--green)}.err{color:var(--red)}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-top:1px solid var(--line)}
+li:first-child{border-top:0;padding-top:2px}
+li b{font-weight:600}li .r{text-align:right;flex-shrink:0}
+li small{display:block;color:var(--muted);font-size:13px}
+.practice{color:var(--amber);font-size:14px}
+footer{color:var(--muted);font-size:12px;text-align:center;padding:4px 0}
+"""
+
+/// Reloads what the page shows every 3 seconds, and says when the Mac stops answering.
+/// Times arrive in UTC and show in the phone's own time zone.
+priv const PAGE_SCRIPT: str = """
+const m=document.getElementById('m'),live=document.getElementById('live');let last=Date.now(),failing=false;
+function times(){for(const t of document.querySelectorAll('time[datetime]')){const d=new Date(t.getAttribute('datetime'));if(!isNaN(d))t.textContent=d.toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}}
+function show(){const s=Math.round((Date.now()-last)/1000);live.className=failing?'off':'';live.textContent=failing?('No answer from the Mac for '+(s<60?s+' s':Math.round(s/60)+' min')):'Live'}
+async function tick(){try{const r=await fetch(location.pathname.replace(/\\/$/,'')+'/live',{cache:'no-store'});if(!r.ok)throw new Error(r.status);m.innerHTML=await r.text();times();last=Date.now();failing=false}catch(e){failing=true}show()}
+times();setInterval(tick,3000);setInterval(show,1000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});
+"""
+
+/// The whole page, with what it shows now; its script reloads that part.
+pub fn render_page(v: PhoneView, s: PhoneSpace, now_ns: u64) -> str {
+    let body = render_live(v, s, now_ns)
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><meta name=\"robots\" content=\"noindex\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"theme-color\" content=\"#111214\"><meta name=\"apple-mobile-web-app-capable\" content=\"yes\"><title>Spoon</title><style>$PAGE_STYLE</style></head><body><header><h1>Spoon</h1><span id=\"live\">Live</span></header><main id=\"m\">$body</main><script>$PAGE_SCRIPT</script></body></html>"
+}
+
+/// What the page shows: what needs the person first, then each job, storage, and history.
+pub fn render_live(v: PhoneView, s: PhoneSpace, now_ns: u64) -> str {
+    let out = ""
+    if !v.ready {
+        out.push("<section><p class=\"title\">Waiting for Spoon's window…</p></section>")
+        return out
+    }
+    if v.practice { out.push("<p class=\"practice\">Practice mode: a practice catalog and a fake burner.</p>") }
+    if !v.problem.is_empty() { out.push("<section class=\"bad\"><h2>Problem</h2><p class=\"title\">${html(v.problem)}</p></section>") }
+    if v.burn.active && !v.burn.waiting.is_empty() { out.push(render_ask("The burner needs you", v.burn.waiting)) }
+    for job in v.copies {
+        if job.active && !job.waiting.is_empty() { out.push(render_ask("Spoon needs you", job.waiting)) }
+    }
+    for line in v.attention { out.push("<section class=\"warn\"><h2>Decision needed</h2><p class=\"title\">${html(line)}</p></section>") }
+    let shown = false
+    for job in v.copies {
+        if job.active || !job.outcome.is_empty() {
+            out.push(render_job(job, "Archiving", ""))
+            shown = true
+        }
+    }
+    if !shown { out.push(render_job(PhoneJob {}, "Archiving", "Nothing is being copied.")) }
+    out.push(render_job(v.burn, "Burner", "The burner is idle."))
+    out.push("<section><h2>Storage</h2>")
+    if s.at_ns == 0 {
+        out.push("<p class=\"muted\">Measuring…</p>")
+    } else {
+        out.push("<ul><li><span>Staging</span><b>${fmt_bytes(s.staging)}</b></li><li><span>Disc images</span><b>${fmt_bytes(s.images)}</b></li><li><span>Free on the Mac</span><b>${fmt_bytes(s.free)}</b></li></ul>")
+        let ago = if now_ns > s.at_ns { now_ns - s.at_ns } else { 0 }
+        out.push("<p class=\"muted\">${if v.limited { "1 TB storage budget is on. " } else { "" }}Measured ${if ago < 2_000_000_000 { "just now" } else { "${fmt_duration(ago)} ago" }}.</p>")
+    }
+    out.push("<p class=\"muted\">${html(v.queued)}</p></section>")
+    out.push(render_rows("Recent drives", v.drives, "No drive has finished copying yet."))
+    out.push(render_rows("Recent discs", v.discs, "No disc yet."))
+    out.push("<footer>Read-only. Updates every few seconds.</footer>")
+    out
+}
+
+priv fn render_ask(who: str, what: str) -> str {
+    "<section class=\"ask\"><h2>${html(who)}</h2><p class=\"title\">${html(what)}</p><p class=\"muted\">Answer on the Mac.</p></section>"
+}
+
+priv fn render_job(j: PhoneJob, name: str, idle: str) -> str {
+    let out = "<section><h2>${html(name)}</h2>"
+    if !j.active {
+        if j.outcome.is_empty() {
+            out.push("<p class=\"muted\">${html(idle)}</p>")
+        } else {
+            let paused = j.failed && j.outcome.starts_with("Paused.")
+            let head = if paused { "Paused" } else if j.failed { "Stopped" } else { "Finished" }
+            out.push("<p class=\"title ${if j.failed && !paused { "err" } else if paused { "" } else { "ok" }}\">$head</p><p class=\"muted\">${html(j.outcome)}</p>")
+        }
+        out.push("</section>")
+        return out
+    }
+    if !j.phase.is_empty() { out.push("<span class=\"phase\">${html(j.phase)}</span>") }
+    if j.title != name { out.push("<p class=\"title\">${html(j.title)}</p>") }
+    if j.fraction >= 0.0 {
+        let tenths = std.num.min((j.fraction * 1000.0).to_u64(), 1000)
+        out.push("<div class=\"big\"><span class=\"pct\">${tenths / 10}.${tenths % 10}%</span><span class=\"time\">${html(j.timing)}</span></div>")
+        out.push("<div class=\"bar\"><i style=\"width:${tenths / 10}.${tenths % 10}%\"></i></div>")
+        out.push("<p class=\"muted\">${html(j.step)}${if j.stats.is_empty() { "" } else { " · " }}${html(j.stats)}</p>")
+    } else {
+        out.push("<p>${html(if j.step.is_empty() { "Working" } else { j.step })}</p>")
+        if !j.timing.is_empty() { out.push("<p class=\"muted\">${html(j.timing)}</p>") }
+    }
+    if !j.current.is_empty() { out.push("<p class=\"file\">${html(j.current)}</p>") }
+    if !j.note.is_empty() { out.push("<p class=\"note\">${html(j.note)}</p>") }
+    if !j.stall.is_empty() { out.push("<p class=\"stall\">${html(j.stall)}</p>") }
+    out.push("</section>")
+    out
+}
+
+priv fn render_rows(title: str, rows: [PhoneRow], empty: str) -> str {
+    let out = "<section><h2>${html(title)}</h2>"
+    if rows.is_empty() {
+        out.push("<p class=\"muted\">${html(empty)}</p></section>")
+        return out
+    }
+    out.push("<ul>")
+    for r in rows {
+        out.push("<li><span><b>${html(r.label)}</b><small${if r.bad { " class=\"err\"" } else { "" }}>${html(r.state)}</small></span><span class=\"r\">${html(r.size)}<small><time datetime=\"${html(r.at)}\">${html(short_time(r.at))} UTC</time></small></span></li>")
+    }
+    out.push("</ul></section>")
+    out
+}
+
+/// A whole HTTP response. Nothing is cached, framed or sent on as a referrer, since the
+/// secret is in the address.
+pub fn http_response(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn web_quitting(web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool {
+    std.sync.Shared.with_mutex<Web, bool>(web, |mut w: Web| -> bool { w.quit })
+}
+
+priv fn set_address(web: std.sync.Shared<std.sync.Mutex<Web>>, url: str, note: str) {
+    std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
+        w.url = url.clone()
+        w.note = note.clone()
+    })
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Listens on `ip` at the first free port of the page's few; returns the listener and port.
+priv fn listen_lan(ip: std.sys.Ipv4Addr) -> Option<(i32, u16)> needs { std.sys.Net } {
+    for i in 0..PHONE_PORTS {
+        let port = PHONE_PORT + i
+        let got = try std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 16 })
+        match move got {
+            .Ok(fd) => {
+                let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+                let raw = std.os.into_raw(move fd)
+                if ok { return .Some((raw, port)) }
+                close_raw(raw)
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+/// The phone page's thread: listens while the page is on, and answers one request at a time.
+/// A request that has not arrived whole after 2 seconds is dropped, so a stuck phone cannot
+/// hold the page up for long.
+pub fn web_server(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Net, std.sys.Clock } {
+    let listener: i32 = -1
+    let bound = ""
+    let checked_ns: u64 = 0
+    while !web_quitting(web) {
+        let (on, token) = std.sync.Shared.with_mutex<Web, (bool, str)>(web, |mut w: Web| -> (bool, str) { (w.on && !w.token.is_empty(), w.token.clone()) })
+        if !on {
+            if listener >= 0 {
+                close_raw(listener)
+                listener = -1
+                bound = ""
+                set_address(web, "", "")
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if listener < 0 || now - checked_ns >= RECHECK_ADDRESS_NS {
+            checked_ns = now
+            // The router can hand the Mac a new address, or the Mac can leave the network.
+            let ip = match try std.sys.Net.local_addrs() { .Ok(list) => pick_lan(list.view_of()), .Err(_) => Option<std.sys.Ipv4Addr>.None }
+            let text = match ip { .Some(a) => a.text(), .None => "" }
+            if text != bound {
+                close_raw(listener)
+                listener = -1
+                bound = ""
+                match ip {
+                    .None => set_address(web, "", "This Mac has no home network address (192.168.x, 172.16-31.x or 10.x), so the page is not reachable. Connect to Wi-Fi or Ethernet."),
+                    .Some(a) => match listen_lan(a) {
+                        .Some((fd, port)) => {
+                            listener = fd
+                            bound = text.clone()
+                            set_address(web, "http://$text:$port/$token", "")
+                        },
+                        .None => set_address(web, "", "Spoon could not listen on $text, ports $PHONE_PORT to ${PHONE_PORT + PHONE_PORTS - 1}: other programs have them."),
+                    },
+                }
+            }
+        }
+        if listener < 0 {
+            std.sys.Clock.sleep(std.time.millis(500))
+            continue
+        }
+        let l = std.os.from_raw(listener)
+        let got = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        match move got {
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                answer_phone(web, raw, token)
+                close_raw(raw)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(100)),
+        }
+    }
+    close_raw(listener)
+}
+
+/// Reads one request's head and answers it.
+priv fn answer_phone(web: std.sync.Shared<std.sync.Mutex<Web>>, raw: i32, token: str) needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let started = std.sys.Clock.now()
+    let head = ""
+    loop {
+        let r = try std.sys.Net.recv_upto(fd, mut buf, 8192 - buf.len())
+        let ended = match r { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) }
+        head = std.text.from_utf8_lossy(buf.view_of())
+        if head.contains("\r\n\r\n") || head.contains("\n\n") || ended || buf.len() >= 8192 { break }
+        if std.sys.Clock.now() - started > 2_000_000_000 { break }
+        if r is .Err(_) { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    let want = route(head, token)
+    let reply = match want {
+        .Missing => http_response("404 Not Found", "Not found\n"),
+        _ => {
+            let (view, space) = std.sync.Shared.with_mutex<Web, (PhoneView, PhoneSpace)>(web, |mut w: Web| -> (PhoneView, PhoneSpace) { (w.view.clone(), w.space.clone()) })
+            let now = std.sys.Clock.now()
+            http_response("200 OK", if want == .Page { render_page(view, space, now) } else { render_live(view, space, now) })
+        },
+    }
+    let out = std.bytes.Bytes.from_vec(std.bytes.of_str(reply))
+    let at: u64 = 0
+    let sent_from = std.sys.Clock.now()
+    while at < out.len() && std.sys.Clock.now() - sent_from < 5_000_000_000 {
+        match try std.sys.Net.send_from(fd, out, at) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+        }
+    }
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Sizes in bytes from `du -sk` output, one folder a line.
+pub fn du_folders(out: str) -> Vec<u64> {
+    let sizes: Vec<u64> = []
+    for line in out.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let tab = t.find("\t") ?? t.find(" ") ?? t.len()
+        let kib: str = t[..tab]
+        sizes.push((std.num.parse_u64(kib) ?? 0) * 1024)
+    }
+    sizes
+}
+
+/// Measures Spoon's folders about once a minute while the page is on, on a thread of its
+/// own, since `du` over a full staging folder can take a while.
+pub fn web_measure(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = ""
+    let at_ns: u64 = 0
+    while !web_quitting(web) {
+        let (on, want) = std.sync.Shared.with_mutex<Web, (bool, str)>(web, |mut w: Web| -> (bool, str) { (w.on, w.space.root.clone()) })
+        let now = std.sys.Clock.now()
+        if on && !want.is_empty() && (want != root || at_ns == 0 || now - at_ns >= MEASURE_EVERY_NS) {
+            root = want.clone()
+            at_ns = now
+            let h = Home { root: want.clone() }
+            let space = PhoneSpace { root: want.clone(), at_ns: now }
+            space.free = free_space(h.root) ?? 0
+            for (dir, is_staging) in [(h.staging(), true), (h.images(), false)] {
+                if !(std.sys.Fs.exists(dir) ?? false) { continue }
+                let sizes = du_folders(run_ok("/usr/bin/du", ["-skH", dir.clone()]) ?? "")
+                let n = if sizes.is_empty() { 0 } else { sizes[0] }
+                if is_staging { space.staging = n } else { space.images = n }
+            }
+            std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
+                // Practice mode may have changed the folder meanwhile; the next round measures it.
+                if w.space.root == space.root { w.space = space.clone() }
+            })
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+test "only the secret path answers" {
+    let t = "0123456789abcdef0123456789abcdef"
+    assert route("GET /$t HTTP/1.1\r\nHost: x\r\n\r\n", t) == .Page
+    assert route("GET /$t/ HTTP/1.1\r\n\r\n", t) == .Page
+    assert route("GET /$t/live?x=1 HTTP/1.1\r\n\r\n", t) == .Live
+    assert route("GET / HTTP/1.1\r\n\r\n", t) == .Missing
+    assert route("GET /0123456789abcdef0123456789abcdee HTTP/1.1\r\n\r\n", t) == .Missing
+    assert route("GET /$t/other HTTP/1.1\r\n\r\n", t) == .Missing
+    assert route("GET /${t}x HTTP/1.1\r\n\r\n", t) == .Missing
+    assert route("POST /$t HTTP/1.1\r\n\r\n", t) == .Missing
+    assert route("GET /$t", t) == .Missing
+    // A page that was never turned on has no secret, and nothing matches an empty one.
+    assert route("GET / HTTP/1.1\r\n\r\n", "") == .Missing
+    assert route("GET // HTTP/1.1\r\n\r\n", "") == .Missing
+}
+
+test "the page listens only on a private network address" {
+    let lo = std.sys.Ipv4Addr.parse("127.0.0.1")?
+    let vpn = std.sys.Ipv4Addr.parse("100.101.4.2")?
+    let ten = std.sys.Ipv4Addr.parse("10.8.0.3")?
+    let home = std.sys.Ipv4Addr.parse("192.168.1.23")?
+    let not_private = std.sys.Ipv4Addr.parse("172.32.0.1")?
+    let link = std.sys.Ipv4Addr.parse("169.254.10.1")?
+    assert pick_lan([lo, ten, home]) == .Some(home)
+    assert pick_lan([lo, vpn, ten]) == .Some(ten)
+    assert pick_lan([lo, vpn, not_private, link]) is .None
+    assert pick_lan([std.sys.Ipv4Addr.parse("172.20.1.9")?, ten]) == .Some(std.sys.Ipv4Addr.parse("172.20.1.9")?)
+}
+
+test "file names cannot add markup to the page" {
+    assert html("<img src=x onerror=alert(1)> & \"q\" 'a'") == "&lt;img src=x onerror=alert(1)&gt; &amp; &quot;q&quot; &#39;a&#39;"
+    let v = PhoneView { ready: true, copies: [PhoneJob { active: true, title: "Copying HDD-001 from /Volumes/<b>", step: "copy HDD-001", fraction: 0.25, current: "Photos/</p><script>x()</script>.jpg" }] }
+    let page = render_live(v, PhoneSpace {}, 0)
+    assert !page.contains("<script>")
+    assert !page.contains("<b>")
+    assert page.contains("Photos/&lt;/p&gt;&lt;script&gt;x()&lt;/script&gt;.jpg")
+}
+
+test "a progress line's detail splits into numbers and the current file" {
+    let (s1, f1) = split_detail("250.0 MB / 1.0 GB  25.0 MB/s  1,200 / 40,000 files  ~30s left  Photos/2019/a b.jpg")
+    assert s1 == "250.0 MB / 1.0 GB · 25.0 MB/s · 1,200 / 40,000 files"
+    assert f1 == "Photos/2019/a b.jpg"
+    let (s2, f2) = split_detail("40.0 GB / 93.0 GB  18.2 MB/s  ~49m 3s left  (no progress for 1m 30s)")
+    assert s2 == "40.0 GB / 93.0 GB · 18.2 MB/s"
+    assert f2 == ""
+    let (s3, f3) = split_detail("")
+    assert s3 == "" && f3 == ""
+}
+
+test "the page shows each job, what needs the person, stalls and history" {
+    let a = App {}
+    a.running = "Copying HDD-004 from /Volumes/Old"
+    a.line = "copy HDD-004  [#####...............] 25.0%  250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg"
+    a.phase = 2
+    a.line_ns = 100_000_000_000
+    a.now_ns = 110_000_000_000
+    a.burn = BurnView { active: true, prompt: "Insert a blank BD-R for DISC-0007 (93.0 GB).", line: "hash image DISC-0007  [#...] 2.6%  4.1 MB / 158.4 MB  /x/DISC-0007.iso" }
+    a.burn_ns = a.now_ns
+    a.ov.discs = [DiscInfo { label: "DISC-0006", state: "verified", used: 93_000_000_000, at: "2026-12-28T03:14:07Z", note: "", recheck: "" }, DiscInfo { label: "DISC-0005", state: "coaster", used: 1, at: "2026-12-27T03:14:07Z", note: "x", recheck: "" }]
+    a.ov.recent = [RecentDrive { label: "HDD-003", state: "staged", files: 1200, bytes: 400_000_000_000, at: "2026-12-28T01:00:00Z" }]
+    let v = phone_view(a)
+    assert v.copies[0].phase == "Copy"
+    assert v.copies[0].timing == "~30s left"
+    assert v.copies[0].current == "Photos/a.jpg"
+    assert v.copies[0].stall == ""
+    assert v.burn.phase == "Insert disc"
+    assert v.burn.waiting.starts_with("Insert a blank BD-R")
+    // The burner's last line is from before it asked for the disc.
+    assert v.burn.fraction < 0.0 && v.burn.current == ""
+    assert v.discs[1].state == "set aside" && v.discs[1].bad
+    let page = render_live(v, PhoneSpace { root: "/x", staging: 380_000_000_000, images: 93_000_000_000, free: 1_200_000_000_000, at_ns: 50_000_000_000 }, a.now_ns)
+    assert page.contains("The burner needs you")
+    assert page.contains("25.0%")
+    assert page.contains("380.0 GB")
+    assert page.contains("HDD-003")
+    assert page.contains("copied, waiting for discs")
+    assert page.contains("Measured 1m 0s ago")
+    // The copy's line has stood still for two minutes: the time left is stale.
+    a.now_ns = 230_000_000_000
+    let stuck = phone_view(a)
+    assert stuck.copies[0].stall == "No progress for 2m 10s."
+    assert stuck.copies[0].timing == ""
+    // Idle: how each job ended.
+    let idle = App {}
+    idle.outcome = "Paused. Archive this drive again to resume."
+    idle.failed = true
+    idle.burn = BurnView { outcome: "dd failed: bad", failed: true }
+    let iv = render_live(phone_view(idle), PhoneSpace {}, 0)
+    assert iv.contains(">Paused<")
+    assert iv.contains(">Stopped<")
+    assert iv.contains("Measuring")
+}
+
+test "du output gives each folder's size" {
+    assert du_folders("372\t/Users/me/Spoon/staging\n8\t/Users/me/Spoon/images\n") == [372 * 1024, 8 * 1024]
+    assert du_folders("") == []
+}
+
+test "the page's settings keep the secret" {
+    assert valid_token("0123456789abcdef0123456789abcdef")
+    assert !valid_token("0123456789ABCDEF0123456789abcdef")
+    assert !valid_token("short")
+    assert same_secret("abc", "abc")
+    assert !same_secret("abd", "abc")
+    assert !same_secret("", "")
+}

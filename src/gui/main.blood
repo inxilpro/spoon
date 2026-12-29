@@ -7,24 +7,31 @@ pub fn main() -> u8 {
         let _ = spoon.Native.install_menus()
         let board = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
         let burner = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
+        let web = std.sync.Shared.new_mutex<spoon.Web>(spoon.load_web())
         scope {
             let w = fork { spoon.worker(board) }
             let settings = spoon.companion_settings()
             let c = fork { spoon.companion_poller(board, settings) }
             let b = fork { spoon.worker(burner) }
+            let s = fork { spoon.web_server(web) }
+            let m = fork { spoon.web_measure(web) }
             let app = spoon.App {}
             let r = ui.app.Runner.open<ui.app.Main, spoon.Msg>()
-            while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, board, burner) {}
+            while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, board, burner, web) {}
             r.close()
+            std.sync.Shared.with_mutex<spoon.Web, ()>(web, |mut x: spoon.Web| { x.quit = true })
             // A copy or burn in progress cannot stop on request; the catalog records every step,
             // so the next run picks up where this one ended.
             if spoon.quit_worker(board) || spoon.quit_worker(burner) { std.sys.Process.exit(0) }
             w.join_ok()
             c.join_ok()
             b.join_ok()
+            s.join_ok()
+            m.join_ok()
         }
         std.sync.Shared.release_mutex(move board)
         std.sync.Shared.release_mutex(move burner)
+        std.sync.Shared.release_mutex(move web)
     }
     0
 }

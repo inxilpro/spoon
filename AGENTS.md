@@ -40,6 +40,9 @@ Layout (all `namespace spoon` except `src/gui/`):
   own `std.sys.Stdio` layer (progress and log lines go to a shared `Board`) and `Operator.Window`
   (prompts wait for the window's Continue or Stop). Practice mode is a separate home and the
   fake burner.
+- `web.blood`: the read-only phone progress page. The window writes a `PhoneView` (`phone_view`)
+  each poll; `web_server` serves it on the Mac's private LAN address only, at a secret path,
+  and `web_measure` sizes staging and images. Off until turned on in the window.
 - `app.blood`, `app_view.blood`, `browse.blood`: the window's state and updates, its drawing,
   and the catalog queries for browsing. `gui/main.blood` (`spoon.gui.main`) starts both threads.
   `mac/` holds Info.plist and the icon.
