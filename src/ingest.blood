@@ -375,7 +375,7 @@ priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, C
 /// staged one, so a retry never makes a file worse; the catalog then records the new bytes and
 /// the damage note goes. Once the file is on a disc that has been built, its bytes are settled
 /// and the note stays.
-priv fn retry_damaged(label: str, retry_dir: str, drive_id: i64, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { Operator, Source, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
+priv fn retry_damaged(label: str, h: Home, drive_id: i64, e: Entry, k: Known, m: CopyMeter) -> CopyMeter needs { Operator, Source, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Stop } {
     let meter = m
     meter.done += e.size
     let cid = k.content_id
@@ -390,6 +390,7 @@ priv fn retry_damaged(label: str, retry_dir: str, drive_id: i64, e: Entry, k: Kn
         say_err("\n$label: ${e.rel} stays partly unreadable: its copy is already on a disc")
         return meter
     }
+    let retry_dir = std.path.join(h.staging(), ".retry")
     try { std.sys.Fs.make_dir_all(retry_dir)? } catch { err => fail staging_error(retry_dir, err) }
     // Two drives can retry the same zero-filled content at once.
     let path = e.rel.clone()
@@ -412,6 +413,14 @@ priv fn retry_damaged(label: str, retry_dir: str, drive_id: i64, e: Entry, k: Kn
     }
     let sha = g.0.sha256.clone()
     let b3 = g.0.blake3.clone()
+    // A disc stays planned even while its checked image is being hashed. Do not
+    // publish different bytes under it. Hold the lock only for the short swap.
+    let lock: Option<std.sys.Fs.Lock> = try take_lock(h, "burn")
+    let .Some(burn) = move lock else {
+        say_err("$label: $path read cleanly, but Spoon could not lock the burner. Retry after it finishes; the damage note stays.")
+        return g.1
+    }
+    defer std.sys.Fs.Lock.release(move burn)
     // Decide ownership under the write lock: a concurrent copy can have found either
     // digest while we read. Never change the bytes of another file that really had zeros.
     let stage = ""
@@ -664,7 +673,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
             }
         }
         if prior is .Some(k) {
-            meter = if damaged_before.contains(e.rel) { retry_damaged(label, std.path.join(h.staging(), ".retry"), did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
+            meter = if damaged_before.contains(e.rel) { retry_damaged(label, h, did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
             continue
         }
         let dst = std.path.join(stage_root, e.store)
@@ -1194,6 +1203,17 @@ test "a retry reads a damaged file again and keeps the clean copy" {
         let _ = sql"UPDATE contents SET sha256 = $hsha, blake3 = $hb3 WHERE sha256 = $gsha".exec()?
         record_skip(d.id, "Photos/2009/a.jpg", .Damaged, "partly unreadable", 1, 7)?
         std.sys.write_text("/src/retry", "back")?
+        // A planned image can already have passed its byte check while the burner
+        // still hashes it. A retry must not change what that image is about to verify.
+        let _ = plan_discs(BD100_BYTES, 0, true)?
+        let during = {
+            let burning = take_lock(h, "burn")?
+            defer std.sys.Fs.Lock.release(move burning)
+            ingest(h, "/src", d.label)?
+        }
+        assert during.failed == 1
+        assert sql"SELECT count(*) FROM contents WHERE sha256 = $hsha".scalar<i64>()? == 1
+        assert std.sys.Fs.read("/home/staging/HDD-001/Photos/2009/a.jpg")? == b"photo \x00"
         assert ingest(h, "/src", d.label)?.failed == 0
         assert problem_count(d.id)? == 0
         assert std.sys.Fs.read_text("/home/staging/HDD-001/Photos/2009/a.jpg")? == "photo a"
