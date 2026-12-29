@@ -285,18 +285,11 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             let burned = a.burn.done != burn.done
             if a.burn.line != burn.line || !burn.active || !burn.prompt.is_empty() { a.burn_ns = a.now_ns }
             a.burn = burn
-            let idle = !a.burn.active
-            let start = false
+            // Burning starts only when the person asks; a copy waiting for space says so.
             for i in 0..copies.len() {
-                let (note, asked) = std.sync.Shared.with_mutex<Board, (str, bool)>(copies[i], |mut b: Board| -> (str, bool) {
-                    let asked = idle && b.request_burn
-                    if asked { b.request_burn = false }
-                    (b.space_note.clone(), asked)
-                })
+                let note = std.sync.Shared.with_mutex<Board, str>(copies[i], |mut b: Board| -> str { b.space_note.clone() })
                 if i < a.copies.len() { a.copies[i].space_note = note }
-                if asked { start = true }
             }
-            if start && !a.burn.failed { a.start_burn(burner, false) }
             if !a.busy() && !a.burn.active { a.confirm_quit = false }
             let (ps, pn) = label_status()
             a.print_state = ps
@@ -314,14 +307,8 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             }
             // Counting a big catalog takes a moment, so a running job refreshes it every 10 s.
             if done || burned || ((a.busy() || a.burn.active) && a.polls % 40 == 0) {
-                let previous = a.ov.totals.queued_bytes
                 a.reload()
                 a.scan_volumes()
-                // A growing queue can fill a disc long before the copy reaches its limit.
-                if a.copying() && !a.burn.failed && a.ov.pending.is_empty() &&
-                    a.ov.totals.queued_bytes > previous && a.ov.totals.queued_bytes.to_u64() >= a.ov.disc_budget / 10 * 9 {
-                    a.start_burn(burner, false)
-                }
                 if !a.query.trim().is_empty() { a.search() }
             }
             a.sync_web(web)

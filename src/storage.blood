@@ -247,7 +247,7 @@ priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.
             return false
         }
         empty = nothing
-        let note = "Waiting for space for ${e.rel} (${fmt_bytes(e.size)}). If the queue cannot fill a disc, choose Burn everything queued now. Spoon uses ${fmt_bytes(used)} of 1 TB; 250 GB reserved for burning."
+        let note = "Waiting for space for ${e.rel} (${fmt_bytes(e.size)}). Burn full discs to free room; if the queue cannot fill a disc, choose Burn everything queued now. Spoon uses ${fmt_bytes(used)} of 1 TB; 250 GB reserved for burning."
         // Poll the small disc table, not millions of staged paths, during a long burn.
         let verified = sql"SELECT count(*) FROM discs WHERE state = 'verified'".scalar<i64>()?
         for _ in 0..20 {

@@ -24,8 +24,10 @@ drag Spoon to Applications. It is signed and notarized.
   folders, tick anything you don't need (old video, render files), see how much that saves, and
   press Start copying, or Copy everything to skip nothing. Nothing is skipped unless you tick it.
   To keep a few things from a folder you skip, open it and untick them; only those are copied from it.
-  Untick "let me choose" on the form to copy without stopping. Spoon copies and hashes the rest,
-  asking for blanks as discs fill. Copying and burning can run together. Once the copy
+  Untick "let me choose" on the form to copy without stopping. Spoon copies and hashes the rest.
+  Burning starts only when you choose Burn full discs under Discs; a copy that runs out of
+  staging space waits, and macOS shows a notification asking for a burn. Copying and burning
+  can run together. Once the copy
   finishes without errors, you can eject the source and connect another drive, even while
   Spoon is burning. What you skipped stays listed in the catalog with its size;
   Archive again on a copied drive shows it still ticked, and copies whatever you untick. When a
@@ -135,7 +137,7 @@ Spoon measures its folder and available space, leaving 250 GB for image preparat
 catalog growth. This is a working budget, not a filesystem quota. Practice images also use
 space and stay on disk. Restore destinations and separate catalog exports need their own space.
 
-Keep the source connected while the copy waits. Insert blanks when asked. Verified files
+Keep the source connected while the copy waits. Choose **Burn full discs** and insert blanks when asked. Verified files
 release space automatically, and the same pass resumes without rescanning. If a partial disc
 is blocking the next file, choose **Burn everything queued now**. A single file must fit in staging
 (less than 750 GB with the budget on), even if Spoon will split it across discs. Check

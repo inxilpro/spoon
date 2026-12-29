@@ -26,7 +26,6 @@ pub struct Board {
     /// while archiving, or before a burn.
     pub pause: bool = false
     pub space_note: str = ""
-    pub request_burn: bool = false
     /// The running job lets the person choose what to skip after the scan (`Job.Ingest.choose`).
     pub offer_picks: bool = false
     /// The pick step: the drive's tree while the person chooses (see `Operator.choose_skips`).
@@ -58,7 +57,7 @@ pub struct Work {
 
 @derive(Eq, Show)
 pub enum Job {
-    /// Copy a drive into staging, then burn any discs that are full. With `choose`, the person
+    /// Copy a drive into staging; the person burns the discs it fills. With `choose`, the person
     /// chooses what to skip between the scan and the copy.
     Ingest { source: str, label: str, choose: bool },
     /// Burn and verify queued discs; `finish` also burns a last disc that is not full.
@@ -241,7 +240,6 @@ priv fn end_job(board: std.sync.Shared<std.sync.Mutex<Board>>, w: Work, outcome:
         b.outcome = outcome.clone()
         b.failed = failed
         b.space_note = ""
-        if !failed && (w.job is .Ingest { .. } || w.job is .Accept { .. }) { b.request_burn = true }
         b.jobs_done += 1
     })
 }
@@ -431,13 +429,16 @@ pub layer Operator.Window(board: std.sync.Shared<std.sync.Mutex<Board>>): Operat
         mac_notify(title, message)
         board_lines(board, "$title: $message")
     }
+    /// Shows why the copy waits and, when the wait begins, asks for a burn in Notification
+    /// Center: burning only starts when the person chooses it.
     fn wait_space(message: str) fails { Stop } {
-        let stop = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
-            if b.space_note.is_empty() { b.request_burn = true }
+        let (began, stop) = std.sync.Shared.with_mutex<Board, (bool, bool)>(board, |mut b: Board| -> (bool, bool) {
+            let began = b.space_note.is_empty()
             b.space_note = message.clone()
-            b.pause || b.quit
+            (began, b.pause || b.quit)
         })
         if stop { fail Stop { reason: "Paused. Archive this drive again to resume." } }
+        if began { mac_notify("Spoon needs a burn", message) }
         let _ = try std.tasks.sleep(std.time.seconds(3))
     }
     fn check_pause() fails { Stop } {
