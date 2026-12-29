@@ -235,7 +235,7 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
         ToolError { tool, detail } => (if tool == "practice burn" { detail } else { "$tool failed: $detail" }, true),
         std.Malformed { .. } => ("a text file (such as skip-rules.txt) is not valid UTF-8", true),
         Stop { reason } => (reason, true),
-        e => ("catalog error: $e", true),
+        e => ("catalog error: ${catalog_error_text(e)}", true),
     }
     if r.1 {
         provide { WindowStdio(board, log_path) } { say_err(r.0) }

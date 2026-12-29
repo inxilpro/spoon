@@ -111,7 +111,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             2
         },
         e => {
-            std.sys.Stdio.eprintln("spoon: catalog error: $e")
+            std.sys.Stdio.eprintln("spoon: catalog error: ${catalog_error_text(e)}")
             1
         },
     }

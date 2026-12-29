@@ -839,7 +839,7 @@ pub fn App.reload(mut a: App) needs { sql.Db, std.sys.Env, std.sys.Fs } {
             a.listing = listing
             a.problem = ""
         },
-        .Err(e) => a.problem = "Cannot read the catalog: $e",
+        .Err(e) => a.problem = "Cannot read the catalog: ${catalog_error_text(e)}.",
     }
 }
 
@@ -856,7 +856,7 @@ priv fn App.relist(mut a: App) needs { sql.Db } {
     let r = try list_folder(a.drive_id, a.folder, a.show_ignored)
     match move r {
         .Ok(l) => a.listing = l,
-        .Err(e) => a.problem = "Cannot read the catalog: $e",
+        .Err(e) => a.problem = "Cannot list ${a.drive_label}/${a.folder}: ${catalog_error_text(e)}.",
     }
 }
 
@@ -864,7 +864,7 @@ priv fn App.search(mut a: App) needs { sql.Db } {
     let q = a.query.clone()
     let (hits, problem) = try { (search(q, SEARCH_MAX)?, "") } catch {
         BadQuery { reason } => (Vec.new<Hit>(), reason),
-        e => (Vec.new<Hit>(), "Cannot search the catalog: $e"),
+        e => (Vec.new<Hit>(), "Cannot search the catalog: ${catalog_error_text(e)}."),
     }
     a.hits = hits
     a.query_error = problem
@@ -885,7 +885,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
         }
     } catch {
         std.sys.IoError { kind, path } => { problem = "Cannot open the catalog: ${kind.message()}: $path"; false },
-        e => { problem = "Cannot open the catalog: $e"; false },
+        e => { problem = "Cannot open the catalog: ${catalog_error_text(e)}."; false },
     }
     if problem.is_empty() { return r1 }
     // Still show the window, with what went wrong, over an empty catalog.

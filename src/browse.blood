@@ -150,6 +150,8 @@ priv fn char_len(s: str) -> i64 {
     n
 }
 
+/// The folders query groups the files table directly: the engine keeps every row of a derived
+/// table, and the paths under a drive's root pass its 128 MiB limit at about a million files.
 /// The files query picks the folder's files through the (drive_id, path) index first and joins
 /// only those; joining first makes the engine scan every content row.
 /// With `ignored` false, the items skip rules and notes left out are counted but not listed;
@@ -160,12 +162,10 @@ pub fn list_folder(drive_id: i64, prefix: str, ignored: bool) -> Listing needs {
     let from = char_len(prefix) + 1
     let max = LIST_MAX
     let folders = sql"""
-SELECT name, count(*) AS files, sum(size) AS bytes FROM (
-  SELECT substr(rest, 1, instr(rest, '/') - 1) AS name, size FROM (
-    SELECT substr(path, $from) AS rest, size FROM files
-    WHERE drive_id = $drive_id AND path >= $lo AND path < $hi
-  ) WHERE instr(rest, '/') > 0
-) GROUP BY name ORDER BY name LIMIT $max
+SELECT substr(path, $from, instr(substr(path, $from), '/') - 1) AS name, count(*) AS files, sum(size) AS bytes
+FROM files
+WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') > 0
+GROUP BY name ORDER BY name LIMIT $max
 """.query_as<FolderRow>()?
     let files = sql"""
 SELECT substr(f.path, $from) AS name, f.size AS size, c.state AS state,

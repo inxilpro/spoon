@@ -143,6 +143,24 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
 }
 
+/// What went wrong with the catalog, in words. `sql.Error` carries no detail, and the engine
+/// reports several failures as `Internal`.
+pub fn catalog_error_text(e: sql.Error) -> str {
+    match e {
+        .Connection => "the catalog file could not be read or written",
+        .Busy => "the catalog is locked by another job",
+        .Timeout => "the catalog took too long to answer",
+        .UniqueViolation | .ForeignKeyViolation | .Constraint => "a change would break one of the catalog's rules",
+        .Syntax { at } => "Spoon sent the catalog a query it cannot read (at byte $at)",
+        .NotFound => "a record Spoon expected is missing from the catalog",
+        .Decode => "a value in the catalog has an unexpected type",
+        .Transaction => "a catalog change was started or finished out of order",
+        .MigrationMismatch { version } => "the catalog's version $version does not match this Spoon",
+        .Usage => "Spoon asked the catalog for something it does not support",
+        .Internal => "the catalog engine gave up: the query needed more than its 128 MiB working limit, the catalog file is damaged, or the disk is full",
+    }
+}
+
 pub fn now_text() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
 }
