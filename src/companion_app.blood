@@ -6,15 +6,18 @@ namespace spoon
 pub struct CompanionView {
     /// The paired host, or empty when none is set up.
     pub host: str = "",
-    /// connecting, connected, or failed.
+    /// confirm (the host key waits for the person to trust it), connecting, connected, or failed.
     pub status: str = "",
+    /// While confirming: the host key line the fingerprint was taken from, which Trust writes
+    /// to known_hosts, so the key trusted is the one shown.
+    pub offered: str = "",
     /// Why the last connection failed, in ssh's or the agent's words.
     pub note: str = "",
     /// The agent's version, once connected.
     pub version: str = "",
     /// Spoon's public key, for the install command.
     pub public_key: str = "",
-    /// The host key pinned at the first connection, such as SHA256:ukPd…
+    /// The host key's fingerprint, such as SHA256:ukPd…: offered while confirming, then trusted.
     pub fingerprint: str = "",
     /// A connection worked at least once, so the companion is set up.
     pub reached: bool = false,
@@ -79,8 +82,29 @@ pub fn companion_poller(board: std.sync.Shared<std.sync.Mutex<Board>>, c: Compan
                 },
             }
         }
+        if conn is .None && !host_key_trusted(c) {
+            // Nothing connects until the person compares this key with the installer's.
+            match try scan_host_key(c, host) {
+                .Ok((line, fp)) => {
+                    view.status = "confirm"
+                    view.offered = line
+                    view.fingerprint = fp
+                    view.note = ""
+                },
+                .Err(e) => {
+                    view.status = "failed"
+                    view.note = if e.path.is_empty() { e.kind.message() } else { e.path.clone() }
+                    view.offered = ""
+                    view.fingerprint = ""
+                },
+            }
+            set_view(board, view)
+            nap(board, 3000)
+            continue
+        }
         if conn is .None {
             view.status = "connecting"
+            view.offered = ""
             set_view(board, view)
             match try ssh_connect(c) {
                 .Ok(sc) => {

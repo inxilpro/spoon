@@ -159,6 +159,7 @@ pub enum Msg {
     CompanionHost(str),
     CompanionSetup,
     CompanionCopy,
+    CompanionTrust,
     CompanionForget,
     /// A folder of the open drive by its prefix, such as `Photos/2019/`.
     Goto(str),
@@ -294,6 +295,17 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, board: std.sync.S
         },
         .CompanionCopy => {
             if !a.companion.public_key.is_empty() { let _ = Native.copy_text(std.bytes.of_str(install_command(a.companion.public_key)).view_of()) }
+        },
+        .CompanionTrust => {
+            // The line the shown fingerprint came from, so no other key can be trusted.
+            let line = a.companion.offered.clone()
+            if !line.is_empty() {
+                let c = companion_settings()
+                if (try std.sys.Fs.make_dir_all(c.dir)).is_ok() && (try std.sys.Fs.write(c.known_hosts(), std.bytes.of_str("$line\n"))).is_ok() {
+                    a.companion.status = "connecting"
+                    a.companion.offered = ""
+                }
+            }
         },
         .CompanionForget => {
             // The private key stays in the Keychain until a new one replaces it at the next set-up.

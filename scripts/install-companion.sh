@@ -93,7 +93,10 @@ if command -v sshd >/dev/null && sshd -T 2>/dev/null | grep -qi '^allowusers '; 
 fi
 
 echo
-echo "Spoon's companion is set up. When Spoon shows this machine's key, it should be one of:"
-for k in /etc/ssh/ssh_host_*_key.pub; do
-  [ -f "$k" ] && ssh-keygen -lf "$k"
-done
+if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
+  echo "Spoon's companion is set up. In Spoon, press Trust this key only if it shows this fingerprint:"
+  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+else
+  echo "Spoon's companion is set up, but this machine has no Ed25519 host key, which Spoon needs." >&2
+  echo "Make one with: sudo ssh-keygen -A && sudo systemctl reload ssh" >&2
+fi

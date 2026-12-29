@@ -108,11 +108,46 @@ pub fn install_command(public_key: str) -> str {
     "curl -fsSL https://github.com/inxilpro/spoon/releases/download/v$AGENT_VERSION/install-companion.sh | sudo sh -s -- '$public_key'"
 }
 
+/// The host's name and SSH port, from `mini.local` or `mini.local:2222`.
+priv fn host_port(host: str) -> (str, str) {
+    let i = host.find(":") ?? std.u64.MAX
+    if i == std.u64.MAX { (host.clone(), "22") } else { (host[..i].clone(), host[i + 1..].clone()) }
+}
+
+/// Whether the person has trusted the companion's host key, so Spoon may connect.
+pub fn host_key_trusted(c: Companion) -> bool needs { std.sys.Fs } {
+    !((try std.sys.Fs.read_text(c.known_hosts())).ok() ?? "").trim().is_empty()
+}
+
+/// The Ed25519 key line in `ssh-keyscan` output, ready for known_hosts, or empty.
+pub fn offered_key_line(scan: str) -> str {
+    for line in scan.lines() {
+        let l = line.trim()
+        if !l.starts_with("#") && l.contains(" ssh-ed25519 ") { return l }
+    }
+    ""
+}
+
+/// Asks the host for its Ed25519 key without trusting it: the key line for known_hosts and
+/// its SHA256 fingerprint, for the person to compare with what the installer printed.
+pub fn scan_host_key(c: Companion, host: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (name, port) = host_port(host)
+    let scan = try { run_ok("/usr/bin/ssh-keyscan", ["-T", "5", "-t", "ed25519", "-p", port, name])? } catch { e => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "${e.tool}: ${e.detail}") }
+    let line = offered_key_line(scan)
+    if line.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, "$host did not answer with an SSH host key") }
+    std.sys.Fs.make_dir_all(c.dir)?
+    let at = std.path.join(c.dir, "offered_host_key")
+    std.sys.Fs.write(at, std.bytes.of_str("$line\n"))?
+    let fp = try { run_ok("/usr/bin/ssh-keygen", ["-l", "-f", at.clone()])? } catch { e => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "${e.tool}: ${e.detail}") }
+    let _ = try std.sys.Fs.remove(at)
+    (line, fingerprint_of(fp))
+}
+
 /// The SSH config for one connection: Spoon's own key, through its own agent, to the paired
 /// host only. It never reads ~/.ssh, so another SSH agent (such as 1Password's) is never asked.
+/// Only the Ed25519 host key the person trusted is accepted (`host_key_trusted`).
 pub fn ssh_config_text(c: Companion, host: str, sock: str) -> str {
-    let i = host.find(":") ?? std.u64.MAX
-    let (name, port) = if i == std.u64.MAX { (host.clone(), "22") } else { (host[..i].clone(), host[i + 1..].clone()) }
+    let (name, port) = host_port(host)
     """
 Host spoon-companion
   HostName $name
@@ -122,7 +157,8 @@ Host spoon-companion
   IdentitiesOnly yes
   IdentityFile ${c.public_key()}
   UserKnownHostsFile ${c.known_hosts()}
-  StrictHostKeyChecking accept-new
+  StrictHostKeyChecking yes
+  HostKeyAlgorithms ssh-ed25519
   BatchMode yes
   ConnectTimeout 10
   ServerAliveInterval 15
@@ -298,6 +334,15 @@ test "the SSH config uses Spoon's own agent, key and known hosts, and nothing el
     assert t.contains("IdentityFile /Users/me/Spoon/companion/id_ed25519.pub\n")
     assert t.contains("UserKnownHostsFile /Users/me/Spoon/companion/known_hosts\n")
     assert t.contains("BatchMode yes\n")
+    assert t.contains("StrictHostKeyChecking yes\n")
+    assert t.contains("HostKeyAlgorithms ssh-ed25519\n")
     assert ssh_config_text(c, "mini.local", "/s").contains("Port 22\n")
     assert install_command("ssh-ed25519 AAAA spoon").ends_with("| sudo sh -s -- 'ssh-ed25519 AAAA spoon'")
+}
+
+test "only the scanned Ed25519 key is offered for trust" {
+    let scan = "# mini.local:22 SSH-2.0-OpenSSH_10.0p2 Debian-7\n[mini.local]:2222 ssh-rsa AAAAB3rsa\n[mini.local]:2222 ssh-ed25519 AAAAC3ed\n"
+    assert offered_key_line(scan) == "[mini.local]:2222 ssh-ed25519 AAAAC3ed"
+    assert offered_key_line("# mini.local:22 SSH-2.0-OpenSSH_10.0p2\nmini.local ssh-rsa AAAAB3rsa\n") == ""
+    assert offered_key_line("") == ""
 }

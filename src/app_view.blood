@@ -531,6 +531,8 @@ priv fn draw_companion(a: App, mut v: ui.View<Msg>, lk: Looks) {
             let n = cv.devices.len().to_i64()
             let (text, style) = if cv.status == "connected" {
                 ("Connected to ${cv.host} · spoon-agent ${cv.version} · ${count(n, "drive")} plugged in", lk.good)
+            } else if cv.status == "confirm" {
+                ("Check ${cv.host}'s host key before Spoon connects", lk.body)
             } else if cv.status == "failed" && cv.reached {
                 ("Cannot reach ${cv.host}: ${cv.note}", lk.bad)
             } else if cv.status == "failed" {
@@ -544,8 +546,12 @@ priv fn draw_companion(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("cmd", install_command(cv.public_key), lk.mono)
                 ui.kit.button(mut v, "copy", "Copy command", secondary(false), .Dark, Msg.CompanionCopy)
             }
-            if !cv.fingerprint.is_empty() {
-                v.text("fp", "${cv.host}'s host key is ${cv.fingerprint}. The installer printed its keys, so you can compare.", lk.muted)
+            if cv.status == "confirm" && !cv.offered.is_empty() {
+                v.text("ask", "When the command finishes, it prints this machine's host key. Trust it only if it shows the same fingerprint as this one. If they differ, something else answered as ${cv.host}.", lk.body)
+                v.text("offered", cv.fingerprint, lk.mono)
+                ui.kit.button(mut v, "trust", "Trust this key", primary(false), .Dark, Msg.CompanionTrust)
+            } else if !cv.fingerprint.is_empty() {
+                v.text("fp", "${cv.host}'s host key is ${cv.fingerprint}. Spoon refuses to connect if it changes.", lk.muted)
             }
             ui.kit.button(mut v, "forget", "Forget ${cv.host}", secondary(false), .Dark, Msg.CompanionForget)
         }
