@@ -8,7 +8,7 @@ namespace spoon
 /// another machine running `spoon-agent` (see `companion.blood`).
 pub service Source {
     fn exists(path: str) -> bool fails { std.sys.IoError };
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError };
+    fn list(dir: str) -> std.os.DirListing fails { std.sys.IoError };
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError };
     fn read_link(path: str) -> str fails { std.sys.IoError };
     /// Reads up to `len` bytes of the file at `path` from offset `at` into `into`, replacing
@@ -29,7 +29,7 @@ pub service Source {
 /// A drive mounted on this Mac.
 pub layer Source.Local: Source needs { std.sys.Fs, std.sys.Process, FileMeta } {
     fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn list(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(dir)? }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
     fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
     fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
@@ -43,4 +43,22 @@ pub layer Source.Local: Source needs { std.sys.Fs, std.sys.Process, FileMeta } {
     fn forks() -> bool { std.os.macos() }
     fn volume(root: str) -> VolumeId { volume_id(root) }
     fn items(root: str) -> u64 { (try items_on(root)).ok() ?? 0 }
+}
+
+test "a local name outside UTF-8 is reported without hiding readable neighbors" {
+    provide { std.sys.Host, FileMeta.None, Source.Local, Operator.Auto } {
+        let t = std.r#test.TempDir.with_prefix("spoon-scan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("$dir/caf")
+        raw.push_byte(233)
+        if (try std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw.view_of()), b"old")).is_err() { return }
+        std.sys.write_text("$dir/photo", "photo")?
+        let meter = Progress.start("scan", 0, false)
+        let sc = scan(dir, [], mut meter)?
+        assert sc.files.len() == 1 && sc.files[0].rel == "photo"
+        assert sc.skipped.len() == 1 && sc.skipped[0].kind == .Failed
+        assert sc.skipped[0].reason.contains("UTF-8")
+    }
 }

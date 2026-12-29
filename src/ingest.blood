@@ -89,14 +89,20 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { O
         meter.tick()
         Operator.check_pause()?
         let listed = try Source.list(abs)
-        let entries = match move listed {
+        let listing = match move listed {
             .Ok(es) => es,
             .Err(e) => {
                 out.skipped.push(Skip { rel: rel.clone(), kind: .Unreadable, reason: "unreadable folder: ${e.kind.message()}", files: 0, bytes: 0 })
                 continue
             },
         }
-        if entries.is_empty() && !rel.is_empty() {
+        for raw in listing.invalid {
+            meter.add(1)
+            let name = "<name bytes ${std.enc.hex_str(raw)}>"
+            out.skipped.push(Skip { rel: join_rel(rel, name), kind: .Failed, reason: "name is not UTF-8; could not open this item on the Mac", files: 1, bytes: 0 })
+        }
+        let entries = listing.entries
+        if entries.is_empty() && listing.invalid.is_empty() && !rel.is_empty() {
             out.skipped.push(Skip { rel: rel.clone(), kind: .EmptyFolder, reason: "empty folder", files: 0, bytes: 0 })
             continue
         }
@@ -187,8 +193,8 @@ priv fn measure(root: str, mut meter: Progress) -> (u64, u64) needs { Source, st
     let dirs: Vec<str> = [root.clone()]
     while (try dirs.pop()).ok() is .Some(dir) {
         let listed = try Source.list(dir)
-        let .Ok(entries) = listed else { continue }
-        for e in entries {
+        let .Ok(listing) = listed else { continue }
+        for e in listing.entries {
             meter.add(1)
             let p = std.path.join(dir, e.name)
             match e.kind {
