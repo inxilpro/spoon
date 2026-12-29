@@ -159,6 +159,14 @@ pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqli
 }
 
 /// Holds `<home>/.<role>.lock` so a second spoon doing the same job stops instead of racing.
+/// The lock one drive's copy holds, so it never runs twice at once, and nothing sweeps or
+/// accepts its files mid-copy. Labels differ by more than case (see `ingest_locked`).
+pub fn drive_lock(label: str) -> str { "ingest-${label.lower()}" }
+
+/// How long a catalog write waits while another copy or the burner writes. Several copies
+/// and a burn share one catalog, and a batch must wait for its turn, never fail the copy.
+pub const CATALOG_WAIT_MS: u64 = 120_000
+
 pub fn take_lock(h: Home, role: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
     std.sys.Fs.make_dir_all(h.root)?
     let got = std.sys.Fs.try_lock_path(std.path.join(h.root, role))?
@@ -307,7 +315,7 @@ pub fn remove_image(image: str) needs { std.sys.Fs } {
 /// hears exactly what that covers.
 priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
     // Settlement already removed verified files. Never sweep a reopened drive's new files.
-    let cleanup: Option<std.sys.Fs.Lock> = try take_lock(h, "ingest")
+    let cleanup: Option<std.sys.Fs.Lock> = try take_lock(h, drive_lock(label))
     if move cleanup is .Some(lock) {
         defer std.sys.Fs.Lock.release(move lock)
         if find_drive(label)? is .Some(d) && d.state == "backed_up" {

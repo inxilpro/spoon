@@ -8,12 +8,56 @@ const FILE_ALLOWANCE: u64 = 16_384
 
 pub fn Home.limit_file(h: Home) -> str { std.path.join(h.root, "limit-1tb") }
 
-/// Only ingest spends this allowance. The burner's concurrent writes have their own
-/// reserve. Count the whole home, including old images and files outside the catalog.
+/// The staging budget every copy in this process spends. Only ingest spends this allowance;
+/// the burner's concurrent writes have their own reserve. A measurement counts the whole home,
+/// including old images and files outside the catalog, so it already holds every finished
+/// copy, and only files still being copied need counting on top of it.
+///
+/// Copies running at once must never count the same free room twice, so they share one
+/// ledger: one copy measures at a time, and while one waits for room the others queue behind
+/// it, first come, first served. Otherwise one drive's small files could take every byte a
+/// verified disc frees while another drive's big file waits for good.
+pub linear struct Ledger {
+    /// Room left, as of the last measurement, less everything granted since.
+    room: u64 = 0,
+    /// Whether `room` holds a measurement; false until a copy runs.
+    measured: bool = false,
+    /// Granted since the last measurement (see `RECOUNT_BYTES`).
+    charged: u64 = 0,
+    /// Granted to files still being copied, as (copy, bytes); a copy's next file or its end
+    /// releases it.
+    held: Vec<(u64, u64)> = [],
+    /// Copies waiting for room, oldest first. Only the first measures or takes room.
+    queue: Vec<u64> = [],
+    /// The first in the queue measured and found too little: the rest wait for discs too.
+    short: bool = false,
+    /// Copies that joined and have not left, and those that have reached their copy step.
+    members: u64 = 0,
+    copying: Vec<u64> = [],
+    tickets: u64 = 0,
+    /// Held while any copy runs, so a command-line ingest in the same home cannot spend the
+    /// same budget.
+    lock: Option<std.sys.Fs.Lock> = .None,
+}
+
+pub fn new_ledger() -> std.sync.Shared<std.sync.Mutex<Ledger>> {
+    std.sync.Shared.new_mutex<Ledger>(Ledger {})
+}
+
+pub fn release_ledger(move ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with<Ledger>(move ledger, |move l: Ledger| { l.close() })
+}
+
+priv fn Ledger.close(move l: Ledger) needs { std.sys.Fs } {
+    let Ledger { lock, .. } = l
+    if move lock is .Some(k) { std.sys.Fs.Lock.release(move k) }
+}
+
+/// One copy's share of the ledger.
+@derive(Copy)
 pub struct CopySpace {
     pub limited: bool,
-    remaining: u64 = 0,
-    charged: u64 = 0,
+    ticket: u64,
 }
 
 priv fn copy_room(used: u64, free: u64) -> u64 {
@@ -23,15 +67,97 @@ priv fn copy_room(used: u64, free: u64) -> u64 {
     available - BURN_RESERVE
 }
 
-/// Charge even uncommitted copies, allowing for block rounding and small-file overhead.
-/// A refresh recovers duplicates and files removed after verification.
-pub fn CopySpace.take(mut s: CopySpace, size: u64) -> bool {
-    if !s.limited { return true }
-    if s.charged > 0 && (s.charged >= RECOUNT_BYTES || size >= RECOUNT_BYTES) { return false }
-    if size > s.remaining || s.remaining - size < FILE_ALLOWANCE { return false }
-    s.remaining -= size + FILE_ALLOWANCE
-    s.charged += size + FILE_ALLOWANCE
+/// Joins the copies sharing `ledger` for a copy into `h`; `CopySpace.leave` ends it. The
+/// first copy takes Spoon's ingest lock for the home, and the last one releases it.
+pub fn CopySpace.join(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home) -> CopySpace needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let limited = std.sys.Fs.exists(h.limit_file())?
+    std.sys.Fs.make_dir_all(h.root)?
+    let path = std.path.join(h.root, "ingest")
+    let got = std.sync.Shared.with_mutex<Ledger, Result<u64, std.sys.IoError>>(ledger, |mut l: Ledger| -> Result<u64, std.sys.IoError> {
+        if l.members == 0 {
+            match try std.sys.Fs.try_lock_path(path) {
+                .Ok(.Some(k)) => {
+                    let old = std.mem.replace(mut l.lock, .Some(move k))
+                    if move old is .Some(x) { std.sys.Fs.Lock.release(move x) }
+                },
+                .Ok(.None) => return .Ok(0),
+                .Err(e) => return .Err(e),
+            }
+        }
+        l.members += 1
+        l.tickets += 1
+        .Ok(l.tickets)
+    })
+    let ticket = got?
+    if ticket == 0 { fail Stop { reason: "another spoon is already running ingest in ${h.root}; let it finish, or stop it first" } }
+    CopySpace { limited, ticket }
+}
+
+/// Ends a copy: its room for a file in progress goes back, and the next copy measures afresh.
+pub fn CopySpace.leave(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>) needs { std.sys.Fs } {
+    let me = s.ticket
+    let lock = std.sync.Shared.with_mutex<Ledger, Option<std.sys.Fs.Lock>>(ledger, |mut l: Ledger| -> Option<std.sys.Fs.Lock> {
+        l.release(me)
+        l.drop_from(me)
+        l.members -= 1
+        if l.members > 0 { return .None }
+        l.measured = false
+        l.short = false
+        std.mem.replace(mut l.lock, .None)
+    })
+    if move lock is .Some(k) { std.sys.Fs.Lock.release(move k) }
+}
+
+priv fn Ledger.release(mut l: Ledger, me: u64) {
+    let kept: Vec<(u64, u64)> = []
+    for h in l.held { if h.0 != me { kept.push(h) } }
+    l.held = kept
+}
+
+priv fn Ledger.drop_from(mut l: Ledger, me: u64) {
+    remove_all(mut l.queue, me)
+    remove_all(mut l.copying, me)
+    if l.queue.is_empty() { l.short = false }
+}
+
+priv fn remove_all(mut v: Vec<u64>, me: u64) {
+    let kept: Vec<u64> = []
+    for x in v { if x != me { kept.push(x) } }
+    v = kept
+}
+
+priv fn Ledger.inflight(l: Ledger) -> u64 {
+    let n: u64 = 0
+    for h in l.held { n += h.1 }
+    n
+}
+
+/// Grants `size` to copy `me` from the room left, allowing for block rounding and small-file
+/// overhead. False means a measurement must come first: none yet, 8 GB granted since the
+/// last one (it recovers duplicates and files removed after verification), or too little room.
+priv fn Ledger.grant(mut l: Ledger, me: u64, size: u64) -> bool {
+    if !l.measured { return false }
+    if l.charged > 0 && (l.charged >= RECOUNT_BYTES || size >= RECOUNT_BYTES) { return false }
+    if size > l.room || l.room - size < FILE_ALLOWANCE { return false }
+    l.room -= size + FILE_ALLOWANCE
+    l.charged += size + FILE_ALLOWANCE
+    l.held.push((me, size + FILE_ALLOWANCE))
     true
+}
+
+/// Takes room for the next file of `size`, which also ends the room held for this copy's
+/// previous file. False means this copy must call `reserve`: room needs measuring, it is
+/// short, or another copy asked first.
+pub fn CopySpace.take(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, size: u64) -> bool {
+    let me = s.ticket
+    let limited = s.limited
+    std.sync.Shared.with_mutex<Ledger, bool>(ledger, |mut l: Ledger| -> bool {
+        l.release(me)
+        if !l.copying.contains(me) { l.copying.push(me) }
+        if !limited { return true }
+        if !l.queue.is_empty() && l.queue[0] != me { return false }
+        l.grant(me, size)
+    })
 }
 
 priv fn du_bytes(out: str) -> Option<u64> {
@@ -41,30 +167,81 @@ priv fn du_bytes(out: str) -> Option<u64> {
     .Some(kib * 1024)
 }
 
-/// False means this file cannot fit, not that the rest of the drive should stop.
-pub fn CopySpace.reserve(mut s: CopySpace, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Process } fails { Stop, sql.Error } {
+/// Measures the home: bytes it uses and bytes free on its volume.
+priv fn measure_home(h: Home) -> (u64, u64) needs { std.sys.Process } fails { Stop } {
+    // Files may disappear mid-walk as a disc settles. Retry once, but never use a partial
+    // total from a failed walk.
+    let args = ["-skH", h.root.clone()]
+    let out = try { run_ok("/usr/bin/du", args) ?? run_ok("/usr/bin/du", args)? } catch {
+        ToolError { detail, .. } => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: $detail" },
+    }
+    let .Some(used) = du_bytes(out) else { fail Stop { reason: "Cannot read disk usage for ${h.root}." } }
+    let free = try { free_space(h.root)? } catch {
+        ToolError { detail, .. } => fail Stop { reason: "Cannot check free space at ${h.root}: $detail" },
+    }
+    (used, free)
+}
+
+/// Waits for room for `e`, in turn with the other copies. False means this file cannot fit,
+/// not that the rest of the drive should stop.
+pub fn CopySpace.reserve(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Process, std.tasks.Tasks } fails { Stop, sql.Error } {
     Operator.check_pause()?
     if e.size > PROJECT_BYTES - BURN_RESERVE - FILE_ALLOWANCE { return false }
+    let me = s.ticket
+    std.sync.Shared.with_mutex<Ledger, ()>(ledger, |mut l: Ledger| {
+        if !l.queue.contains(me) { l.queue.push(me) }
+    })
+    defer leave_queue(ledger, me)
+    s.wait_turn(ledger, h, e)?
+}
+
+priv fn leave_queue(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, me: u64) {
+    std.sync.Shared.with_mutex<Ledger, ()>(ledger, |mut l: Ledger| {
+        remove_all(mut l.queue, me)
+        if l.queue.is_empty() { l.short = false }
+    })
+}
+
+priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Process, std.tasks.Tasks } fails { Stop, sql.Error } {
+    let me = s.ticket
     let empty = false
     loop {
-        // Files may disappear mid-walk as a disc settles. Retry once, but never use
-        // a partial total from a failed walk.
-        let args = ["-skH", h.root.clone()]
-        let out = try { run_ok("/usr/bin/du", args) ?? run_ok("/usr/bin/du", args)? } catch {
-            ToolError { detail, .. } => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: $detail" },
+        // Behind another copy: wait for it to get its room first.
+        let (first, short) = std.sync.Shared.with_mutex<Ledger, (bool, bool)>(ledger, |mut l: Ledger| -> (bool, bool) {
+            (l.queue[0] == me, l.short)
+        })
+        if !first {
+            if short {
+                Operator.wait_space("Waiting for space for ${e.rel} (${fmt_bytes(e.size)}): another drive's copy is first in line for the room the next verified disc frees.")?
+            } else {
+                Operator.check_pause()?
+                let _ = try std.tasks.sleep(std.time.millis(200))
+            }
+            continue
         }
-        let .Some(used) = du_bytes(out) else { fail Stop { reason: "Cannot read disk usage for ${h.root}." } }
-        let free = try { free_space(h.root)? } catch {
-            ToolError { detail, .. } => fail Stop { reason: "Cannot check free space at ${h.root}: $detail" },
-        }
-        s.remaining = copy_room(used, free)
-        s.charged = 0
-        if s.take(e.size) { return true }
-        // Settlement commits before deleting the files. Give cleanup a turn, but do not
-        // wait forever for a nearly 750 GB file that won't fit even after the last disc.
-        let nothing = sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ('queued','packed'))".scalar<i64>()? == 1
+        // Files still being copied may be only partly on disk, so their whole grant counts
+        // on top of the measurement. No other copy gets room while this one is first.
+        let (used, free) = measure_home(h)?
+        let got = std.sync.Shared.with_mutex<Ledger, bool>(ledger, |mut l: Ledger| -> bool {
+            let busy = l.inflight()
+            let room = copy_room(used, free)
+            l.room = if room > busy { room - busy } else { 0 }
+            l.charged = 0
+            l.measured = true
+            l.grant(me, e.size)
+        })
+        if got { return true }
+        std.sync.Shared.with_mutex<Ledger, ()>(ledger, |mut l: Ledger| { l.short = true })
+        // Settlement commits before deleting the files. Give cleanup a turn, but do not wait
+        // forever for a nearly 750 GB file that won't fit even after the last disc. Another
+        // copy still copying a file, or not yet waiting, can still queue more for discs.
+        let queued = sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ('queued','packed'))".scalar<i64>()? == 0
+        let (idle, room) = std.sync.Shared.with_mutex<Ledger, (bool, u64)>(ledger, |mut l: Ledger| -> (bool, u64) {
+            (l.inflight() == 0 && l.queue.len() >= l.copying.len(), l.room)
+        })
+        let nothing = !queued && idle
         if nothing && empty {
-            if s.remaining < FILE_ALLOWANCE {
+            if room < FILE_ALLOWANCE {
                 fail Stop { reason: "No staging room left after reserving 250 GB for burning. Free space or move Spoon to a larger volume and archive again." }
             }
             return false
@@ -92,23 +269,37 @@ test "rolling copy room respects both the project limit and actual free space" {
 }
 
 test "pending files spend the allowance before the next disk measurement" {
-    let s = CopySpace { limited: true, remaining: 2 * FILE_ALLOWANCE + 10 }
-    assert s.take(7)
-    assert !s.take(4)
-    assert s.take(3)
-    assert !s.take(0)
-    let big = CopySpace { limited: true, remaining: PROJECT_BYTES }
-    assert big.take(RECOUNT_BYTES)
-    assert !big.take(1)
-    let unlimited = CopySpace { limited: false }
-    assert unlimited.take(PROJECT_BYTES)
+  provide { std.sys.MemFs } {
+    let l = Ledger { room: 2 * FILE_ALLOWANCE + 10, measured: true }
+    assert l.grant(1, 7)
+    assert !l.grant(1, 4)
+    assert l.grant(2, 3)
+    assert !l.grant(1, 0)
+    assert l.inflight() == 2 * FILE_ALLOWANCE + 10
+    l.release(1)
+    assert l.inflight() == FILE_ALLOWANCE + 3
+    let big = Ledger { room: PROJECT_BYTES, measured: true }
+    assert big.grant(1, RECOUNT_BYTES)
+    assert !big.grant(2, 1)
+    let unmeasured = Ledger {}
+    assert !unmeasured.grant(1, 0)
+    l.close()
+    big.close()
+    unmeasured.close()
+  }
 }
 
 test "a single file over the staging ceiling never waits for a disc" {
-    provide { std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, Operator.Auto, sql.sqlite.Memory } {
-        let space = CopySpace { limited: true }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, Operator.Auto, sql.sqlite.Memory } {
+        let ledger = new_ledger()
+        defer release_ledger(move ledger)
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.limit_file(), "")?
+        let space = CopySpace.join(ledger, h)?
+        defer space.leave(ledger)
         let e = Entry { rel: "large", store: "large", src: "/large", size: 800_000_000_000, mtime_ns: 0, mode: 0 }
-        assert !space.reserve(Home { root: "/home" }, e)?
+        assert !space.reserve(ledger, h, e)?
     }
 }
 
@@ -193,5 +384,58 @@ test "a companion copy interrupted at the budget resumes without copying the fir
             assert sql"SELECT count(*) FROM contents WHERE state = 'verified'".scalar<i64>()? == 3
             assert find_drive("HDD-001")?.get()?.state == "staged"
         }
+    }
+}
+
+/// A volume whose usage stays put while files are copied, as when copies are partly written:
+/// room for `room` bytes after the burn reserve.
+priv layer FixedVolume(room: u64): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = if cmd.program == "/usr/bin/du" { "${(PROJECT_BYTES - BURN_RESERVE - room) / 1024}\t/home\n" } else { "Filesystem blocks used available\n/dev/test 1000000000 0 1000000000\n" }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+test "two copies never spend the same room, and a waiting copy is served before others take more" {
+    // Room for one 1000-byte file and a little more, measured in whole KiB.
+    let room = (2 * FILE_ALLOWANCE + 1500) / 1024 * 1024
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, FixedVolume(room), Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let ledger = new_ledger()
+        defer release_ledger(move ledger)
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.limit_file(), "")?
+        let one = CopySpace.join(ledger, h)?
+        let two = CopySpace.join(ledger, h)?
+        let e = Entry { rel: "a", store: "a", src: "/a", size: 1000, mtime_ns: 0, mode: 0 }
+        assert !one.take(ledger, e.size)
+        assert one.reserve(ledger, h, e)?
+        // The disk still reads the same, but copy one's file is on its way: copy two must wait.
+        assert !two.take(ledger, e.size)
+        let waited = try { let _ = two.reserve(ledger, h, e)?; false } catch { Stop { reason } => reason.contains("Waiting for space"), _ => ? }
+        assert waited
+        // While copy two waits its turn, copy one takes no more, even though it would fit.
+        std.sync.Shared.with_mutex<Ledger, ()>(ledger, |mut l: Ledger| {
+            l.queue.push(two.ticket)
+            l.room = PROJECT_BYTES
+        })
+        assert !one.take(ledger, 1)
+        assert two.take(ledger, 1)
+        std.sync.Shared.with_mutex<Ledger, ()>(ledger, |mut l: Ledger| { remove_all(mut l.queue, two.ticket) })
+        // Copy one is done: its file no longer counts on top of the measurement.
+        one.leave(ledger)
+        two.leave(ledger)
+        let three = CopySpace.join(ledger, h)?
+        assert three.reserve(ledger, h, e)?
+        three.leave(ledger)
+        // The last copy to leave released the home's ingest lock.
+        let again = take_lock(h, "ingest")?
+        std.sys.Fs.Lock.release(move again)
     }
 }

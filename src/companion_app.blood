@@ -196,7 +196,7 @@ priv fn close_shared(move s: std.sync.Shared<std.sync.Mutex<SshConn>>) needs { s
 
 /// Archives a drive on the companion: mounts it there read-only, runs the same ingest over
 /// SSH, and unmounts it, so it can be unplugged. The text is empty, or says the unmount failed.
-pub fn ingest_from_companion(h: Home, c: Companion, source: str, label: str) -> (IngestReport, str) needs { Operator, Keychain, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
+pub fn ingest_from_companion(ledger: std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, c: Companion, source: str, label: str) -> (IngestReport, str) needs { Operator, Keychain, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
     let root = remote_path(source)
     let uuid = root[std.num.min(AGENT_ROOT.len() + 1, root.len())..].clone()
     let host = companion_host(source) ?? ""
@@ -212,7 +212,7 @@ pub fn ingest_from_companion(h: Home, c: Companion, source: str, label: str) -> 
         if got != root { fail Stop { reason: "$host mounted the drive at $got, not $root" } }
         // After a failure the drive is unmounted quietly; after a copy, `unmount_note` reports.
         defer unmount_quietly(uuid)
-        let rep = ingest(h, source, label)?
+        let rep = ingest_shared(ledger, h, source, label)?
         (rep, unmount_note(host, root, uuid))
     }
 }

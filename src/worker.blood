@@ -99,44 +99,152 @@ pub fn Work.title(w: Work) -> str {
 /// The most lines a job keeps in its log; the log file has all of them.
 const LOG_KEEP: u64 = 400
 
-/// Runs jobs from `board` until the window closes.
-pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+/// Runs the burner's jobs from `board` until the window closes, each on a catalog connection
+/// of its own.
+pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let quit = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit })
         if quit { break }
-        let next = std.sync.Shared.with_mutex<Board, Option<Work>>(board, |mut b: Board| -> Option<Work> {
-            let w = std.mem.take(mut b.job)
-            if w is .Some(_) {
-                b.running = w.clone()
-                b.log.clear()
-                b.line = ""
-                b.prompt = ""
-                b.outcome = ""
-                b.failed = false
-                b.pause = false
-                b.space_note = ""
-                b.picking = false
-                b.offer_picks = match w { .Some(x) => match x.job { .Ingest { choose, .. } => choose, _ => false }, .None => false }
-            }
-            w
-        })
-        let .Some(w) = next else {
-            fill_types_idle(board)
+        let .Some(w) = take_job(board) else {
             let _ = try std.tasks.sleep(std.time.millis(150))
             continue
         }
-        let (outcome, failed) = run_work(w, board)
-        std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
-            b.running = .None
+        let (outcome, failed) = run_work(w.clone(), board, ledger)
+        end_job(board, w, outcome, failed)
+    }
+}
+
+/// Runs the jobs from the copy boards until the window closes: one job per board at a time,
+/// and as many boards at once as have jobs. While jobs for one home run, they share one
+/// catalog connection. bsqlite reads the whole write-ahead log another connection wrote
+/// before each write, and the log only shrinks when no connection is busy, so copies on
+/// connections of their own each slowed to a crawl; sharing one serializes only their
+/// short catalog writes. Between groups of jobs, board 0 fills in older files' types.
+pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        if std.sync.Shared.with_mutex<Board, bool>(boards[0], |mut b: Board| -> bool { b.quit }) { break }
+        let .Some(h) = pending_home(boards) else {
+            fill_types_idle(boards[0])
+            let _ = try std.tasks.sleep(std.time.millis(150))
+            continue
+        }
+        let why = try {
+            std.sys.Fs.make_dir_all(h.images())?
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
+                prepare_catalog()?
+                scope {
+                    let t0 = fork { slot_loop(boards, 0, ledger, h) }
+                    let t1 = fork { slot_loop(boards, 1, ledger, h) }
+                    let t2 = fork { slot_loop(boards, 2, ledger, h) }
+                    let t3 = fork { slot_loop(boards, 3, ledger, h) }
+                    t0.join_ok()
+                    t1.join_ok()
+                    t2.join_ok()
+                    t3.join_ok()
+                }
+            }
+            ""
+        } catch {
+            std.sys.IoError { kind, path } => "Cannot open the catalog: ${kind.message()}: $path",
+            e => "Cannot open the catalog: $e",
+        }
+        // The catalog would not open: every job waiting for it ends saying why.
+        if why.is_empty() { continue }
+        for board in boards {
+            let mine = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+                match b.job { .Some(w) => w.home == h, .None => false }
+            })
+            if !mine { continue }
+            let .Some(w) = take_job(board) else { continue }
+            end_job(board, w, why.clone(), true)
+        }
+    }
+}
+
+/// The home of the first job waiting on any board.
+priv fn pending_home(boards: [std.sync.Shared<std.sync.Mutex<Board>>]) -> Option<Home> {
+    for board in boards {
+        let h = std.sync.Shared.with_mutex<Board, Option<Home>>(board, |mut b: Board| -> Option<Home> {
+            match b.job { .Some(w) => .Some(w.home.clone()), .None => .None }
+        })
+        if h is .Some(_) { return h }
+    }
+    .None
+}
+
+/// How long a group of jobs stays open with nothing running, so the next drive started soon
+/// after joins it.
+const GROUP_LINGER_NS: u64 = 2_000_000_000
+
+/// Runs board `i`'s jobs for home `h` on the group's catalog connection, until no board has a
+/// job running for a moment, or a job waits for another home, or the window closes.
+priv fn slot_loop(boards: [std.sync.Shared<std.sync.Mutex<Board>>], i: u64, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home) needs { FileMeta, Keychain, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let board = boards[i]
+    let idle_ns = std.sys.Clock.now()
+    loop {
+        if std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit }) { break }
+        let mine = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+            match b.job { .Some(w) => w.home == h, .None => false }
+        })
+        if mine {
+            let .Some(w) = take_job(board) else { continue }
+            let (outcome, failed) = run_job(w.clone(), board, ledger)
+            end_job(board, w, outcome, failed)
+            idle_ns = std.sys.Clock.now()
+            continue
+        }
+        let (busy, other) = group_state(boards, h)
+        if busy { idle_ns = std.sys.Clock.now() }
+        if !busy && (other || std.sys.Clock.now() - idle_ns >= GROUP_LINGER_NS) { break }
+        let _ = try std.tasks.sleep(std.time.millis(150))
+    }
+}
+
+/// Whether any board runs a job, and whether a job waits for a home other than `h`.
+priv fn group_state(boards: [std.sync.Shared<std.sync.Mutex<Board>>], h: Home) -> (bool, bool) {
+    let busy = false
+    let other = false
+    for board in boards {
+        let (r, o) = std.sync.Shared.with_mutex<Board, (bool, bool)>(board, |mut b: Board| -> (bool, bool) {
+            (b.running is .Some(_), match b.job { .Some(w) => w.home != h, .None => false })
+        })
+        if r { busy = true }
+        if o { other = true }
+    }
+    (busy, other)
+}
+
+/// Takes the board's next job, if it has one, and clears what the last job left.
+priv fn take_job(board: std.sync.Shared<std.sync.Mutex<Board>>) -> Option<Work> {
+    std.sync.Shared.with_mutex<Board, Option<Work>>(board, |mut b: Board| -> Option<Work> {
+        let w = std.mem.take(mut b.job)
+        if w is .Some(_) {
+            b.running = w.clone()
+            b.log.clear()
             b.line = ""
             b.prompt = ""
-            b.outcome = outcome
-            b.failed = failed
+            b.outcome = ""
+            b.failed = false
+            b.pause = false
             b.space_note = ""
-            if !failed && (w.job is .Ingest { .. } || w.job is .Accept { .. }) { b.request_burn = true }
-            b.jobs_done += 1
-        })
-    }
+            b.picking = false
+            b.offer_picks = match w { .Some(x) => match x.job { .Ingest { choose, .. } => choose, _ => false }, .None => false }
+        }
+        w
+    })
+}
+
+priv fn end_job(board: std.sync.Shared<std.sync.Mutex<Board>>, w: Work, outcome: str, failed: bool) {
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+        b.running = .None
+        b.line = ""
+        b.prompt = ""
+        b.outcome = outcome.clone()
+        b.failed = failed
+        b.space_note = ""
+        if !failed && (w.job is .Ingest { .. } || w.job is .Accept { .. }) { b.request_burn = true }
+        b.jobs_done += 1
+    })
 }
 
 /// Fills in the types of the open catalog's older files a chunk at a time, until it is done or
@@ -178,18 +286,31 @@ priv fn fill_types_idle(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { s
     })
 }
 
-/// Runs one job and says how it ended.
-priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str, bool) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+/// Runs one job on a catalog connection of its own and says how it ended.
+priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) -> (str, bool) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let h = w.home.clone()
+    let why = try {
+        std.sys.Fs.make_dir_all(h.root)?
+        return provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } { run_job(w, board, ledger) }
+    } catch {
+        std.sys.IoError { kind, path } => "Cannot open the catalog: ${kind.message()}: $path",
+        e => "Cannot open the catalog: $e",
+    }
+    (why, true)
+}
+
+/// Runs one job on the catalog connection it is given and says how it ended.
+priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) -> (str, bool) needs { FileMeta, Keychain, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let h = w.home.clone()
     let log_path = std.path.join(h.root, "spoon.log")
     let r = try {
         std.sys.Fs.make_dir_all(h.images())?
-        provide { WindowStdio(board, log_path.clone()), Operator.Window(board), sql.sqlite.Open(h.catalog(), .{}) } {
+        provide { WindowStdio(board, log_path.clone()), Operator.Window(board) } {
             say_err("${now_text()}  ${w.title()}")
             prepare_catalog()?
             let summary = match w.job {
                 .Ingest { source, label, .. } => {
-                    let (rep, unmounted) = if companion_host(source) is .Some(_) { ingest_from_companion(h, w.companion, source, label)? } else { provide { Source.Local } { (ingest(h, source, label)?, "") } }
+                    let (rep, unmounted) = if companion_host(source) is .Some(_) { ingest_from_companion(ledger, h, w.companion, source, label)? } else { provide { Source.Local } { (ingest_shared(ledger, h, source, label)?, "") } }
                     let copied = "$label: ${count(rep.copied.to_i64(), "file")} copied (${fmt_bytes(rep.bytes)}), ${count(rep.duplicates.to_i64(), "duplicate")}"
                     let left = if rep.picked == 0 { "" } else { " You left out ${count(rep.picked.to_i64(), "item")} (${fmt_bytes(rep.picked_bytes)}); the catalog lists them." }
                     let unread = if rep.failed == 0 { "" } else { " ${count(rep.failed.to_i64(), "item")} could not be copied. Check the reasons before retrying." }
@@ -211,7 +332,7 @@ priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>) -> (str
                 },
                 .Accept { label } => {
                     let n = {
-                        let lock = take_lock(h, "ingest")?
+                        let lock = take_lock(h, drive_lock(label))?
                         defer std.sys.Fs.Lock.release(move lock)
                         accept_failures(label)?
                     }

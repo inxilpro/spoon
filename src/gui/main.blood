@@ -1,37 +1,44 @@
 namespace spoon.gui
 
-/// A separate board for the burner keeps disc prompts independent of the drive picker.
+/// Each copy worker has a board of its own, so several drives copy at once with their own
+/// prompts, pick steps and results. A separate board for the burner keeps disc prompts
+/// independent of the copies. Every copy spends one shared staging budget.
 pub fn main() -> u8 {
     provide { spoon.Native, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, std.os.Libc, spoon.XattrSys, spoon.FileMeta.Live, spoon.KeychainSys, spoon.Keychain.Mac } {
         let _ = spoon.Native.start_updater()
         let _ = spoon.Native.install_menus()
-        let board = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
+        let copies: Vec<std.sync.Shared<std.sync.Mutex<spoon.Board>>> = []
+        for _ in 0..spoon.COPY_SLOTS { copies.push(std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})) }
         let burner = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
         let web = std.sync.Shared.new_mutex<spoon.Web>(spoon.load_web())
+        let ledger = spoon.new_ledger()
         scope {
-            let w = fork { spoon.worker(board) }
+            let w = fork { spoon.copy_workers(copies.view_of(), ledger) }
             let settings = spoon.companion_settings()
-            let c = fork { spoon.companion_poller(board, settings) }
-            let b = fork { spoon.worker(burner) }
+            let c = fork { spoon.companion_poller(copies[0], settings) }
+            let b = fork { spoon.worker(burner, ledger) }
             let s = fork { spoon.web_server(web) }
             let m = fork { spoon.web_measure(web) }
             let app = spoon.App {}
             let r = ui.app.Runner.open<ui.app.Main, spoon.Msg>()
-            while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, board, burner, web) {}
+            while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, copies.view_of(), burner, web) {}
             r.close()
             std.sync.Shared.with_mutex<spoon.Web, ()>(web, |mut x: spoon.Web| { x.quit = true })
             // A copy or burn in progress cannot stop on request; the catalog records every step,
             // so the next run picks up where this one ended.
-            if spoon.quit_worker(board) || spoon.quit_worker(burner) { std.sys.Process.exit(0) }
+            let running = spoon.quit_worker(burner)
+            for board in copies { if spoon.quit_worker(board) { running = true } }
+            if running { std.sys.Process.exit(0) }
             w.join_ok()
             c.join_ok()
             b.join_ok()
             s.join_ok()
             m.join_ok()
         }
-        std.sync.Shared.release_mutex(move board)
+        for board in move copies { std.sync.Shared.release_mutex(move board) }
         std.sync.Shared.release_mutex(move burner)
         std.sync.Shared.release_mutex(move web)
+        spoon.release_ledger(move ledger)
     }
     0
 }

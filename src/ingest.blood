@@ -498,15 +498,25 @@ const BATCH_NS: u64 = 2_000_000_000
 /// open (`ingesting`), and running ingest again retries them. Staging errors and a source that
 /// disappears stop the copy.
 pub fn ingest(h: Home, source: str, label: str) -> IngestReport needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
-    let lock = take_lock(h, "ingest")?
-    defer std.sys.Fs.Lock.release(move lock)
-    ingest_locked(h, source, label)?
+    let ledger = new_ledger()
+    defer release_ledger(move ledger)
+    ingest_shared(ledger, h, source, label)?
 }
 
-priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
+/// `ingest`, as one of several copies at once that share `ledger`'s staging budget. Each
+/// drive label has a lock of its own, so one drive is never copied twice at once.
+pub fn ingest_shared(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, source: str, label: str) -> IngestReport needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
     if !valid_label(label) {
         fail Stop { reason: "label '$label' must be letters, digits, '-', '_' or '.', such as HDD-017" }
     }
+    let space = CopySpace.join(ledger, h)?
+    defer space.leave(ledger)
+    let lock = take_lock(h, drive_lock(label))?
+    defer std.sys.Fs.Lock.release(move lock)
+    ingest_locked(ledger, space, h, source, label)?
+}
+
+priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, space: CopySpace, h: Home, source: str, label: str) -> IngestReport needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
     if !Source.exists(source)? { fail Stop { reason: "source $source does not exist" } }
     let rules_text = load_rules(h)?
     let rules = parse_rules(rules_text)
@@ -562,7 +572,6 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
     for s in sc.skipped { skipped_bytes += s.bytes }
     say_err("$label: ${sc.files.len()} files, ${fmt_bytes(sc.bytes)} to copy; ${sc.skipped.len()} items left out or noted (${fmt_bytes(skipped_bytes)})")
     show_skips(sc.skipped)
-    let space = CopySpace { limited: std.sys.Fs.exists(h.limit_file())? }
     if !space.limited && (try free_space(h.root)).ok() is .Some(free) {
         if free > 0 && free < sc.bytes {
             say_err("note: staging has ${fmt_bytes(free)} free for ${fmt_bytes(sc.bytes)} (less after duplicates). If it fills up, spoon stops; free space and run the same command to resume.")
@@ -615,11 +624,11 @@ priv fn ingest_locked(h: Home, source: str, label: str) -> IngestReport needs { 
             report.copied += 1
             continue
         }
-        if !space.take(e.size) {
+        if !space.take(ledger, e.size) {
             // Publish the batch before asking the burner to make room. This also removes
             // duplicates, which may be enough to continue without waiting at all.
             report.duplicates += flush(did, label, mut pending)?
-            if !space.reserve(h, e)? {
+            if !space.reserve(ledger, h, e)? {
                 let why = "cannot stage ${fmt_bytes(e.size)} under the 1 TB limit with 250 GB reserved for burning. Free space or turn off the limit and archive again."
                 record_skip(did, e.rel, .Failed, why, 1, e.size)?
                 say_err("\n$label: ${e.rel}: $why")

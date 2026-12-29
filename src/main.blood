@@ -133,14 +133,14 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         .CheckDisc { label } => {
             let h = home_from_env()
             std.sys.Fs.make_dir_all(h.root)?
-            provide { sql.sqlite.Open(h.catalog(), .{}), Operator.Live } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS), Operator.Live } {
                 prepare_catalog()?
                 say(check_existing(h, label)?)?
             }
         },
         .Restore { drive, path, to } => {
             let h = home_from_env()
-            provide { sql.sqlite.Open(h.catalog(), .{}), Operator.Live } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS), Operator.Live } {
                 prepare_catalog()?
                 let lock = take_lock(h, "burn")?
                 defer std.sys.Fs.Lock.release(move lock)
@@ -150,7 +150,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         .Ingest { source, label } => {
             let h = home_from_env()
             std.sys.Fs.make_dir_all(h.root)?
-            provide { sql.sqlite.Open(h.catalog(), .{}), FileMeta.Live, Source.Local, Operator.Live } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS), FileMeta.Live, Source.Local, Operator.Live } {
                 prepare_catalog()?
                 let r = ingest(h, source, label)?
                 // A copy that left files behind is not done; scripts should not treat it as done.
@@ -171,7 +171,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 fail Stop { reason: "burn --fake would mark files in your real catalog (${h.root}) as archived on fake discs. For a trial, set SPOON_HOME to a separate folder (such as ~/SpoonTrial), or use Practice mode in Spoon.app." }
             }
             std.sys.Fs.make_dir_all(h.images())?
-            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 check_burner_fits_home(fake)?
                 let r = if fake {
@@ -190,9 +190,9 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         },
         .AcceptFailures { label } => {
             let h = home_from_env()
-            let lock = take_lock(h, "ingest")?
+            let lock = take_lock(h, drive_lock(label))?
             defer std.sys.Fs.Lock.release(move lock)
-            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 let n = accept_failures(label)?
                 say("$label will be archived without the $n files or folders spoon could not read.")?
@@ -202,7 +202,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
             let h = home_from_env()
             let lock = take_lock(h, "burn")?
             defer std.sys.Fs.Lock.release(move lock)
-            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 if mark_coaster(label, "marked unusable by hand")? {
                     say("$label is a coaster. Its checked image is kept: the next burn writes it to a new blank.")?
@@ -215,7 +215,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
             let h = home_from_env()
             let lock = take_lock(h, "burn")?
             defer std.sys.Fs.Lock.release(move lock)
-            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 let bytes = requeue_disc(label)?
                 say("$label is gone and its image deleted; its ${fmt_bytes(bytes)} of files are back in the queue for a later disc.")?
@@ -240,7 +240,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         .Status => {
             let h = home_from_env()
             std.sys.Fs.make_dir_all(h.root)?
-            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 status_report(h)?
             }
@@ -248,14 +248,14 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         .Search { words, limit } => {
             let h = home_from_env()
             std.sys.Fs.make_dir_all(h.root)?
-            provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 search_report(std.text.join(words, " "), limit)?
             }
         },
         .Label { label, length_mm, png } => {
             let h = home_from_env()
-            let l = provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            let l = provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 label_text_for(label)?
             }

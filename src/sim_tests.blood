@@ -621,3 +621,57 @@ test "a disc that is built but not burned goes back in the queue, and its split 
         assert joined == big
     }
 }
+
+/// One drive's copy as a task: its report's (copied, duplicates), or why it stopped.
+priv fn copy_drive(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, source: str, label: str) -> (u64, u64, str) needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } {
+    try {
+        let r = ingest_shared(ledger, h, source, label)?
+        (r.copied, r.duplicates, "")
+    } catch {
+        Stop { reason } => (0, 0, reason),
+        std.sys.IoError { kind, path } => (0, 0, "${kind.message()}: $path"),
+        std.Malformed { .. } => (0, 0, "malformed"),
+        e => (0, 0, "catalog error: $e"),
+    }
+}
+
+test "two drives copied at once share a duplicate, which is stored, burned and verified once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        let h = sim_home()
+        for d in ["/a", "/b"] {
+            std.sys.Fs.make_dir_all("$d/Photos")?
+            std.sys.Fs.write("$d/Photos/shared.jpg", b"the same photo on both drives")?
+            for i in 0..300 { std.sys.write_text("$d/Photos/own$i.jpg", "$d photo $i")? }
+        }
+        let ledger = new_ledger()
+        defer release_ledger(move ledger)
+        let (ra, rb) = scope {
+            let ta = fork { copy_drive(ledger, h, "/a", "HDD-001") }
+            let tb = fork { copy_drive(ledger, h, "/b", "HDD-002") }
+            (ta.join_ok(), tb.join_ok())
+        }
+        assert ra.2 == "" && rb.2 == ""
+        assert ra.0 == 301 && rb.0 == 301
+        // Each drive's own photos are new, so the shared one is the only duplicate.
+        assert ra.1 + rb.1 == 1
+        let sha = sql"SELECT c.sha256 FROM files f JOIN contents c ON c.id = f.content_id WHERE f.path = 'Photos/shared.jpg' LIMIT 1".scalar<str>()?
+        assert sql"SELECT count(*) FROM contents WHERE sha256 = $sha".scalar<i64>()? == 1
+        assert sql"SELECT count(DISTINCT content_id) FROM files WHERE path = 'Photos/shared.jpg'".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM files".scalar<i64>()? == 602
+        // Only the copy the catalog kept is staged.
+        let a = std.sys.Fs.exists("/home/staging/HDD-001/Photos/shared.jpg")?
+        let b = std.sys.Fs.exists("/home/staging/HDD-002/Photos/shared.jpg")?
+        assert a != b
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(1000), finish: true, max_discs: 0 })?
+        assert r.verified == ["DISC-0001"]
+        assert r.drives_done.len() == 2
+        let t = totals()?
+        assert t.verified == 601 && t.queued == 0
+        assert search("shared", 5)?.len() == 2
+        // The disc holds its bytes once, under the drive whose copy was kept.
+        let on_a = std.sys.Fs.exists("/sim-drive/DISC-0001/HDD-001/Photos/shared.jpg")?
+        let on_b = std.sys.Fs.exists("/sim-drive/DISC-0001/HDD-002/Photos/shared.jpg")?
+        assert on_a != on_b && on_a == a
+    }
+}

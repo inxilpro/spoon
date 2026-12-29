@@ -209,22 +209,11 @@ pub fn split_detail(detail: str) -> (str, str) {
 
 /// The page's view of the window: what it shows on the Archive tab, as plain text.
 pub fn phone_view(a: App) -> PhoneView {
-    let copy = PhoneJob { active: !a.running.is_empty(), title: a.running.clone(), outcome: a.outcome.clone(), failed: a.failed }
-    if copy.active {
-        let p = progress_parts(a.line)
-        let elapsed = if a.step_ns != 0 && a.now_ns > a.step_ns { "${fmt_duration(a.now_ns - a.step_ns)} on this step" } else { "" }
-        let timing = step_timing(p.detail, elapsed, frozen_ns(a.line, a.line_ns, a.now_ns))
-        let (stats, current) = split_detail(p.detail)
-        copy.phase = if a.phase >= 0 { phase_name(a.phase) } else { "" }
-        copy.step = if p.fraction >= 0.0 { p.label.clone() } else { a.line.clone() }
-        copy.fraction = p.fraction
-        copy.stats = stats
-        copy.current = current
-        if timing.starts_with("(no progress") { copy.stall = "No progress for ${timing["(no progress for ".len()..timing.len() - 1]}." } else { copy.timing = timing }
-        copy.waiting = if a.picking { "The drive is scanned. Choose what to skip on the Mac, then start copying." } else { a.prompt.clone() }
-        copy.note = a.space_note.clone()
-        copy.outcome = ""
-        hold(mut copy)
+    // Every copy slot with a job or a result, in slot order, as the Archive tab shows them.
+    let copies: Vec<PhoneJob> = []
+    for c in a.copies {
+        if c.running.is_empty() && c.outcome.is_empty() { continue }
+        copies.push(copy_job(a, c))
     }
     let burn = PhoneJob { active: a.burn.active, title: "Burner", outcome: a.burn.outcome.clone(), failed: a.burn.failed }
     if burn.active {
@@ -264,7 +253,28 @@ pub fn phone_view(a: App) -> PhoneView {
         let state = if d.state == "coaster" { "set aside" } else if d.state == "verified" && d.recheck.starts_with("Check failed") { "verified, then a check failed" } else { d.state.clone() }
         discs.push(PhoneRow { label: d.label.clone(), state, size: fmt_bytes(d.used.to_u64()), at: d.at.clone(), bad: d.state == "coaster" || d.recheck.starts_with("Check failed") })
     }
-    PhoneView { ready: true, practice: a.practice, copies: [copy], burn, problem: a.problem.clone(), attention, queued, limited: a.limited, drives, discs }
+    PhoneView { ready: true, practice: a.practice, copies, burn, problem: a.problem.clone(), attention, queued, limited: a.limited, drives, discs }
+}
+
+/// One copy slot's job, or how it ended.
+priv fn copy_job(a: App, c: CopyView) -> PhoneJob {
+    let copy = PhoneJob { active: !c.running.is_empty(), title: c.running.clone(), outcome: c.outcome.clone(), failed: c.failed }
+    if !copy.active { return copy }
+    let p = progress_parts(c.line)
+    let elapsed = if c.step_ns != 0 && a.now_ns > c.step_ns { "${fmt_duration(a.now_ns - c.step_ns)} on this step" } else { "" }
+    let timing = step_timing(p.detail, elapsed, frozen_ns(c.line, c.line_ns, a.now_ns))
+    let (stats, current) = split_detail(p.detail)
+    copy.phase = if c.phase >= 0 { phase_name(c.phase) } else { "" }
+    copy.step = if p.fraction >= 0.0 { p.label.clone() } else { c.line.clone() }
+    copy.fraction = p.fraction
+    copy.stats = stats
+    copy.current = current
+    if timing.starts_with("(no progress") { copy.stall = "No progress for ${timing["(no progress for ".len()..timing.len() - 1]}." } else { copy.timing = timing }
+    copy.waiting = if c.picking { "The drive is scanned. Choose what to skip on the Mac, then start copying." } else { c.prompt.clone() }
+    copy.note = c.space_note.clone()
+    copy.outcome = ""
+    hold(mut copy)
+    copy
 }
 
 /// A job waiting for the person or for space shows that, as the window does: its last
@@ -653,16 +663,20 @@ test "a progress line's detail splits into numbers and the current file" {
 
 test "the page shows each job, what needs the person, stalls and history" {
     let a = App {}
-    a.running = "Copying HDD-004 from /Volumes/Old"
-    a.line = "copy HDD-004  [#####...............] 25.0%  250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg"
-    a.phase = 2
-    a.line_ns = 100_000_000_000
+    a.copies = [CopyView {
+        running: "Copying HDD-004 from /Volumes/Old",
+        line: "copy HDD-004  [#####...............] 25.0%  250.0 MB / 1.0 GB  25.0 MB/s  ~30s left  Photos/a.jpg",
+        phase: 2, line_ns: 100_000_000_000,
+    }, CopyView {}, CopyView { running: "Copying HDD-005 from /Volumes/Other", prompt: "", picking: true }]
     a.now_ns = 110_000_000_000
     a.burn = BurnView { active: true, prompt: "Insert a blank BD-R for DISC-0007 (93.0 GB).", line: "hash image DISC-0007  [#...] 2.6%  4.1 MB / 158.4 MB  /x/DISC-0007.iso" }
     a.burn_ns = a.now_ns
     a.ov.discs = [DiscInfo { label: "DISC-0006", state: "verified", used: 93_000_000_000, at: "2026-12-28T03:14:07Z", note: "", recheck: "" }, DiscInfo { label: "DISC-0005", state: "coaster", used: 1, at: "2026-12-27T03:14:07Z", note: "x", recheck: "" }]
     a.ov.recent = [RecentDrive { label: "HDD-003", state: "staged", files: 1200, bytes: 400_000_000_000, at: "2026-12-28T01:00:00Z" }]
     let v = phone_view(a)
+    // Each running copy is listed, in slot order; a free slot is not.
+    assert v.copies.len() == 2
+    assert v.copies[1].title.contains("HDD-005") && v.copies[1].waiting.contains("Choose what to skip")
     assert v.copies[0].phase == "Copy"
     assert v.copies[0].timing == "~30s left"
     assert v.copies[0].current == "Photos/a.jpg"
@@ -686,8 +700,7 @@ test "the page shows each job, what needs the person, stalls and history" {
     assert stuck.copies[0].timing == ""
     // Idle: how each job ended.
     let idle = App {}
-    idle.outcome = "Paused. Archive this drive again to resume."
-    idle.failed = true
+    idle.copies = [CopyView { outcome: "Paused. Archive this drive again to resume.", failed: true }]
     idle.burn = BurnView { outcome: "dd failed: bad", failed: true }
     let iv = render_live(phone_view(idle), PhoneSpace {}, 0)
     assert iv.contains(">Paused<")
