@@ -311,7 +311,7 @@ pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.every("volumes", std.time.seconds(3), .Volumes)
 }
 
-pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { Native, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     match move m {
         .Poll => {
             a.now_ns = std.sys.Clock.now()
@@ -342,12 +342,10 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                 a.show_ignored = ignored
                 a.relist()
             }
-            // Counting a big catalog takes a moment, so a running job refreshes it every 10 s.
-            if done || burned || ((a.busy() || a.burn.active) && a.polls % 40 == 0) {
-                a.reload()
-                a.scan_volumes()
-                if !a.query.trim().is_empty() { a.search() }
-            }
+            // Counting a big catalog takes seconds, so a running job refreshes it every 10 s, on
+            // the reader's thread; the window keeps drawing meanwhile.
+            if done || burned || ((a.busy() || a.burn.active) && a.polls % 40 == 0) { a.ask_refresh(refresh) }
+            if a.take_refresh(refresh) { a.scan_volumes() }
             a.sync_web(web)
         },
         .Volumes => a.scan_volumes(),
@@ -1076,27 +1074,150 @@ priv fn App.relist(mut a: App) needs { sql.Db } {
 }
 
 priv fn App.search(mut a: App) needs { sql.Db } {
-    let q = a.query.clone()
-    let (hits, problem) = try { (search(q, SEARCH_MAX)?, "") } catch {
-        BadQuery { reason } => (Vec.new<Hit>(), reason),
-        e => (Vec.new<Hit>(), "Cannot search the catalog: ${catalog_error_text(e)}."),
-    }
+    let (hits, problem) = search_hits(a.query)
     a.hits = hits
     a.query_error = problem
 }
 
+/// The hits for typed text `q`, or why it cannot search.
+priv fn search_hits(q: str) -> (Vec<Hit>, str) needs { sql.Db } {
+    try { (search(q, SEARCH_MAX)?, "") } catch {
+        BadQuery { reason } => (Vec.new<Hit>(), reason),
+        e => (Vec.new<Hit>(), "Cannot search the catalog: ${catalog_error_text(e)}."),
+    }
+}
+
+/// The window's timed refresh, read on a thread of its own. Counting a catalog of millions of
+/// files takes seconds while a copy writes beside it, and on the window's thread that froze the
+/// window: it could not draw, take a click or come to the front. The window asks for a read
+/// (`want`), keeps drawing, and takes what the reader found on a later poll.
+pub struct Refresh {
+    pub quit: bool = false
+    /// Bumped by each request; the reader reads when it differs from `read`.
+    pub want: u64 = 0
+    pub read: u64 = 0
+    /// What to read: the folder being browsed and the search typed when the window asked.
+    pub drive_id: i64 = 0
+    pub folder: str = ""
+    pub ignored: bool = false
+    pub query: str = ""
+    /// What the reader found, until the window takes it.
+    pub got: Option<Fresh> = .None
+}
+
+/// One refresh's reads, with what they were read for.
+pub struct Fresh {
+    pub ov: Option<Overview> = .None
+    pub listing: Listing = Listing {}
+    pub hits: Vec<Hit> = []
+    pub query_error: str = ""
+    pub problem: str = ""
+    pub drive_id: i64 = 0
+    pub folder: str = ""
+    pub ignored: bool = false
+    pub query: str = ""
+}
+
+/// Reads the catalog for the window whenever it asks, until it closes. Only reads.
+pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db, std.tasks.Tasks } {
+    loop {
+        let ask = std.sync.Shared.with_mutex<Refresh, (bool, u64, i64, str, bool, str)>(refresh, |mut x: Refresh| -> (bool, u64, i64, str, bool, str) {
+            (x.quit, if x.want != x.read { x.want } else { 0 }, x.drive_id, x.folder.clone(), x.ignored, x.query.clone())
+        })
+        let (quit, want, id, folder, ignored, query) = ask
+        if quit { break }
+        if want == 0 {
+            let _ = try std.tasks.sleep(std.time.millis(50))
+            continue
+        }
+        let fresh = Fresh { drive_id: id, folder: folder.clone(), ignored, query: query.clone() }
+        let r = try {
+            let ov = overview()?
+            let listing = if id != 0 { list_folder(id, folder, ignored)? } else { Listing {} }
+            (ov, listing)
+        }
+        match move r {
+            .Ok(got) => {
+                let (ov, listing) = got
+                fresh.ov = .Some(ov)
+                fresh.listing = listing
+            },
+            .Err(e) => fresh.problem = "Cannot read the catalog: ${catalog_error_text(e)}.",
+        }
+        if !query.trim().is_empty() {
+            let (hits, problem) = search_hits(query)
+            fresh.hits = hits
+            fresh.query_error = problem
+        }
+        std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
+            x.read = want
+            x.got = .Some(fresh)
+        })
+    }
+}
+
+/// Asks the reader to read the catalog again for what the window shows now.
+priv fn App.ask_refresh(a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
+    let id = a.drive_id
+    let folder = a.folder.clone()
+    let ignored = a.show_ignored
+    let query = a.query.clone()
+    std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
+        x.want += 1
+        if x.want == 0 { x.want = 1 }
+        x.drive_id = id
+        x.folder = folder
+        x.ignored = ignored
+        x.query = query
+    })
+}
+
+/// Takes what the reader found, if anything, and shows the parts that still match what the
+/// window shows: a folder or search the person changed since keeps what they asked for.
+/// Returns whether it took a refresh.
+priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let got = std.sync.Shared.with_mutex<Refresh, Option<Fresh>>(refresh, |mut x: Refresh| -> Option<Fresh> { std.mem.replace(mut x.got, .None) })
+    let .Some(f) = move got else { return false }
+    if move f.ov is .Some(ov) {
+        a.ov = ov
+        let h = home_for(a.practice)
+        let catalog: u64 = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
+        a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - catalog
+        if f.drive_id == a.drive_id && f.folder == a.folder && f.ignored == a.show_ignored { a.listing = f.listing }
+        a.problem = ""
+    } else {
+        a.problem = f.problem
+    }
+    if !f.query.trim().is_empty() && f.query == a.query {
+        a.hits = f.hits
+        a.query_error = f.query_error
+    }
+    true
+}
+
 /// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
 /// (true). The window keeps one connection open: opening one checks the whole file.
-pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     app.limited = std.sys.Fs.exists(h.limit_file()) ?? false
     let problem = ""
     let r1 = try {
         std.sys.Fs.make_dir_all(h.root)?
-        provide { sql.sqlite.Open(h.catalog(), .{}) } {
+        // Reads go to read-only connections, so a click's read does not wait behind the
+        // reader's refresh on the one writer connection.
+        provide { sql.sqlite.Open(h.catalog(), readers: 2) } {
             prepare_catalog()?
             let here = h.clone()
             std.sync.Shared.with_mutex<Board, ()>(copies[0], |mut b: Board| { b.fill_home = .Some(here) })
-            turns(mut app, mut r, copies, burner, web)
+            let refresh = std.sync.Shared.new_mutex<Refresh>(Refresh {})
+            let more = false
+            scope {
+                let t = fork { catalog_reader(refresh) }
+                more = turns(mut app, mut r, copies, burner, web, refresh)
+                std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
+                t.join_ok()
+            }
+            std.sync.Shared.release_mutex(move refresh)
+            more
         }
     } catch {
         std.sys.IoError { kind, path } => { problem = "Cannot open the catalog: ${kind.message()}: $path"; false },
@@ -1108,19 +1229,28 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
     let r2 = try {
         provide { sql.sqlite.Memory } {
             prepare_catalog()?
-            turns(mut app, mut r, copies, burner, web)
+            let refresh = std.sync.Shared.new_mutex<Refresh>(Refresh {})
+            let more = false
+            scope {
+                let t = fork { catalog_reader(refresh) }
+                more = turns(mut app, mut r, copies, burner, web, refresh)
+                std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
+                t.join_ok()
+            }
+            std.sync.Shared.release_mutex(move refresh)
+            more
         }
     } catch { _ => false }
     r2
 }
 
-priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let keep = app.problem.clone()
     app.label_mm = load_label_length()
     app.reload()
     if !keep.is_empty() { app.problem = keep }
     app.scan_volumes()
-    while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, copies, burner, web) }) {
+    while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, copies, burner, web, refresh) }) {
         if app.reopen {
             app.reopen = false
             return true

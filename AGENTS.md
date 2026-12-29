@@ -57,7 +57,8 @@ Layout (all `namespace spoon` except `src/gui/`):
   linked by the Mac's Bonjour name (`local_host`) so a bookmark survives a new address,
   and `web_measure` sizes staging and images. Off until turned on in the window.
 - `app.blood`, `app_view.blood`, `browse.blood`: the window's state and updates, its drawing,
-  and the catalog queries for browsing. `gui/main.blood` (`spoon.gui.main`) starts both threads.
+  and the catalog queries for browsing. The window's timed catalog refresh runs on a reader thread
+  (`catalog_reader`, asked through `Refresh`), so a big catalog never stalls the window. `gui/main.blood` (`spoon.gui.main`) starts both threads.
   `mac/` holds Info.plist and the icon.
 
 Every long step reports progress through `Progress` (`progress.blood`); keep it that way, and keep
