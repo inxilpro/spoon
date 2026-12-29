@@ -284,6 +284,8 @@ test "a staged copy that is gone is copied again from its drive, or left off the
         assert r.verified == ["DISC-0001"]
         assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/a.jpg")? == "photo a"
         assert !std.sys.Fs.exists("/sim-drive/DISC-0001/HDD-001/Photos/b.jpg")?
+        // The disc's README counts the file it holds, not the one left off it.
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/README.txt")?.contains("holds 1 files")
         assert problem_count(1)? == 1
         assert search("photos b", 5)?[0].state == "lost"
     }
@@ -830,5 +832,24 @@ test "a disc planned again after spoiling a blank does not take that blank's num
         set_image(again.id, "/image", 5, "")?
         assert spoil_blank(get_disc(again.id)?, "burn failed")?
         assert disc_states()? == "DISC-0001 blank 1=coaster DISC-0002=built DISC-0002 blank 1=coaster"
+    }
+}
+
+test "a disc left with no files is dropped, not burned" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // The staged copies are deleted and the drive is unplugged: no file is left to burn.
+        std.sys.Fs.remove_tree("/home/staging/HDD-001")?
+        std.sys.Fs.remove_tree("/src")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.verified.is_empty()
+        assert disc_states()? == ""
+        assert !std.sys.Fs.exists("/sim-drive/DISC-0001")?
+        // The drive's three files are listed as not archived, and the run says so before it ends.
+        assert problem_count(1)? == 3
+        assert r.drives_done == ["HDD-001"]
     }
 }

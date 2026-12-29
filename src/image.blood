@@ -5,7 +5,8 @@ namespace spoon
 /// reads every file back against the catalog before any disc is spent on it.
 ///
 /// Returns the image size, or `.None` when the image came out bigger than the disc (the
-/// catalog copy grew); the disc is then unplanned so its files are planned again.
+/// catalog copy grew); the disc is then unplanned so its files are planned again. A disc whose
+/// files were all left off it (see `mend_staged`) is dropped, and the size is 0.
 pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let src = std.path.join(h.images(), d.label)
     if std.sys.Fs.exists(src)? { std.sys.Fs.remove_tree(src)? }
@@ -49,11 +50,20 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
             set_piece_sha(p.id, sha)?
         }
     }
+    // Files left off the disc are not on it, and a disc with none left would spend a blank
+    // on a README.
+    let placed = pieces_of(d.id)?.len()
+    if placed == 0 {
+        std.sys.Fs.remove_tree(src)?
+        say_err("${d.label} has no file left to burn, so it is dropped")
+        unplan(d.id, "no file left to burn")?
+        return .Some(0)
+    }
     let inventory = std.path.join(src, "INVENTORY.tsv")
     let readme_path = std.path.join(src, "README.txt")
     let catalog_copy = std.path.join(src, "catalog.sqlite.gz")
     write_inventory(inventory, d.label)?
-    std.sys.write_text(readme_path, readme(d.label, pieces.len(), now_text()))?
+    std.sys.write_text(readme_path, readme(d.label, placed, now_text()))?
     let (raw, gz) = copy_catalog(h, catalog_copy)?
     set_catalog_sizes(d.id, raw, gz)?
     let meta = ""

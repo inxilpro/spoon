@@ -252,6 +252,8 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
             spoiled(d, "verify failed: ${problems.len()} problems, first: ${problems[0]}", mut report)?
         }
     }
+    // Files left off a disc can finish a drive without any disc being verified.
+    for label in close_done_drives()? { drive_done(h, label, mut report)? }
     report
 }
 
