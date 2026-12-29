@@ -363,6 +363,8 @@ pub enum SkipKind {
     Renamed,
     /// The person chose to leave it out before the copy (see `pick.blood`).
     Picked,
+    /// The person kept it, inside a folder they chose to leave out. Not a skip: it is copied.
+    Kept,
 }
 
 pub fn SkipKind.text(k: SkipKind) -> str {
@@ -376,6 +378,7 @@ pub fn SkipKind.text(k: SkipKind) -> str {
         .Special => "special",
         .Renamed => "renamed",
         .Picked => "picked",
+        .Kept => "kept",
     }
 }
 
@@ -399,11 +402,9 @@ pub fn finish_pass(drive_id: i64, failed: u64) needs { sql.Db, std.sys.Clock } f
     log_event("drive", "staged drive $drive_id")?
 }
 
-/// What the person chose to leave out of a drive on its last pass.
-pub fn picked_paths(drive_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<str> = []
-    for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id AND kind = 'picked' ORDER BY id".query_as<SkipRow>()? { out.push(r.path.clone()) }
-    out
+/// What the person chose to leave out of a drive on its last pass, and what they kept inside it.
+pub fn pick_marks(drive_id: i64) -> Vec<SkipRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $drive_id AND kind IN ('picked', 'kept') ORDER BY id".query_as<SkipRow>()?
 }
 
 /// Opens a copied drive for another pass, which copies items the person had left out and then

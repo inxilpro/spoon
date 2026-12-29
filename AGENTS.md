@@ -18,8 +18,10 @@ Layout (all `namespace spoon` except `src/gui/`):
   size and date ranges, and the advanced search's form (`SearchForm`, `form_of`). Pure; tested
   directly.
 - `pick.blood`: the pick step between scan and copy: the drive as a size tree, the person's
-  picks, and the scan without them. Picks are `skipped` rows of kind `picked`; the next pass
-  (including Archive again on a staged drive) starts with them chosen. Pure; tested directly.
+  picks, and the scan without them. A folder can be skipped with items inside it kept; each item
+  follows its nearest mark. Picks are `skipped` rows of kind `picked` (sized by what they leave
+  out) and keeps inside them rows of kind `kept`; the next pass (including Archive again on a
+  staged drive) starts with them chosen. Pure; tested directly.
 - `pack.blood`: placing contents on discs and splitting files bigger than a disc. Pure; tested directly.
 - `discs.blood`: disc and piece records: planning, settling a verified disc, coasters. A split
   file keeps its first cut: parts waiting for a disc sit in `requeued`, and a file is verified

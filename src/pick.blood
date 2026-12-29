@@ -1,9 +1,10 @@
 namespace spoon
 
 // The pick step between a drive's scan and its copy: the drive's folders and files by size,
-// for the person to choose what to leave out. Nothing is left out unless they choose it; what
-// they choose is recorded as `picked` skips and comes back chosen on the drive's next pass.
-// Pure; tested directly.
+// for the person to choose what to leave out. Nothing is left out unless they choose it. They
+// can skip a folder and keep items inside it: each item follows its nearest mark, a skip or a
+// keep, and the drive's root is kept. What they choose is recorded as `picked` and `kept` rows
+// and comes back chosen on the drive's next pass. Pure; tested directly.
 
 /// One folder or file the scan found.
 pub struct PickNode {
@@ -20,10 +21,15 @@ pub struct PickNode {
     /// them out of the archive.
     pub copied: u64 = 0,
     pub copied_files: u64 = 0,
+    /// The person's mark on it: skipped, or kept inside a skipped folder. At most one is set,
+    /// and only where it changes something.
     pub picked: bool = false,
-    /// How many picked items are inside it, and their bytes.
-    pub picked_below: u64 = 0,
-    pub skipped_below: u64 = 0,
+    pub kept: bool = false,
+    /// Whether the marks leave it out, from its nearest mark (`recount`).
+    pub out: bool = false,
+    /// Its bytes the marks leave out, and how many marks are inside it.
+    pub skipped: u64 = 0,
+    pub marks_below: u64 = 0,
 }
 
 pub struct PickTree {
@@ -34,16 +40,19 @@ pub struct PickTree {
     pub of_entry: Vec<u64> = [],
     /// Folder nodes by path on the drive.
     pub dirs: Map<str, u64> = Map.new(),
-    /// What the picks leave out: items, and the files and bytes that will not be copied.
+    /// What the picks leave out: skipped items, items kept inside them, and the files and bytes
+    /// that will not be copied.
     pub picks: u64 = 0,
+    pub keeps: u64 = 0,
     pub saved_files: u64 = 0,
     pub saved_bytes: u64 = 0,
 }
 
-/// How a row stands: kept, picked, kept with something inside it picked, or inside a picked
-/// folder (and so left out with it).
+/// How a row stands: kept, picked, kept with something inside it picked, inside a picked folder
+/// (and so left out with it), or kept although the folder above it is picked. A picked row, or
+/// one inside a pick, may still have items kept inside it; its `left` says how much.
 @derive(Copy, Eq, Show)
-pub enum PickMark { Kept, Picked, Partly, Inside }
+pub enum PickMark { Kept, Picked, Partly, Inside, Excepted }
 
 /// One row of the picker.
 @derive(Eq, Show)
@@ -80,20 +89,22 @@ pub struct PickView {
     pub more: u64 = 0,
     pub more_bytes: u64 = 0,
     /// The folder's own size and what the picks keep of it, whether it is skipped (itself or
-    /// with a folder above it), and the pick that skips it.
+    /// with a folder above it), the nearest pick at or above it, and how it stands.
     pub folder_bytes: u64 = 0,
     pub folder_left: u64 = 0,
     pub folder_inside: bool = false,
     pub folder_pick: Option<u64> = .None,
+    pub folder_mark: PickMark = .Kept,
     /// The whole drive, and what earlier passes copied of it.
     pub files: u64 = 0,
     pub bytes: u64 = 0,
     pub copied: u64 = 0,
     pub copied_files: u64 = 0,
     pub picks: u64 = 0,
+    pub keeps: u64 = 0,
     pub saved_files: u64 = 0,
     pub saved_bytes: u64 = 0,
-    /// Every pick, biggest first, for review.
+    /// Every pick and keep, biggest first, for review.
     pub chosen: Vec<PickRow> = [],
 }
 
@@ -212,46 +223,40 @@ pub fn PickTree.find(t: PickTree, path: str) -> Option<u64> {
     .None
 }
 
-/// Whether a folder above `node` is picked.
-pub fn PickTree.inside_pick(t: PickTree, node: u64) -> bool {
-    let at = node
-    while at != 0 {
-        at = t.nodes[at].parent
-        if t.nodes[at].picked { return true }
-    }
-    false
-}
-
-priv fn PickTree.set(mut t: PickTree, node: u64, on: bool) {
-    if t.nodes[node].picked == on { return }
-    t.nodes[node].picked = on
-    let files = t.nodes[node].files - t.nodes[node].copied_files
-    let saved = t.nodes[node].bytes - t.nodes[node].copied
-    if on {
-        t.picks += 1
-        t.saved_files += files
-        t.saved_bytes += saved
-    } else {
-        t.picks -= 1
-        t.saved_files -= files
-        t.saved_bytes -= saved
-    }
-    // Picking a folder first puts back the picks inside it, so no byte counts twice.
-    let bytes = t.nodes[node].bytes
-    let at = node
-    while at != 0 {
-        at = t.nodes[at].parent
-        if on {
-            t.nodes[at].picked_below += 1
-            t.nodes[at].skipped_below += bytes
-        } else {
-            t.nodes[at].picked_below -= 1
-            t.nodes[at].skipped_below -= bytes
+/// Settles every node's state and the totals from the marks. A parent comes before its
+/// children, so one pass down settles what each node's nearest mark says, and one pass up sums
+/// what is left out.
+priv fn PickTree.recount(mut t: PickTree) {
+    let n = t.nodes.len()
+    t.picks = 0
+    t.keeps = 0
+    t.saved_files = 0
+    t.saved_bytes = 0
+    for i in 0..n {
+        let above = i != 0 && t.nodes[t.nodes[i].parent].out
+        t.nodes[i].out = if t.nodes[i].picked { true } else if t.nodes[i].kept { false } else { above }
+        t.nodes[i].skipped = 0
+        t.nodes[i].marks_below = 0
+        if t.nodes[i].picked { t.picks += 1 }
+        if t.nodes[i].kept { t.keeps += 1 }
+        if !t.nodes[i].dir && t.nodes[i].out {
+            t.nodes[i].skipped = t.nodes[i].bytes
+            t.saved_files += t.nodes[i].files - t.nodes[i].copied_files
+            t.saved_bytes += t.nodes[i].bytes - t.nodes[i].copied
         }
     }
+    let i = n
+    while i > 1 {
+        i -= 1
+        let p = t.nodes[i].parent
+        t.nodes[p].skipped += t.nodes[i].skipped
+        t.nodes[p].marks_below += t.nodes[i].marks_below
+        if t.nodes[i].picked || t.nodes[i].kept { t.nodes[p].marks_below += 1 }
+    }
 }
 
-/// The picked folder that skips `node`: itself, or the folder above it.
+/// The nearest skipped item at or above `node`: the pick that leaves it out, or, for an item
+/// kept inside a skipped folder, the pick it is kept from.
 pub fn PickTree.pick_of(t: PickTree, node: u64) -> Option<u64> {
     let at = node
     loop {
@@ -261,48 +266,88 @@ pub fn PickTree.pick_of(t: PickTree, node: u64) -> Option<u64> {
     }
 }
 
-/// Leaves `node` out of the copy, or puts it back. Picking a folder replaces the picks inside
-/// it. Nothing happens to the root, or to an item inside a picked folder (put the folder back
-/// first).
+/// Leaves `node` out of the copy, or keeps it: it and everything in it become the other, which
+/// replaces the picks and keeps inside it. Keeping an item inside a skipped folder makes it an
+/// exception that is copied while the rest of the folder is not. Nothing happens to the root.
 pub fn PickTree.toggle(mut t: PickTree, node: u64) {
-    if node == 0 || node >= t.nodes.len() || t.inside_pick(node) { return }
-    if t.nodes[node].picked {
-        t.set(node, false)
-        return
+    if node == 0 || node >= t.nodes.len() { return }
+    let skip = !t.nodes[node].out
+    t.unmark(node)
+    let above = t.nodes[t.nodes[node].parent].out
+    if skip && !above { t.nodes[node].picked = true }
+    if !skip && above { t.nodes[node].kept = true }
+    t.recount()
+}
+
+/// Takes every mark off `node` and the items in it.
+priv fn PickTree.unmark(mut t: PickTree, node: u64) {
+    let todo: Vec<u64> = [node]
+    while (try todo.pop()).ok() is .Some(i) {
+        t.nodes[i].picked = false
+        t.nodes[i].kept = false
+        if t.nodes[i].marks_below > 0 { for c in t.nodes[i].children { todo.push(c) } }
     }
-    if t.nodes[node].picked_below > 0 {
-        let todo: Vec<u64> = []
-        for c in t.nodes[node].children { todo.push(c) }
-        while (try todo.pop()).ok() is .Some(i) {
-            if t.nodes[i].picked { t.set(i, false) }
-            if t.nodes[i].picked_below > 0 { for c in t.nodes[i].children { todo.push(c) } }
+}
+
+/// Leaves the item at `path` out (`skip`) or keeps it, when the scan found it.
+pub fn PickTree.set_path(mut t: PickTree, path: str, skip: bool) {
+    let .Some(n) = t.find(path) else { return }
+    if t.nodes[n].out != skip { t.toggle(n) }
+}
+
+/// Starts from an earlier pass's choice, its `picked` and `kept` records. A record of an item
+/// gone from the drive is dropped, and so is one that no longer changes anything, such as a
+/// keep whose skipped folder is kept now.
+pub fn PickTree.restore(mut t: PickTree, marks: [SkipRow]) {
+    for s in marks {
+        let .Some(n) = t.find(s.path) else { continue }
+        if n == 0 { continue }
+        if s.kind == SkipKind.Picked.text() {
+            t.nodes[n].picked = true
+            t.nodes[n].kept = false
+        } else if s.kind == SkipKind.Kept.text() {
+            t.nodes[n].kept = true
+            t.nodes[n].picked = false
         }
     }
-    t.set(node, true)
+    // Parents first: a mark that says what the folder above it already says goes.
+    for i in 0..t.nodes.len() {
+        let above = i != 0 && t.nodes[t.nodes[i].parent].out
+        if t.nodes[i].picked && above { t.nodes[i].picked = false }
+        if t.nodes[i].kept && !above { t.nodes[i].kept = false }
+        t.nodes[i].out = if t.nodes[i].picked { true } else if t.nodes[i].kept { false } else { above }
+    }
+    t.recount()
 }
 
-/// Picks the item at `path` when the scan found it; an earlier pass's pick that is gone from
-/// the drive, or already inside another pick, is dropped.
-pub fn PickTree.pick_path(mut t: PickTree, path: str) {
-    let .Some(n) = t.find(path) else { return }
-    if !t.nodes[n].picked { t.toggle(n) }
-}
-
-/// Puts every pick back.
+/// Keeps everything.
 pub fn PickTree.clear(mut t: PickTree) {
-    for i in 0..t.nodes.len() { if t.nodes[i].picked { t.set(i, false) } }
+    for i in 0..t.nodes.len() {
+        t.nodes[i].picked = false
+        t.nodes[i].kept = false
+    }
+    t.recount()
 }
 
-/// The bytes of `node` the picks keep; `inside` when a folder above it is picked.
-priv fn PickTree.kept(t: PickTree, node: u64, inside: bool) -> u64 {
-    if inside || t.nodes[node].picked { 0 } else { t.nodes[node].bytes - t.nodes[node].skipped_below }
-}
+/// The bytes of `node` the picks keep.
+priv fn PickTree.kept(t: PickTree, node: u64) -> u64 { t.nodes[node].bytes - t.nodes[node].skipped }
 
-priv fn PickTree.row(t: PickTree, node: u64, inside: bool) -> PickRow {
+priv fn PickTree.mark(t: PickTree, node: u64) -> PickMark {
     let n = t.nodes[node]
-    let mark = if inside { PickMark.Inside } else if n.picked { PickMark.Picked } else if n.picked_below > 0 { PickMark.Partly } else { PickMark.Kept }
-    let left = t.kept(node, inside)
-    PickRow { node, name: n.name.clone(), path: t.path(node), dir: n.dir, files: n.files, bytes: n.bytes, copied: n.copied, left, mark }
+    if n.out {
+        if n.picked { PickMark.Picked } else { PickMark.Inside }
+    } else if n.kept {
+        PickMark.Excepted
+    } else if n.skipped > 0 {
+        PickMark.Partly
+    } else {
+        PickMark.Kept
+    }
+}
+
+priv fn PickTree.row(t: PickTree, node: u64) -> PickRow {
+    let n = t.nodes[node]
+    PickRow { node, name: n.name.clone(), path: t.path(node), dir: n.dir, files: n.files, bytes: n.bytes, copied: n.copied, left: t.kept(node), mark: t.mark(node) }
 }
 
 /// What the window shows with `folder` open: its items by what the picks keep of them, biggest
@@ -310,11 +355,10 @@ priv fn PickTree.row(t: PickTree, node: u64, inside: bool) -> PickRow {
 pub fn PickTree.view(t: PickTree, folder: u64) -> PickView {
     let f = if folder < t.nodes.len() && t.nodes[folder].dir { folder } else { 0 }
     if t.nodes.is_empty() { return t.view_in(f, []) }
-    let inside = t.pick_of(f) is .Some(_)
     let order: Vec<u64> = t.nodes[f].children.clone()
     order.sort_by { a, b =>
-        let la = t.kept(a, inside)
-        let lb = t.kept(b, inside)
+        let la = t.kept(a)
+        let lb = t.kept(b)
         if la != lb { lb.cmp(la) } else if t.nodes[a].bytes != t.nodes[b].bytes { t.nodes[b].bytes.cmp(t.nodes[a].bytes) } else { t.nodes[a].name.cmp(t.nodes[b].name) }
     }
     t.view_in(f, order)
@@ -336,7 +380,7 @@ pub fn PickTree.refresh(t: PickTree, folder: u64, rows: [u64]) -> PickView {
 
 priv fn PickTree.view_in(t: PickTree, folder: u64, order: Vec<u64>) -> PickView {
     let f = folder
-    let out = PickView { label: t.label.clone(), folder: f, picks: t.picks, saved_files: t.saved_files, saved_bytes: t.saved_bytes }
+    let out = PickView { label: t.label.clone(), folder: f, picks: t.picks, keeps: t.keeps, saved_files: t.saved_files, saved_bytes: t.saved_bytes }
     if t.nodes.is_empty() { return out }
     let root = t.nodes[0]
     out.files = root.files
@@ -345,9 +389,9 @@ priv fn PickTree.view_in(t: PickTree, folder: u64, order: Vec<u64>) -> PickView 
     out.copied_files = root.copied_files
     out.folder_bytes = t.nodes[f].bytes
     out.folder_pick = t.pick_of(f)
-    let inside = out.folder_pick is .Some(_)
-    out.folder_inside = inside
-    out.folder_left = t.kept(f, inside)
+    out.folder_inside = t.nodes[f].out
+    out.folder_mark = t.mark(f)
+    out.folder_left = t.kept(f)
     let up: Vec<u64> = []
     let at = f
     loop {
@@ -362,74 +406,106 @@ priv fn PickTree.view_in(t: PickTree, folder: u64, order: Vec<u64>) -> PickView 
     }
     for c in order {
         if out.rows.len() < PICK_ROWS {
-            out.rows.push(t.row(c, inside))
+            out.rows.push(t.row(c))
         } else {
             out.more += 1
             out.more_bytes += t.nodes[c].bytes
         }
     }
-    let picked: Vec<u64> = []
-    for n in 0..t.nodes.len() { if t.nodes[n].picked { picked.push(n) } }
-    picked.sort_by { a, b => t.nodes[b].bytes.cmp(t.nodes[a].bytes) }
-    for n in picked { out.chosen.push(t.row(n, false)) }
+    let marked: Vec<u64> = []
+    for n in 0..t.nodes.len() { if t.nodes[n].picked || t.nodes[n].kept { marked.push(n) } }
+    marked.sort_by { a, b => t.nodes[b].bytes.cmp(t.nodes[a].bytes) }
+    for n in marked { out.chosen.push(t.row(n)) }
     out
 }
 
-/// For each scanned file, in scan order, whether a pick leaves it out.
+/// For each scanned file, in scan order, whether the picks leave it out.
 pub fn PickTree.left_out(t: PickTree) -> Vec<bool> {
-    // A parent comes before its children, so one pass settles every node.
-    let out_node: Vec<bool> = Vec.filled(t.nodes.len(), false)
-    for i in 0..t.nodes.len() {
-        out_node[i] = t.nodes[i].picked || (i != 0 && out_node[t.nodes[i].parent])
-    }
     let out: Vec<bool> = []
-    for n in t.of_entry { out.push(out_node[n]) }
+    for n in t.of_entry { out.push(t.nodes[n].out) }
     out
 }
 
-/// The catalog's record of each pick: what the person left out, with its size on the drive.
+/// The catalog's record of the person's choice: a `picked` row for each skip and a `kept` row
+/// for each item kept inside a skipped folder. Each file counts once, toward its nearest mark,
+/// so a skip's files and bytes are what it leaves out and a keep's are what it keeps.
 pub fn PickTree.skips(t: PickTree) -> Vec<Skip> {
+    let n = t.nodes.len()
+    let gov: Vec<u64> = Vec.filled(n, 0)
+    let files: Vec<u64> = Vec.filled(n, 0)
+    let bytes: Vec<u64> = Vec.filled(n, 0)
+    let copied: Vec<u64> = Vec.filled(n, 0)
+    let keeps: Vec<u64> = Vec.filled(n, 0)
+    for i in 1..n {
+        let p = t.nodes[i].parent
+        let marked = t.nodes[i].picked || t.nodes[i].kept
+        if t.nodes[i].kept && gov[p] != 0 { keeps[gov[p]] += 1 }
+        gov[i] = if marked { i } else { gov[p] }
+        let g = gov[i]
+        if g != 0 && !t.nodes[i].dir {
+            files[g] += t.nodes[i].files
+            bytes[g] += t.nodes[i].bytes
+            copied[g] += t.nodes[i].copied
+        }
+    }
     let out: Vec<Skip> = []
-    for i in 0..t.nodes.len() {
-        let n = t.nodes[i]
-        if !n.picked { continue }
-        let reason = if n.copied == 0 { PICKED_REASON.clone() } else { "$PICKED_REASON; ${fmt_bytes(n.copied)} an earlier pass copied stays archived" }
-        out.push(Skip { rel: t.path(i), kind: .Picked, reason, files: n.files, bytes: n.bytes })
+    for i in 1..n {
+        if t.nodes[i].kept {
+            out.push(Skip { rel: t.path(i), kind: .Kept, reason: KEPT_REASON.clone(), files: files[i], bytes: bytes[i] })
+            continue
+        }
+        if !t.nodes[i].picked { continue }
+        let reason = PICKED_REASON.clone()
+        if keeps[i] > 0 { reason.push("; except ${count(keeps[i].to_i64(), "item")} you kept (${fmt_bytes(t.kept(i))})") }
+        if copied[i] > 0 { reason.push("; ${fmt_bytes(copied[i])} an earlier pass copied stays archived") }
+        out.push(Skip { rel: t.path(i), kind: .Picked, reason, files: files[i], bytes: bytes[i] })
     }
     out
 }
 
 pub const PICKED_REASON: str = "left out by you"
+pub const KEPT_REASON: str = "kept by you from a folder you left out"
 
 /// Takes what the picks leave out from a scan: their files go, and so do the scan's notes
-/// about things inside them (empty folders, links, folders it could not read), since the
-/// person chose to leave all of that out. The picks join the scan's skips.
+/// about things they leave out (empty folders, links, folders it could not read), since the
+/// person chose to leave all of that out. The picks and keeps join the scan's skips.
 pub fn without_picks(move sc: Scan, t: PickTree) -> Scan {
-    let skips = t.skips()
-    if skips.is_empty() { return sc }
+    let marks = t.skips()
+    if marks.is_empty() { return sc }
     let gone = t.left_out()
-    let out = Scan { files: [], skipped: [], bytes: 0 }
+    let out = sc
+    let files = std.mem.replace(mut out.files, [])
+    let notes = std.mem.replace(mut out.skipped, [])
+    out.bytes = 0
     let i: u64 = 0
-    for e in move sc.files {
+    for e in move files {
         let drop = i < gone.len() && gone[i]
         i += 1
         if drop { continue }
         out.bytes += e.size
         out.files.push(e)
     }
-    for s in move sc.skipped {
-        if !under_any(skips, s.rel) { out.skipped.push(s) }
+    for s in move notes {
+        if !left_out_by(marks, s.rel) { out.skipped.push(s) }
     }
-    for s in move skips { out.skipped.push(s) }
+    for s in move marks { out.skipped.push(s) }
     out
 }
 
-/// Whether `rel` is one of the skips' paths or inside one.
-priv fn under_any(skips: [Skip], rel: str) -> bool {
-    for s in skips {
-        if rel == s.rel || rel.starts_with("${s.rel}/") { return true }
+/// Whether the person's marks leave `rel` out: the nearest pick or keep at or above it is a
+/// pick.
+pub fn left_out_by(marks: [Skip], rel: str) -> bool {
+    let best: u64 = 0
+    let out = false
+    for s in marks {
+        if s.kind != SkipKind.Picked && s.kind != SkipKind.Kept { continue }
+        if s.rel.len() + 1 <= best { continue }
+        if rel == s.rel || rel.starts_with("${s.rel}/") {
+            best = s.rel.len() + 1
+            out = s.kind == SkipKind.Picked
+        }
     }
-    false
+    out
 }
 
 priv fn entry(rel: str, size: u64) -> Entry {
@@ -484,9 +560,6 @@ test "picking a folder replaces picks inside it, and putting it back keeps nothi
     assert t.saved_bytes == 5900
     assert t.saved_files == 2
     assert t.view(video).rows[0].mark == PickMark.Inside
-    // An item inside a picked folder cannot be picked on its own.
-    t.toggle(tape1)
-    assert t.picks == 1
     t.toggle(video)
     assert t.picks == 0
     assert t.saved_bytes == 0
@@ -499,9 +572,9 @@ test "picking a folder replaces picks inside it, and putting it back keeps nothi
 
 test "picks leave their files and the notes inside them out of the scan, and nothing else" {
     let t = sample_tree()
-    t.pick_path("Video/Old")
-    t.pick_path("Photos/b.jpg")
-    t.pick_path("Gone/away.mov")
+    t.set_path("Video/Old", true)
+    t.set_path("Photos/b.jpg", true)
+    t.set_path("Gone/away.mov", true)
     assert t.picks == 2
     let files: Vec<Entry> = [
         entry("Video/tape1.dv", 5000), entry("Video/tape2.dv", 3000), entry("Video/Old/tape0.dv", 900),
@@ -544,8 +617,8 @@ test "a folder sorts by what the picks keep of it, and the open folder can be sk
     let video = t.find("Video").get()?
     let old = t.find("Video/Old").get()?
     assert t.view(0).rows[0].name == "Video"
-    t.pick_path("Video/tape1.dv")
-    t.pick_path("Video/tape2.dv")
+    t.set_path("Video/tape1.dv", true)
+    t.set_path("Video/tape2.dv", true)
     let v = t.view(0)
     assert v.rows[0].name == "Music"
     assert v.rows[1].name == "Video"
@@ -572,4 +645,126 @@ test "a folder sorts by what the picks keep of it, and the open folder can be sk
     t.toggle(video)
     assert t.view(0).folder_left == 10107
     assert t.view(0).rows[0].name == "Video"
+}
+
+priv fn mark_row(rel: str, kind: SkipKind) -> SkipRow {
+    SkipRow { path: rel.clone(), kind: kind.text(), reason: "", files: 0, bytes: 0 }
+}
+
+test "a skipped folder can keep a few items, and only those are copied" {
+    let files = [
+        entry("Video/tape1.dv", 5000), entry("Video/tape2.dv", 3000), entry("Video/Old/tape0.dv", 900),
+        entry("Video/Old/tape00.dv", 40), entry("Video/Old/keep.txt", 3), entry("notes.txt", 7),
+    ]
+    let t = pick_tree("HDD-001", files, Map.new())
+    let video = t.find("Video").get()?
+    let old = t.find("Video/Old").get()?
+    let tape2 = t.find("Video/tape2.dv").get()?
+    t.toggle(video)
+    // Unticking a file and a folder inside the skipped folder keeps them, and only them.
+    t.toggle(tape2)
+    t.toggle(old)
+    assert t.picks == 1
+    assert t.keeps == 2
+    assert t.saved_bytes == 5000
+    assert t.saved_files == 1
+    assert t.left_out() == [true, false, false, false, false, false]
+    let top = t.view(0)
+    assert top.rows[0].name == "Video"
+    assert top.rows[0].mark == PickMark.Picked
+    assert top.rows[0].left == 3943
+    let inner = t.view(video)
+    assert inner.folder_mark == PickMark.Picked
+    assert inner.folder_inside
+    assert inner.folder_left == 3943
+    assert inner.rows[0].name == "tape2.dv"
+    assert inner.rows[0].mark == PickMark.Excepted
+    assert inner.rows[1].name == "Old"
+    assert inner.rows[1].mark == PickMark.Excepted
+    assert inner.rows[2].mark == PickMark.Inside
+    assert t.view(old).folder_mark == PickMark.Excepted
+    assert t.view(old).folder_pick == .Some(video)
+    // A skip inside a kept folder inside a skipped one: each file follows its nearest mark.
+    t.set_path("Video/Old/tape0.dv", true)
+    assert t.left_out() == [true, false, true, false, false, false]
+    assert t.saved_bytes == 5900
+    assert t.view(0).rows[0].left == 3043
+    // The catalog counts each file once, toward its nearest mark.
+    let rows = t.skips()
+    assert rows.len() == 4
+    let by: Map<str, Skip> = Map.new()
+    for r in rows { by.insert(r.rel.clone(), r.clone()) }
+    let v = by.lookup("Video").get()?
+    assert v.kind == SkipKind.Picked
+    assert v.files == 1
+    assert v.bytes == 5000
+    assert v.reason.contains("except 2 items you kept")
+    let k = by.lookup("Video/Old").get()?
+    assert k.kind == SkipKind.Kept
+    assert k.files == 2
+    assert k.bytes == 43
+    assert by.lookup("Video/tape2.dv").get()?.bytes == 3000
+    assert by.lookup("Video/Old/tape0.dv").get()?.kind == SkipKind.Picked
+    // Ticking a kept item again skips it with its folder.
+    t.toggle(tape2)
+    assert t.keeps == 1
+    assert t.view(video).rows[0].mark == PickMark.Excepted
+    assert t.saved_bytes == 8900
+    // Keeping the folder keeps everything in it and drops the marks inside.
+    t.toggle(video)
+    assert t.picks == 0
+    assert t.keeps == 0
+    assert t.saved_bytes == 0
+    assert t.view(0).rows[0].mark == PickMark.Kept
+}
+
+test "an earlier pass's skips and keeps come back, without marks that no longer change anything" {
+    let files = [entry("Video/tape1.dv", 5000), entry("Video/Old/tape0.dv", 900), entry("Photos/a.jpg", 10)]
+    let t = pick_tree("HDD-001", files, Map.new())
+    // Records come back in any order; a keep with no skip above it and a skip inside a skip
+    // change nothing, and a record of something gone from the drive is dropped.
+    t.restore([
+        mark_row("Video/Old", .Kept), mark_row("Video", .Picked), mark_row("Photos/a.jpg", .Kept),
+        mark_row("Video/tape1.dv", .Picked), mark_row("Gone", .Picked), mark_row("Gone/x", .Kept),
+    ])
+    assert t.picks == 1
+    assert t.keeps == 1
+    assert t.left_out() == [true, false, false]
+    let rows = t.skips()
+    assert rows.len() == 2
+    assert rows[0].rel == "Video"
+    assert rows[1].rel == "Video/Old"
+    // A keep whose folder is no longer skipped goes.
+    let t2 = pick_tree("HDD-001", files, Map.new())
+    t2.restore([mark_row("Video/Old", .Kept)])
+    assert t2.keeps == 0
+    assert t2.left_out() == [false, false, false]
+}
+
+test "a scan's notes stay with what is kept and go with what is skipped" {
+    let t = sample_tree()
+    t.set_path("Video", true)
+    t.set_path("Video/Old", false)
+    let files: Vec<Entry> = [
+        entry("Video/tape1.dv", 5000), entry("Video/tape2.dv", 3000), entry("Video/Old/tape0.dv", 900),
+        entry("Photos/a.jpg", 10), entry("Photos/b.jpg", 20), entry("notes.txt", 7),
+    ]
+    let sc = Scan { files, skipped: [
+        Skip { rel: "Video/Old/empty", kind: .EmptyFolder, reason: "empty folder", files: 0, bytes: 0 },
+        Skip { rel: "Video/link", kind: .Link, reason: "symbolic link to x", files: 0, bytes: 0 },
+        Skip { rel: "Video/Older", kind: .EmptyFolder, reason: "empty folder", files: 0, bytes: 0 },
+    ], bytes: 8937 }
+    let out = without_picks(move sc, t)
+    let rels: Vec<str> = []
+    for e in out.files { rels.push(e.rel.clone()) }
+    assert rels == ["Video/Old/tape0.dv", "Photos/a.jpg", "Photos/b.jpg", "notes.txt"]
+    assert out.bytes == 937
+    assert out.skipped.len() == 3
+    assert out.skipped[0].rel == "Video/Old/empty"
+    assert out.skipped[1].kind == SkipKind.Picked
+    assert out.skipped[1].rel == "Video"
+    assert out.skipped[2].kind == SkipKind.Kept
+    assert out.skipped[2].rel == "Video/Old"
+    // A path that only starts with a mark's name is not inside it.
+    assert !left_out_by(out.skipped, "Video/Old/x") && left_out_by(out.skipped, "Video/x") && !left_out_by(out.skipped, "Videos/x")
 }

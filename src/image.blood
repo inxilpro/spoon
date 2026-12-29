@@ -464,7 +464,9 @@ catalog.sqlite.gz
   file, and which disc holds it. Unpack it with `gunzip catalog.sqlite.gz` and
   open it with the `sqlite3` tool or any SQLite browser. Useful tables: drives,
   files (path, size, mtime_ns, content_id), contents (sha256, blake3, size),
-  discs, pieces (which disc holds which content). Some files listed there
+  discs, pieces (which disc holds which content), skipped (what each drive's
+  copy left out and why; a "kept" row is something copied from a folder left
+  out). Some files listed there
   were stored on other discs, because their bytes were already archived.
 
 Checking a file

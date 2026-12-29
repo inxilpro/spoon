@@ -226,7 +226,7 @@ pub fn restore_files(drive: str, path: str, dest: str) -> str needs { sql.Db, Op
     loop {
         Operator.check_pause()?
         let page = sql"""
-SELECT id, path, kind, reason FROM skipped WHERE drive_id = $did AND id > $after AND kind != 'renamed'
+SELECT id, path, kind, reason FROM skipped WHERE drive_id = $did AND id > $after AND kind NOT IN ('renamed', 'kept')
   AND (path = $path OR ($folder = 1 AND (substr(path, 1, length($path)) = $path OR path || '/' = $path)))
 ORDER BY id LIMIT $PAGE_ROWS
 """.query_as<RestoreSkip>()?

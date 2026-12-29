@@ -531,10 +531,12 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     }
     let vol = Source.volume(source)
     let drive = begin_drive(label, source, vol, rules_text)?
-    let earlier = picked_paths(drive.id)?
+    let earlier = pick_marks(drive.id)?
+    let left_before = false
+    for m in earlier { if m.kind == SkipKind.Picked.text() { left_before = true } }
     // A copied drive with items the person left out can be archived again to bring them back.
     let reopen = drive.state != "ingesting"
-    if reopen && (earlier.is_empty() || (drive.state != "staged" && drive.state != "backed_up")) {
+    if reopen && (!left_before || (drive.state != "staged" && drive.state != "backed_up")) {
         fail Stop { reason: "$label is already copied (state ${drive.state}); use a new label for a different drive" }
     }
     if drive.source != source {
@@ -561,7 +563,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     check_same_drive(label, source, sc.files, known, rules_for(rules, source))?
     // The person's choice of what to leave out, starting from the earlier passes' choice.
     let tree = pick_tree(label, sc.files, known)
-    for p in earlier { tree.pick_path(p) }
+    tree.restore(earlier)
     let chosen = Operator.choose_skips(move tree)?
     let sc = without_picks(move sc, chosen)
     let did = drive.id
@@ -574,9 +576,11 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
         }
         reopen_drive(did)?
     }
+    // A keep inside a skipped folder is recorded beside the skips, but it is copied.
     let skipped_bytes: u64 = 0
-    for s in sc.skipped { skipped_bytes += s.bytes }
-    say_err("$label: ${sc.files.len()} files, ${fmt_bytes(sc.bytes)} to copy; ${sc.skipped.len()} items left out or noted (${fmt_bytes(skipped_bytes)})")
+    let keeps: u64 = 0
+    for s in sc.skipped { if s.kind == .Kept { keeps += 1 } else { skipped_bytes += s.bytes } }
+    say_err("$label: ${sc.files.len()} files, ${fmt_bytes(sc.bytes)} to copy; ${sc.skipped.len() - keeps} items left out or noted (${fmt_bytes(skipped_bytes)})")
     show_skips(sc.skipped)
     if !space.limited && (try free_space(h.root)).ok() is .Some(free) {
         if free > 0 && free < sc.bytes {
@@ -593,7 +597,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     for s in skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
     let stage_root = std.path.join(h.staging(), label)
     std.sys.Fs.make_dir_all(stage_root)?
-    let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: skipped.len(), failed: 0 }
+    let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: skipped.len() - keeps, failed: 0 }
     for s in sc.skipped {
         if s.kind == .Picked {
             report.picked += 1
@@ -739,7 +743,8 @@ priv fn show_skips(skipped: [Skip]) needs { std.sys.Stdio } {
             break
         }
         let size = if s.files > 0 { "  ${s.files} files, ${fmt_bytes(s.bytes)}" } else { "" }
-        say_err("  left out: ${tsv(s.rel).replace("\u{0}", "")}$size  (${s.reason})")
+        let what = if s.kind == SkipKind.Kept { "kept" } else { "left out" }
+        say_err("  $what: ${tsv(s.rel).replace("\u{0}", "")}$size  (${s.reason})")
         shown += 1
     }
 }
@@ -884,12 +889,16 @@ SELECT path, kind, reason, files, bytes FROM skipped WHERE id IN (
         if s.kind == .Failed || s.kind == .Unreadable { here.insert(s.rel.clone()) }
     }
     // Folders and files a rule or the person now leaves out: an earlier failure under one is
-    // left out too.
+    // left out too, unless the person kept it inside a folder they left out.
     let ruled: Vec<str> = []
-    for s in sc.skipped { if s.kind == .Rule || s.kind == .Picked { ruled.push(s.rel.clone()) } }
+    let marks: Vec<Skip> = []
+    for s in sc.skipped {
+        if s.kind == .Rule { ruled.push(s.rel.clone()) }
+        if s.kind == .Picked || s.kind == .Kept { marks.push(s.clone()) }
+    }
     for r in earlier {
         if here.contains(r.path) { continue }
-        let covered = false
+        let covered = left_out_by(marks, r.path)
         for x in ruled { if r.path == x || r.path.starts_with("$x/") { covered = true } }
         if covered { continue }
         // 0.0.8 took an HFS+ volume's hard-link store for a folder it could not read.
@@ -1234,7 +1243,8 @@ test "pausing an archive keeps what it copied, and archiving again finishes the 
     }
 }
 
-/// Chooses what to skip from `/picks`: a path per line leaves it out, `-path` puts it back.
+/// Chooses what to skip from `/picks`: a path per line leaves it out, `-path` keeps it, even
+/// inside a folder left out.
 /// Writes how many items came in already chosen to `/picks-before`.
 priv layer PickFrom: Operator needs { std.sys.Fs } {
     fn wait_space(message: str) fails { Stop } { fail Stop { reason: message.clone() } }
@@ -1251,9 +1261,9 @@ priv layer PickFrom: Operator needs { std.sys.Fs } {
         for line in text.lines() {
             if line.starts_with("-") {
                 let path: str = line[1..]
-                if t.find(path) is .Some(n) { if t.nodes[n].picked { t.toggle(n) } }
+                t.set_path(path, false)
             } else if !line.is_empty() {
-                t.pick_path(line)
+                t.set_path(line, true)
             }
         }
         t
@@ -1308,6 +1318,75 @@ test "what the person leaves out is not copied, is recorded with its size, and s
         assert left.len() == 1
         assert left[0].path == "Video/Old"
         assert find_drive(d.label)?.get()?.state == "staged"
+    }
+}
+
+test "a file kept inside a skipped folder is copied, recorded, and stays kept on the next pass" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, PickFrom, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        video_drive()?
+        std.sys.Fs.make_dir_all("/src/Video/Old/empty")?
+        std.sys.write_text("/picks", "Video\n-Video/Old/tape0.dv\n")?
+        let r = ingest(h, "/src", "HDD-001")?
+        assert r.copied == 2
+        assert r.picked == 1
+        assert r.picked_bytes == 17
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/Video/Old/tape0.dv")? == "an older one"
+        assert !std.sys.Fs.exists("/home/staging/HDD-001/Video/tape1.dv")?
+        let d = find_drive("HDD-001")?.get()?
+        assert d.state == "staged"
+        assert d.files == 2
+        // The skip counts only what it leaves out, and the keep is recorded beside it. The empty
+        // folder beside the kept file is left out with Video, so it is not noted.
+        let marks = pick_marks(d.id)?
+        assert marks.len() == 2
+        assert marks[0].path == "Video"
+        assert marks[0].kind == "picked"
+        assert marks[0].files == 1
+        assert marks[0].bytes == 17
+        assert marks[0].reason.contains("except 1 item you kept")
+        assert marks[1].path == "Video/Old/tape0.dv"
+        assert marks[1].kind == "kept"
+        assert marks[1].bytes == 12
+        let did = d.id
+        let notes = sql"SELECT count(*) FROM skipped WHERE drive_id = $did AND path = 'Video/Old/empty'".scalar<i64>()?
+        assert notes == 0
+        // The catalog lists the skip as left out, and not the keep.
+        let l = list_folder(d.id, "", true)?
+        assert l.picked.len() == 1
+        assert l.picked[0].path == "Video"
+        for k in l.skipped { assert k.kind != "kept" }
+        let inner = list_folder(d.id, "Video/Old/", true)?
+        assert inner.files.len() == 1
+        for k in inner.skipped { assert k.kind != "kept" }
+        // Archiving it again starts with both marks; keeping that choice changes nothing.
+        std.sys.write_text("/picks", "")?
+        let same = ingest(h, "/src", "HDD-001")?
+        assert std.sys.Fs.read_text("/picks-before")? == "1"
+        assert same.copied == 0
+        assert !std.sys.Fs.exists("/home/staging/HDD-001/Video/tape1.dv")?
+        // Keeping the rest of the folder copies it and drops both records.
+        std.sys.write_text("/picks", "-Video\n")?
+        let back = ingest(h, "/src", "HDD-001")?
+        assert back.copied == 1
+        assert pick_marks(d.id)?.is_empty()
+        assert find_drive("HDD-001")?.get()?.files == 3
+    }
+}
+
+test "a read failure in a folder kept inside a skipped folder still keeps the drive open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, PickFrom, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        sample_drive("/src")?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        std.sys.Fs.make_dir_all("/src/Backup/Mail")?
+        std.sys.write_text("/src/Backup/Mail/inbox.mbox", "mail")?
+        record_skip(d.id, "Backup/Mail/bad.emlx", .Failed, "read error", 1, 4)?
+        std.sys.write_text("/picks", "Backup\n-Backup/Mail\n")?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        assert find_drive(d.label)?.get()?.state == "ingesting"
     }
 }
 

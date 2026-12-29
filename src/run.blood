@@ -39,7 +39,8 @@ pub layer Operator.Live: Operator needs { std.sys.Stdio, std.sys.Process } {
     // The terminal keeps what was chosen in Spoon.app.
     fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } {
         if tree.picks > 0 {
-            std.sys.Stdio.eprintln("${tree.label}: leaving out the ${tree.picks} items chosen earlier (${fmt_bytes(tree.saved_bytes)}); change them in Spoon.app")
+            let except = if tree.keeps == 0 { "" } else { ", keeping ${tree.keeps} items inside them" }
+            std.sys.Stdio.eprintln("${tree.label}: leaving out the ${tree.picks} items chosen earlier (${fmt_bytes(tree.saved_bytes)})$except; change them in Spoon.app")
         }
         tree
     }

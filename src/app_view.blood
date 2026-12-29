@@ -419,7 +419,7 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
     v.col("picker", ui.Box { gap: 12.0, style: lk.ask }) { mut v =>
         v.text("p0", "Spoon needs you", lk.muted)
         v.text("p1", "Choose anything on ${p.label} you don't want to keep", lk.big)
-        v.text("p2", "Nothing is skipped unless you tick it. The biggest folders and files come first; open a folder to look inside. Skipped items stay listed in the catalog, and archiving the drive again lets you change your mind.", lk.body)
+        v.text("p2", "Nothing is skipped unless you tick it. The biggest folders and files come first; open a folder to look inside, and untick anything in a skipped folder to keep it. Skipped items stay listed in the catalog, and archiving the drive again lets you change your mind.", lk.body)
         if p.copied > 0 {
             v.text("p3", "${fmt_bytes(p.copied)} was copied on an earlier pass and stays archived, whatever you skip now.", lk.muted)
         }
@@ -429,7 +429,8 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
             v.text("sum", "Copying everything: ${fmt_bytes(to_copy)} (${count(to_copy_files, "file")})", lk.heading)
         } else {
             v.row("sum", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text("a", "Skipping ${count(p.picks.to_i64(), "item")} saves ${fmt_bytes(p.saved_bytes)}", lk.skip)
+                let except = if p.keeps == 0 { "" } else { " (keeping ${count(p.keeps.to_i64(), "item")} inside)" }
+                v.text("a", "Skipping ${count(p.picks.to_i64(), "item")}$except saves ${fmt_bytes(p.saved_bytes)}", lk.skip)
                 v.text("b", "·  copying ${fmt_bytes(to_copy)} (${count(to_copy_files, "file")})", lk.heading)
             }
         }
@@ -438,7 +439,8 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
             if p.picks > 0 { ui.kit.button(mut v, "keep", "Keep everything", secondary(false), .Dark, Msg.PickClear(i)) }
             ui.kit.button(mut v, "stop", "Stop", secondary(false), .Dark, Msg.StopRun(i))
         }
-        // The folder whose pick skips the open folder: the open folder, or one above it.
+        // The nearest skipped folder at or above the open folder: the one that skips it, or the
+        // one it is kept from.
         let pick_name = ""
         for cr in p.crumbs { if p.folder_pick == .Some(cr.node) { pick_name = cr.name.clone() } }
         v.row("crumbs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -453,20 +455,24 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                 }
             }
             v.space()
-            let total = if p.folder_inside { "${fmt_bytes(p.folder_bytes)} skipped" } else if p.folder_left < p.folder_bytes { "${fmt_bytes(p.folder_left)} of ${fmt_bytes(p.folder_bytes)} kept" } else { fmt_bytes(p.folder_bytes) }
+            let total = if p.folder_left == 0 && p.folder_bytes > 0 { "${fmt_bytes(p.folder_bytes)} skipped" } else if p.folder_left < p.folder_bytes { "${fmt_bytes(p.folder_left)} of ${fmt_bytes(p.folder_bytes)} kept" } else { fmt_bytes(p.folder_bytes) }
             v.text("total", total, if p.folder_left < p.folder_bytes { lk.skip } else { lk.muted })
-            // Skipping the open folder from inside it, after looking at what it holds.
+            // Skipping or keeping the open folder from inside it, after looking at what it holds.
             let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
-            match p.folder_pick {
-                .Some(n) => {
-                    ui.kit.button(mut v, "keepf", if n == p.folder { "Keep this folder" } else { "Keep $pick_name" }, small, .Dark, Msg.PickToggle(i, n))
-                },
-                .None => if p.folder != 0 { ui.kit.button(mut v, "skipf", "Skip this folder", small, .Dark, Msg.PickToggle(i, p.folder)) },
+            if p.folder != 0 {
+                if p.folder_inside {
+                    ui.kit.button(mut v, "keepf", "Keep this folder", small, .Dark, Msg.PickToggle(i, p.folder))
+                } else {
+                    ui.kit.button(mut v, "skipf", "Skip this folder", small, .Dark, Msg.PickToggle(i, p.folder))
+                }
             }
         }
-        match p.folder_pick {
-            .Some(n) => v.text("inside", if n == p.folder { "This whole folder is skipped. Keep it to choose what is here instead." } else { "This folder is skipped with $pick_name. Keep $pick_name to choose what is here instead." }, lk.skip),
-            .None => {},
+        let some_kept = if p.folder_left > 0 { " You are keeping ${fmt_bytes(p.folder_left)} of it." } else { " Untick anything here you want to keep." }
+        match p.folder_mark {
+            .Picked => v.text("inside", "This folder is skipped.$some_kept", lk.skip),
+            .Inside => v.text("inside", "This folder is skipped with $pick_name.$some_kept", lk.skip),
+            .Excepted => v.text("inside", "You are keeping this folder, though $pick_name is skipped.", lk.good),
+            _ => {},
         }
         v.col("rows", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
             if p.rows.is_empty() { v.text("none", "No files here.", lk.muted) }
@@ -477,7 +483,8 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                 let skipped = r.mark == PickMark.Picked || r.mark == PickMark.Inside
                 v.row("r${r.node}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     v.col("tick", ui.Box { w: .Fixed { pt: 26.0 } }) { mut v =>
-                        let st = match r.mark { .Kept => ui.kit.CheckState.Unchecked, .Partly => ui.kit.CheckState.Indeterminate, _ => ui.kit.CheckState.Checked }
+                        // Ticked when all of it is skipped, a dash when only some of it is.
+                        let st = if skipped && r.left == 0 { ui.kit.CheckState.Checked } else if r.left == r.bytes && !skipped { ui.kit.CheckState.Unchecked } else { ui.kit.CheckState.Indeterminate }
                         ui.kit.checkbox(mut v, "c", "", st, Msg.PickToggle(i, r.node), .Dark)
                     }
                     let name_st = if skipped { lk.muted } else { lk.body }
@@ -491,8 +498,15 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                         v.row("name", ui.Box { style: lk.row }) { mut v => v.text("t", "📄  ${r.name}", name_st) }
                     }
                     v.col("note", ui.Box { w: .Fixed { pt: 150.0 }, align: .End }) { mut v =>
-                        let note = if r.mark == PickMark.Inside { "skipped with its folder" } else if r.mark == PickMark.Picked { "skipped" } else if r.mark == PickMark.Partly { "${fmt_bytes(r.bytes - r.left)} (${share(r.bytes - r.left, r.bytes)}) skipped" } else if r.copied >= r.bytes && r.bytes > 0 { "copied before" } else if r.copied > 0 { "partly copied before" } else { "" }
-                        v.text("t", note, if skipped || r.mark == PickMark.Partly { lk.skip } else { lk.muted })
+                        let some = if r.left > 0 && r.left < r.bytes { ", ${fmt_bytes(r.left)} kept" } else { "" }
+                        let note = match r.mark {
+                            .Inside => "skipped with its folder$some",
+                            .Picked => "skipped$some",
+                            .Excepted => if r.left < r.bytes { "kept, ${fmt_bytes(r.bytes - r.left)} skipped" } else { "kept from its folder" },
+                            .Partly => "${fmt_bytes(r.bytes - r.left)} (${share(r.bytes - r.left, r.bytes)}) skipped",
+                            .Kept => if r.copied >= r.bytes && r.bytes > 0 { "copied before" } else if r.copied > 0 { "partly copied before" } else { "" },
+                        }
+                        v.text("t", note, if r.mark == PickMark.Excepted { lk.good } else if r.mark == PickMark.Kept { lk.muted } else { lk.skip })
                     }
                     v.stack("bar", ui.Box { w: .Fixed { pt: BAR_W }, h: .Fixed { pt: 6.0 }, style: track }) { mut v =>
                         // Amber for what is skipped, blue over it for what is kept.
@@ -520,7 +534,7 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
         // Below the list, so ticking the first item does not move the rows under the pointer.
         if !p.chosen.is_empty() {
             v.col("chosen", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
-                v.text("h", "Skipping", lk.heading)
+                v.text("h", if p.keeps == 0 { "Skipping" } else { "Skipping, and keeping inside skipped folders" }, lk.heading)
                 let more: u64 = 0
                 let more_bytes: u64 = 0
                 for k in 0..p.chosen.len() {
@@ -530,12 +544,14 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                         more_bytes += ch.bytes
                         continue
                     }
+                    let keeping = ch.mark == PickMark.Excepted
                     v.row("c${ch.node}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                         v.text("n", if ch.dir { "📁  ${ch.path}" } else { "📄  ${ch.path}" }, lk.body)
                         v.space()
-                        let saved = ch.bytes - ch.copied
-                        v.text("s", if ch.dir { "${count(ch.files.to_i64(), "file")} · ${fmt_bytes(saved)}" } else { fmt_bytes(saved) }, lk.muted)
-                        ui.kit.button(mut v, "keep", "Keep", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, Msg.PickToggle(i, ch.node))
+                        let size = if keeping { "keeping ${fmt_bytes(ch.left)}" } else if ch.left > 0 { "${fmt_bytes(ch.bytes - ch.left)} skipped · ${fmt_bytes(ch.left)} kept inside" } else if ch.dir { "${count(ch.files.to_i64(), "file")} · ${fmt_bytes(ch.bytes - ch.copied)}" } else { fmt_bytes(ch.bytes - ch.copied) }
+                        v.text("s", size, if keeping { lk.good } else { lk.muted })
+                        let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+                        ui.kit.button(mut v, "keep", if keeping { "Skip" } else { "Keep" }, small, .Dark, Msg.PickToggle(i, ch.node))
                     }
                 }
                 if more > 0 { v.text("more", "and ${count(more.to_i64(), "more item")} (${fmt_bytes(more_bytes)})", lk.muted) }
@@ -901,6 +917,8 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.row("p-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.text("n", s.path, lk.body)
                     v.space()
+                    // What the person kept inside it, and what an earlier pass copied.
+                    if s.reason != PICKED_REASON { v.text("r", s.reason.replace("$PICKED_REASON; ", ""), lk.muted) }
                     v.text("s", "${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.skip)
                 }
                 v.on_click(Msg.Goto(parent_prefix(s.path)))

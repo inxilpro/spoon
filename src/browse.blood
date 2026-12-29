@@ -181,7 +181,7 @@ GROUP BY f.id ORDER BY f.path
     let skipped = sql"""
 SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
-  AND (kind IN ('failed', 'unreadable', 'damaged', 'picked') OR $all = 1)
+  AND (kind IN ('failed', 'unreadable', 'damaged', 'picked') OR ($all = 1 AND kind <> 'kept'))
 ORDER BY path LIMIT $max
 """.query_as<SkippedRow>()?
     let unread = sql"""
@@ -192,7 +192,7 @@ WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged') ORDER
 SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND kind = 'picked' ORDER BY bytes DESC, path LIMIT $max
 """.query_as<SkippedRow>()?
-    let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged', 'picked')".scalar<i64>()?
+    let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged', 'picked', 'kept')".scalar<i64>()?
     Listing { folders, files, skipped, unread, picked, ignored }
 }
 

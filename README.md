@@ -23,6 +23,7 @@ drag Spoon to Applications. It is signed and notarized.
   scan, Spoon shows the drive's folders and files biggest first, the way DaisyDisk does: open
   folders, tick anything you don't need (old video, render files), see how much that saves, and
   press Start copying, or Copy everything to skip nothing. Nothing is skipped unless you tick it.
+  To keep a few things from a folder you skip, open it and untick them; only those are copied from it.
   Untick "let me choose" on the form to copy without stopping. Spoon copies and hashes the rest,
   asking for blanks as discs fill. Copying and burning can run together. Once the copy
   finishes without errors, you can eject the source and connect another drive, even while
