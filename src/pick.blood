@@ -298,7 +298,26 @@ pub fn PickTree.set_path(mut t: PickTree, path: str, skip: bool) {
 /// Starts from an earlier pass's choice, its `picked` and `kept` records. A record of an item
 /// gone from the drive is dropped, and so is one that no longer changes anything, such as a
 /// keep whose skipped folder is kept now.
-pub fn PickTree.restore(mut t: PickTree, marks: [SkipRow]) {
+pub fn PickTree.restore(mut t: PickTree, marks: [SkipRow], notes: [Skip]) {
+    // A failed read can leave a keep out of the tree. Restore its path before
+    // applying the parent skip, or both the error and the request to retry vanish.
+    for mark in marks {
+        if mark.kind != "kept" || t.find(mark.path).is_some() { continue }
+        for s in notes {
+            if s.kind != .Failed && s.kind != .Unreadable { continue }
+            if s.rel == mark.path && s.kind == .Failed {
+                let parent = t.dir_node(rel_dir(mark.path).to_owned())
+                let i = t.nodes.len()
+                t.nodes[parent].children.push(i)
+                t.nodes.push(PickNode { name: rel_name(mark.path).to_owned(), parent, dir: false })
+                break
+            }
+            if s.rel == mark.path || s.rel.starts_with("${mark.path}/") || mark.path.starts_with("${s.rel}/") {
+                let _ = t.dir_node(mark.path)
+                break
+            }
+        }
+    }
     for s in marks {
         let .Some(n) = t.find(s.path) else { continue }
         if n == 0 { continue }
@@ -486,7 +505,14 @@ pub fn without_picks(move sc: Scan, t: PickTree) -> Scan {
         out.files.push(e)
     }
     for s in move notes {
-        if !left_out_by(marks, s.rel) { out.skipped.push(s) }
+        let drop = left_out_by(marks, s.rel)
+        if drop && s.kind == .Unreadable {
+            // We could not reach a kept item inside this folder.
+            for m in marks {
+                if m.kind == .Kept && m.rel.starts_with("${s.rel}/") { drop = false; break }
+            }
+        }
+        if !drop { out.skipped.push(s) }
     }
     for s in move marks { out.skipped.push(s) }
     out
@@ -726,7 +752,7 @@ test "an earlier pass's skips and keeps come back, without marks that no longer 
     t.restore([
         mark_row("Video/Old", .Kept), mark_row("Video", .Picked), mark_row("Photos/a.jpg", .Kept),
         mark_row("Video/tape1.dv", .Picked), mark_row("Gone", .Picked), mark_row("Gone/x", .Kept),
-    ])
+    ], [])
     assert t.picks == 1
     assert t.keeps == 1
     assert t.left_out() == [true, false, false]
@@ -736,7 +762,7 @@ test "an earlier pass's skips and keeps come back, without marks that no longer 
     assert rows[1].rel == "Video/Old"
     // A keep whose folder is no longer skipped goes.
     let t2 = pick_tree("HDD-001", files, Map.new())
-    t2.restore([mark_row("Video/Old", .Kept)])
+    t2.restore([mark_row("Video/Old", .Kept)], [])
     assert t2.keeps == 0
     assert t2.left_out() == [false, false, false]
 }

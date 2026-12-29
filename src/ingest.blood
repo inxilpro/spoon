@@ -579,8 +579,9 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     let known = known_files(drive.id)?
     check_same_drive(label, source, sc.files, known, rules_for(rules, source))?
     // The person's choice of what to leave out, starting from the earlier passes' choice.
+    sc.skipped = with_gone_failures(drive.id, sc)?
     let tree = pick_tree(label, sc.files, known)
-    tree.restore(earlier)
+    tree.restore(earlier, sc.skipped)
     let chosen = Operator.choose_skips(move tree)?
     let sc = without_picks(move sc, chosen)
     let did = drive.id
@@ -604,17 +605,16 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
             say_err("note: staging has ${fmt_bytes(free)} free for ${fmt_bytes(sc.bytes)} (less after duplicates). If it fills up, spoon stops; free space and run the same command to resume.")
         }
     }
-    let skipped = with_gone_failures(did, sc)?
     // Seeing a name again does not mean we copied it. Keep earlier failures until the
     // entire retry is durable, even if staging fills up or Spoon quits mid-copy.
     let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable', 'damaged')".exec()?
     let damaged_before: Set<str> = Set.new()
     for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'damaged'".query_as<SkipRow>()? { damaged_before.insert(r.path.clone()) }
     let previous = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $did AND reason NOT LIKE 'not archived:%'".scalar<i64>()?
-    for s in skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
+    for s in sc.skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
     let stage_root = std.path.join(h.staging(), label)
     std.sys.Fs.make_dir_all(stage_root)?
-    let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: skipped.len() - keeps, failed: 0 }
+    let report = IngestReport { copied: 0, bytes: 0, duplicates: 0, already: 0, skipped: sc.skipped.len() - keeps, failed: 0 }
     for s in sc.skipped {
         if s.kind == .Picked {
             report.picked += 1
@@ -924,17 +924,14 @@ SELECT path, kind, reason, files, bytes FROM skipped WHERE id IN (
     for s in sc.skipped {
         if s.kind == .Failed || s.kind == .Unreadable { here.insert(s.rel.clone()) }
     }
-    // Folders and files a rule or the person now leaves out: an earlier failure under one is
-    // left out too, unless the person kept it inside a folder they left out.
+    // Rules apply before the picker. The picker filters these failures with the rest of the scan.
     let ruled: Vec<str> = []
-    let marks: Vec<Skip> = []
     for s in sc.skipped {
         if s.kind == .Rule { ruled.push(s.rel.clone()) }
-        if s.kind == .Picked || s.kind == .Kept { marks.push(s.clone()) }
     }
     for r in earlier {
         if here.contains(r.path) { continue }
-        let covered = left_out_by(marks, r.path)
+        let covered = false
         for x in ruled { if r.path == x || r.path.starts_with("$x/") { covered = true } }
         if covered { continue }
         // 0.0.8 took an HFS+ volume's hard-link store for a folder it could not read.
@@ -1457,6 +1454,24 @@ test "a file kept inside a skipped folder is copied, recorded, and stays kept on
         assert back.copied == 1
         assert pick_marks(d.id)?.is_empty()
         assert find_drive("HDD-001")?.get()?.files == 3
+    }
+}
+
+test "a missing failed file kept inside a skip stays a problem until it returns" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        video_drive()?
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        record_skip(d.id, "Video", .Picked, PICKED_REASON, 2, 29)?
+        record_skip(d.id, "Video/keep.dv", .Kept, KEPT_REASON, 1, 4)?
+        record_skip(d.id, "Video/keep.dv", .Failed, "read error", 1, 4)?
+        assert ingest(h, "/src", d.label)?.failed == 1
+        assert find_drive(d.label)?.get()?.state == "ingesting"
+        std.sys.write_text("/src/Video/keep.dv", "back")?
+        assert ingest(h, "/src", d.label)?.failed == 0
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/Video/keep.dv")? == "back"
+        assert !std.sys.Fs.exists("/home/staging/HDD-001/Video/tape1.dv")?
     }
 }
 
