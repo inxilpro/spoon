@@ -37,6 +37,7 @@ priv struct Looks {
     good: ui.StyleId
     bad: ui.StyleId
     card: ui.StyleId
+    inset: ui.StyleId
     ask: ui.StyleId
     warn: ui.StyleId
     row: ui.StyleId
@@ -45,57 +46,66 @@ priv struct Looks {
     skip: ui.StyleId
 }
 
-priv const GREEN: u32 = 0x4ADE80
-priv const RED: u32 = 0xF87171
-priv const AMBER: u32 = 0xFBBF24
-priv const BLUE: u32 = 0x60A5FA
+priv const GREEN: u32 = 0x63DBAF
+priv const RED: u32 = 0xFF918E
+priv const AMBER: u32 = 0xFFCA73
+priv const BLUE: u32 = 0x82BCFF
 
 pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
-    let card_base = ui.Style { radius: 10.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(16.0) }
+    let card_base = ui.Style { radius: 14.0, corners: .Squircle, bg: .Some(rgb(0x1B1E24)), border_w: 1.0, border: .Some(rgb(0x30343C)), pad: ui.Insets.xy(18.0, 14.0) }
     let lk = Looks {
         title: v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }),
-        heading: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }),
-        body: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR) }),
-        big: v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_MEDIUM) }),
-        muted: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) }),
-        mono: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(t.muted) }),
+        heading: v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
+        body: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR) }),
+        big: v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD) }),
+        muted: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0xB1BAC8)) }),
+        mono: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(rgb(0xB1BAC8)) }),
         good: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(GREEN)) }),
         bad: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(RED)) }),
         card: v.style(card_base),
-        ask: v.style(ui.Style { border: .Some(rgb(BLUE)), border_w: 2.0, ..card_base }),
-        warn: v.style(ui.Style { border: .Some(rgb(AMBER)), border_w: 2.0, ..card_base }),
+        inset: v.style(ui.Style { radius: 8.0, bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 10.0) }),
+        ask: v.style(ui.Style { border: .Some(rgb(0x4977AC)), ..card_base }),
+        warn: v.style(ui.Style { border: .Some(rgb(0x996D36)), bg: .Some(rgb(0x27231F)), ..card_base }),
         row: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), hover_bg: .Some(t.border) }),
         link: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(BLUE)) }),
-        field: v.style(ui.Style { radius: 6.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(10.0, 0.0) }),
+        field: v.style(ui.Style { radius: 8.0, bg: .Some(t.bg), border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(10.0, 0.0) }),
         skip: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(AMBER)) }),
     }
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 24.0, top: 38.0, right: 24.0, bottom: 20.0 } })
-    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 20.0 }) { mut v =>
             v.text("title", "Spoon", lk.title)
+            ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 220.0, .Dark, { i => Msg.Tab(i) })
             let tt = a.ov.totals
-            v.text("sum", "${count(tt.drives, "drive")} · ${count(tt.files, "file")} · ${count(tt.discs_verified, "verified disc")}", lk.muted)
+            if v.width() >= 820.0 { v.text("sum", "${count(tt.drives, "drive")}  ·  ${count(tt.files, "file")}  ·  ${count(tt.discs_verified, "verified disc")}", lk.muted) }
             v.space()
             if !a.busy() && !a.burn.active {
-                ui.kit.switch_compact(mut v, "practice", "Practice mode", a.practice, Msg.Practice, .Dark)
+                v.col("mode", ui.Box { w: .Fixed(176.0) }) { mut v =>
+                    ui.kit.switch_compact(mut v, "practice", "Practice mode", a.practice, Msg.Practice, .Dark)
+                }
             } else {
                 // A job runs against one catalog and burner, so the mode cannot change under it.
-                v.text("practice", "Practice mode: ${if a.practice { "on" } else { "off" }} (locked while Spoon works)", lk.muted)
+                v.text("practice", "Practice ${if a.practice { "on" } else { "off" }} · locked", lk.muted)
             }
         }
         if a.practice {
-            v.col("practice-note", ui.Box { style: lk.warn }) { mut v =>
-                v.text("p", "Practice mode: a separate practice catalog, and a fake burner that makes real disc images and checks them but never writes a disc. Files you archive here are not counted as archived for real.", lk.body)
-            }
+            v.text("practice-note", "Practice mode   ·   Separate catalog. Spoon creates and checks images on this Mac. Nothing goes on a real disc.", lk.skip)
         }
         if !a.problem.is_empty() { v.text("problem", a.problem, lk.bad) }
         draw_print_note(a, mut v, lk)
-        // The current step stays in sight beside the tabs while browsing the catalog or
+        // The current step stays in sight below the tabs while browsing the catalog or
         // scrolling past the job log.
-        v.row("navigation", ui.Box { gap: 24.0, align: .Center }) { mut v =>
-            ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 260.0, .Dark, { i => Msg.Tab(i) })
-            if !a.burn.prompt.is_empty() { v.text("burn-help", "Disc needed on Archive", lk.heading) }
+        if a.burn.active || a.busy() {
+            if !a.burn.prompt.is_empty() {
+                v.text("burn-help", "Disc needed · ${if a.tab == 0 { "See the burner prompt below" } else { "Open Archive to continue" }}", lk.skip)
+            } else if a.burn.active {
+                let b = progress_parts(a.burn.line)
+                let label = if b.label.is_empty() { "Preparing discs" } else { b.label.clone() }
+                let pct = if b.fraction < 0.0 { "" } else { " · ${(b.fraction * 100.0).to_u64()}%" }
+                let timing = step_timing(b.detail, "", frozen_ns(a.burn.line, a.burn_ns, a.now_ns))
+                v.text("burn-step", "Burner   ·   $label$pct   $timing", if timing.starts_with("(no progress") { lk.bad } else { lk.body })
+            }
             draw_step(a, mut v, lk)
         }
         // A new key starts the Archive page at the top, so a job's progress (or its outcome)
@@ -130,7 +140,7 @@ priv fn page_key(a: App) -> str {
     "page-$jobs-$running"
 }
 
-/// Beside the tabs: the job that needs the person, else the one running job's step, how far
+/// Below the tabs: the job that needs the person, else the one running job's step, how far
 /// along it is, and its time left (or how long it has taken, or the stall notice). With
 /// several copies running, how many.
 priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
@@ -140,7 +150,7 @@ priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
         let c = a.copies[i]
         if c.running.is_empty() { continue }
         if !c.prompt.is_empty() || c.picking {
-            v.text("attention", "Spoon needs you on the Archive tab", lk.heading)
+            v.text("attention", if a.tab != 0 { "Open Archive to continue" } else if c.picking { "Waiting for your file selection" } else { "Waiting for your decision" }, lk.skip)
             return
         }
         n += 1
@@ -152,20 +162,26 @@ priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
         return
     }
     let c = a.copies[at]
-    if !c.space_note.is_empty() { return }
+    if !c.space_note.is_empty() { v.text("space", c.space_note, lk.skip); return }
     let p = progress_parts(c.line)
     let elapsed = if c.step_ns != 0 && a.now_ns > c.step_ns { "${fmt_duration(a.now_ns - c.step_ns)} elapsed" } else { "" }
     v.col("step", ui.Box { gap: 5.0 }) { mut v =>
         v.row("summary", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             let label = if p.label.is_empty() { c.running } else { p.label }
             v.text("label", label, lk.body)
-            if p.fraction >= 0.0 { v.text("percent", "${(p.fraction * 100.0).to_u64()}%", lk.muted) }
+            if p.fraction >= 0.0 { v.text("percent", "${(p.fraction * 100.0).to_u64()}%", lk.heading) }
             v.space()
             let timing = step_timing(p.detail, elapsed, frozen_ns(c.line, c.line_ns, a.now_ns))
             v.text("time", timing, if timing.starts_with("(no progress") { lk.bad } else { lk.body })
         }
-        if p.fraction >= 0.0 { ui.kit.progress_bar(mut v, "meter", p.fraction, 0.0, .Dark) }
+        if p.fraction >= 0.0 && a.tab != 0 { progress_meter(mut v, p.fraction) }
     }
+}
+
+/// A full queue or a completed step is healthy. Keep the kit's warning thresholds
+/// above the meter's clamped range so progress never turns red.
+priv fn progress_meter(mut v: ui.View<Msg>, fraction: f32) {
+    ui.kit.meter(mut v, "meter", fraction, 2.0, 2.0, 0.0, .Dark)
 }
 
 /// Progress.render separates fields with two spaces. A stall notice wins over the time left,
@@ -232,7 +248,7 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     v.space()
                     ui.kit.button(mut v, "pause", "Stop before next burn", secondary(false), .Dark, Msg.PauseBurn)
                 }
-                if p.fraction >= 0.0 { ui.kit.progress_bar(mut v, "bar", p.fraction, 0.0, .Dark) }
+                if p.fraction >= 0.0 { progress_meter(mut v, p.fraction) }
                 if !p.detail.is_empty() { v.text("detail", p.detail, lk.mono) }
                 let stall = frozen_ns(a.burn.line, a.burn_ns, a.now_ns)
                 if stall > 0 { v.text("stall", "No burner progress for ${fmt_duration(stall)}.", lk.bad) }
@@ -248,9 +264,9 @@ priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
     draw_unread(a, mut v, lk, busy)
     draw_drives(a, mut v, lk, a.free_slot() is .None)
-    draw_companion(a, mut v, lk)
     draw_queue(a, mut v, lk, a.burn.active || (busy && !a.copying()))
     draw_discs(a, mut v, lk)
+    draw_companion(a, mut v, lk)
     draw_phone(a, mut v, lk)
     draw_labels(a, mut v, lk)
 }
@@ -283,15 +299,15 @@ priv fn draw_copy(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks) {
             }
             draw_phases(c, mut v, lk)
             let p = progress_parts(c.line)
-            let took = if c.step_ns != 0 && a.now_ns > c.step_ns { " · ${fmt_duration(a.now_ns - c.step_ns)}" } else { "" }
+            let took = if c.step_ns != 0 && a.now_ns > c.step_ns { " · ${fmt_duration(a.now_ns - c.step_ns)} elapsed" } else { "" }
             if !c.space_note.is_empty() {
                 v.text("storage", c.space_note, lk.skip)
             } else if c.picking {
                 v.text("pl", "Waiting for you to choose what to skip, above.", lk.body)
             } else if p.fraction >= 0.0 {
-                v.text("pl", "${p.label} · ${(p.fraction * 100.0).to_u64()}%$took", lk.body)
-                ui.kit.progress_bar(mut v, "bar", p.fraction, 0.0, .Dark)
-                v.text("pd", p.detail, lk.mono)
+                v.text("pl", "${(p.fraction * 100.0).to_u64()}%   ·   ${p.label}$took", lk.big)
+                progress_meter(mut v, p.fraction)
+                v.text("pd", p.detail, lk.body)
             } else if !c.line.is_empty() {
                 v.text("pl", "${c.line}$took", lk.body)
             } else if c.prompt.is_empty() {
@@ -347,10 +363,12 @@ priv fn draw_phone(a: App, mut v: ui.View<Msg>, lk: Looks) {
         v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.text("h", "Phone progress page", lk.heading)
             v.space()
-            ui.kit.switch_compact(mut v, "on", "Let phones see progress", a.web_on, Msg.PhonePage, .Dark)
+            v.col("toggle", ui.Box { w: .Fixed(228.0) }) { mut v =>
+                ui.kit.switch_compact(mut v, "on", "Share progress", a.web_on, Msg.PhonePage, .Dark)
+            }
         }
         if !a.web_on {
-            v.text("off", "Check on Spoon from a phone on the same home network. The page only shows progress; nothing on it changes anything. Its address holds a secret, since it shows drive and file names.", lk.muted)
+            v.text("off", "View progress on the same network. Keep the read-only link private: it shows drive and file names.", lk.muted)
             return
         }
         if !a.web_note.is_empty() { v.text("note", a.web_note, lk.skip) }
@@ -417,9 +435,8 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
     let fill = v.style(ui.Style { radius: 3.0, bg: .Some(rgb(BLUE)) })
     let fill_skip = v.style(ui.Style { radius: 3.0, bg: .Some(rgb(AMBER)) })
     v.col("picker", ui.Box { gap: 12.0, style: lk.ask }) { mut v =>
-        v.text("p0", "Spoon needs you", lk.muted)
-        v.text("p1", "Choose anything on ${p.label} you don't want to keep", lk.big)
-        v.text("p2", "Nothing is skipped unless you tick it. The biggest folders and files come first; open a folder to look inside, and untick anything in a skipped folder to keep it. Skipped items stay listed in the catalog, and archiving the drive again lets you change your mind.", lk.body)
+        v.text("p1", "Choose what to skip on ${p.label}", lk.big)
+        v.text("p2", "Check items to skip them. Open a folder and uncheck anything you want to keep. You can revisit skipped items in the catalog and copy them by archiving the drive again.", lk.muted)
         if p.copied > 0 {
             v.text("p3", "${fmt_bytes(p.copied)} was copied on an earlier pass and stays archived, whatever you skip now.", lk.muted)
         }
@@ -474,7 +491,7 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
             .Excepted => v.text("inside", "You are keeping this folder, though $pick_name is skipped.", lk.good),
             _ => {},
         }
-        v.col("rows", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
+        v.col("rows", ui.Box { gap: 4.0, style: lk.inset }) { mut v =>
             if p.rows.is_empty() { v.text("none", "No files here.", lk.muted) }
             // Rows sort by what is kept, so the biggest folder may be further down.
             let biggest: u64 = 1
@@ -490,12 +507,12 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                     let name_st = if skipped { lk.muted } else { lk.body }
                     if r.dir {
                         v.row("name", ui.Box { gap: 8.0, align: .Center, style: lk.row }) { mut v =>
-                            v.text("t", "📁  ${r.name}", name_st)
+                            v.text("t", r.name, if skipped { lk.muted } else { lk.link })
                             v.text("go", "›", lk.muted)
                         }
                         v.on_click(Msg.PickOpen(i, r.node))
                     } else {
-                        v.row("name", ui.Box { style: lk.row }) { mut v => v.text("t", "📄  ${r.name}", name_st) }
+                        v.row("name", ui.Box { pad: ui.Insets.xy(8.0, 6.0) }) { mut v => v.text("t", r.name, name_st) }
                     }
                     v.col("note", ui.Box { w: .Fixed { pt: 150.0 }, align: .End }) { mut v =>
                         let some = if r.left > 0 && r.left < r.bytes { ", ${fmt_bytes(r.left)} kept" } else { "" }
@@ -546,7 +563,7 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                     }
                     let keeping = ch.mark == PickMark.Excepted
                     v.row("c${ch.node}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                        v.text("n", if ch.dir { "📁  ${ch.path}" } else { "📄  ${ch.path}" }, lk.body)
+                        v.text("n", if ch.dir { "${ch.path}/" } else { ch.path.clone() }, lk.body)
                         v.space()
                         let size = if keeping { "keeping ${fmt_bytes(ch.left)}" } else if ch.left > 0 { "${fmt_bytes(ch.bytes - ch.left)} skipped · ${fmt_bytes(ch.left)} kept inside" } else if ch.dir { "${count(ch.files.to_i64(), "file")} · ${fmt_bytes(ch.bytes - ch.copied)}" } else { fmt_bytes(ch.bytes - ch.copied) }
                         v.text("s", size, if keeping { lk.good } else { lk.muted })
@@ -563,8 +580,8 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
 /// The label printer's one setting: the length of the labels on its roll.
 priv fn draw_labels(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.col("labels", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
-        v.text("h", "Labels", lk.heading)
-        v.text("b", "Print labels on a NIIMBOT D11 over Bluetooth: a drive's label when you name it, and a disc's once it is verified. Put disc labels on the case or sleeve, never on the disc: an adhesive label can unbalance a disc or harm it over the years.", lk.body)
+        v.text("h", "Labels · NIIMBOT D11", lk.heading)
+        v.text("b", "Label drives when you name them and discs after verification. Stick labels on the case or sleeve, never on the disc.", lk.body)
         v.row("len", ui.Box { gap: 12.0, align: .Center }) { mut v =>
             v.text("l", "Label length", lk.body)
             let names: Vec<str> = []
@@ -575,34 +592,30 @@ priv fn draw_labels(a: App, mut v: ui.View<Msg>, lk: Looks) {
             }
             ui.kit.segments(mut v, "mm", names, at, 300.0, .Dark, { i => Msg.LabelLength(LABEL_LENGTHS[i]) })
         }
-        v.text("n", "Pick the length on your roll's box (12 × 40 mm is 40 mm). Turn the printer on, and disconnect it from the NIIMBOT app on your phone first: it talks to one device at a time.", lk.muted)
+        v.text("n", "Use the length on the roll (12 × 40 mm means 40 mm). Turn on the printer and disconnect the NIIMBOT phone app first.", lk.muted)
     }
 }
 
-/// The job's phases as one labeled bar: done ones full, the current one as far as it has got,
-/// the rest empty. Archiving shows Scan and Copy, and the burn phases once a disc is planned.
+/// Mark completed phases without repeating the current step's meter.
 priv fn draw_phases(a: CopyView, mut v: ui.View<Msg>, lk: Looks) {
     let copying = a.running.starts_with("Copying")
     if !copying && !a.running.starts_with("Burning") { return }
     let first: i64 = if copying { 0 } else { PHASE_PLAN }
     let last: i64 = if copying && a.phase < PHASE_PLAN { PHASE_PLAN - 1 } else { PHASE_COUNT - 1 }
     let now = if a.phase < first { first } else { a.phase }
-    let p = progress_parts(a.line)
-    v.row("phases", ui.Box { gap: 6.0 }) { mut v =>
+    v.row("phases", ui.Box { gap: 12.0, align: .Center }) { mut v =>
         for i in first..last + 1 {
-            let fill: f32 = if i < now { 1.0 } else if i == now && p.fraction >= 0.0 { p.fraction } else { 0.0 }
             let label = phase_name(i)
-            v.col("ph$i", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                v.text("t", if i < now { "✓ $label" } else { label.clone() }, if i == now { lk.body } else if i < now { lk.good } else { lk.muted })
-                ui.kit.progress_bar(mut v, "b", fill, 0.0, .Dark)
-            }
+            if i > first { v.text("sep$i", "›", lk.muted) }
+            v.text("ph$i", if i < now { "✓ $label" } else { label.clone() }, if i == now { lk.body } else if i < now { lk.good } else { lk.muted })
         }
     }
 }
 
 priv fn draw_log(a: CopyView, mut v: ui.View<Msg>, lk: Looks, n: u64) {
     let from = if a.log.len() > n { a.log.len() - n } else { 0 }
-    v.col("log", ui.Box { gap: 2.0 }) { mut v =>
+    if a.log.is_empty() { return }
+    v.col("log", ui.Box { gap: 3.0, style: lk.inset }) { mut v =>
         for i in from..a.log.len() { v.text("l$i", a.log[i], lk.mono) }
     }
 }
@@ -611,10 +624,11 @@ priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
     for u in a.ov.waiting {
         v.col("unread-${u.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
             v.text("t", "${u.label} has ${count(u.problems, "copy problem")}", lk.big)
-            v.text("b", "Keep the original. Review the problems, then archive ${u.source} again to retry or explicitly leave those items out.", lk.body)
-            v.row("r", ui.Box { gap: 10.0 }) { mut v =>
-                ui.kit.button(mut v, "show", "Show copy problems", secondary(false), .Dark, Msg.ShowUnread(u.id))
-                ui.kit.button(mut v, "accept", "Archive ${u.label} without them", secondary(busy), .Dark, Msg.Accept(u.label.clone()))
+            v.text("b", "Keep the original. Archive ${u.source} again to retry the unreadable items.", lk.body)
+            v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "show", "Review copy problems", secondary(false), .Dark, Msg.ShowUnread(u.id))
+                v.space()
+                ui.kit.button(mut v, "accept", "Archive ${u.label} without these items", secondary(busy), .Dark, Msg.Accept(u.label.clone()))
             }
         }
     }
@@ -628,37 +642,37 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
             v.text("none", "Plug in an old drive. It shows up here as soon as macOS mounts it.", lk.muted)
         }
         for vol in a.volumes {
-            v.row("v-${vol.path}", ui.Box { align: .Center, gap: 12.0, style: lk.row }) { mut v =>
+            v.row("v-${vol.path}", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                let copying = a.copies.any(|c| !c.running.is_empty() && c.source == vol.path)
                 v.col("n", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                     v.text("name", vol.name, lk.body)
                     if !vol.detail.is_empty() { v.text("detail", vol.detail, lk.muted) }
-                    let note = if !vol.problem.is_empty() { "Spoon cannot archive this: ${vol.problem}" } else { match vol.state {
+                    let note = if !vol.problem.is_empty() { "Spoon cannot archive this: ${vol.problem}" } else if copying { vol.label.clone() } else { match vol.state {
                         "" => "Not archived yet",
                         "ingesting" => "${vol.label}: not finished. Archive it again to resume or retry missing files.",
                         "backed_up" => "${vol.label}: every copied file is on verified discs",
                         _ => "${vol.label}: copied, waiting for discs",
                     } }
                     let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
-                    v.text("state", if left > 0 { "$note · ${count(left, "item")} you skipped" } else { note.clone() }, lk.muted)
+                    v.text("state", if left > 0 { "$note · ${count(left, "item")} you skipped" } else { note.clone() }, if !vol.problem.is_empty() { lk.bad } else if vol.state == "backed_up" && !copying { lk.good } else { lk.muted })
                 }
                 // A copied drive can be archived again to copy what was skipped.
                 let again = vol.state != "" && vol.state != "ingesting"
                 let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
                 if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
-                let copying = a.copies.any(|c| !c.running.is_empty() && c.source == vol.path)
                 if copying {
-                    v.text("copying", "Copying now", lk.body)
+                    v.text("copying", "Archive in progress", lk.muted)
                 } else if a.picked != vol.path && vol.problem.is_empty() && (!again || left > 0) {
                     ui.kit.button(mut v, "pick", if again { "Archive again…" } else { "Archive…" }, secondary(full), .Dark, Msg.Pick(vol.path.clone()))
                 }
             }
             if a.picked == vol.path {
-                v.col("pick", ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                v.col("pick", ui.Box { gap: 10.0, style: lk.inset }) { mut v =>
                     let again = vol.state != "" && vol.state != "ingesting"
                     if again {
                         v.text("ph", "Spoon scans ${vol.name} again and shows what you skipped last time, still ticked. Untick anything you want after all, and Spoon copies just that.", lk.body)
                     } else {
-                        v.text("ph", "Spoon copies ${vol.name} to your Mac, records every file in the catalog, and then asks for discs when it has a full one. Print this label, or write it on the drive:", lk.body)
+                        v.text("ph", "Print or write the label on ${vol.name}. Spoon copies files to this Mac first, then queues them for disc.", lk.body)
                     }
                     let st = if a.choose || again { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }
                     if !again { ui.kit.checkbox(mut v, "choose", "After the scan, let me choose files and folders to skip", st, Msg.Choose, .Dark) }
@@ -668,6 +682,7 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                     let fixed = named_drive(parts, vols, a.picked)
                     v.row("pr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                         if parts.is_empty() {
+                            v.text("caption", "Drive label", lk.muted)
                             v.field("label", "Label", a.label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: lk.field }, { move s => Msg.Label(s) })
                         } else {
                             v.col("name", ui.Box { gap: 2.0 }) { mut v =>
@@ -743,10 +758,11 @@ priv fn draw_companion(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.col("companion", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
         v.text("h", "Linux companion", lk.heading)
         if cv.host.is_empty() {
-            v.text("what", "Drives your Mac cannot read, such as Linux ext4, XFS, RAID or old Mac HFS disks, can go in a Linux machine on your network instead. Spoon reads them there over SSH, without writing to them, and archives them like a drive on this Mac.", lk.muted)
+            v.text("what", "Mac can’t read a drive? Connect it to a Linux computer on your network. Spoon reads it over SSH without writing to it.", lk.muted)
             v.row("set", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                v.field("host", "Host name, such as mini.local", a.companion_input, ui.FieldSpec { w: .Fixed { pt: 260.0 }, style: lk.field }, { move s => Msg.CompanionHost(s) })
-                ui.kit.button(mut v, "setup", "Set up", primary(a.companion_input.trim().is_empty()), .Dark, Msg.CompanionSetup)
+                v.text("label", "Host name", lk.body)
+                v.field("host", "mini.local", a.companion_input, ui.FieldSpec { w: .Fixed { pt: 260.0 }, style: lk.field }, { move s => Msg.CompanionHost(s) })
+                ui.kit.button(mut v, "setup", "Set up", secondary(a.companion_input.trim().is_empty()), .Dark, Msg.CompanionSetup)
             }
         } else {
             let n = cv.devices.len().to_i64()
@@ -786,10 +802,12 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
     let full = queued >= budget / 10 * 9
     v.col("queue", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.text("h", "Discs", lk.heading)
+            v.text("h", "Disc queue", lk.heading)
             v.space()
             if !a.busy() && !a.burn.active {
-                ui.kit.switch_compact(mut v, "limit", "1 TB storage budget", a.limited, Msg.LimitStorage, .Dark)
+                v.col("toggle", ui.Box { w: .Fixed(206.0) }) { mut v =>
+                    ui.kit.switch_compact(mut v, "limit", "1 TB storage budget", a.limited, Msg.LimitStorage, .Dark)
+                }
             }
         }
         if a.limited { v.text("budget", "Spoon reserves 250 GB for disc images and the catalog. Copying waits for space and resumes after verification.", lk.muted) }
@@ -805,20 +823,24 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
         } else if queued == 0 {
             v.text("empty", "Nothing is waiting for a disc.", lk.muted)
         } else {
-            v.text("q", "${count(tt.queued, "file")} (${fmt_bytes(queued)}) are waiting for a disc. One disc holds ${fmt_bytes(budget)}.", lk.body)
-            ui.kit.progress_bar(mut v, "fill", (queued.to_f64() / budget.to_f64()).to_f32(), 0.0, .Dark)
-            v.row("b", ui.Box { gap: 10.0 }) { mut v =>
+            v.row("q", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text("bytes", "${fmt_bytes(queued)} queued", lk.big)
+                v.text("files", count(tt.queued, "file"), lk.muted)
+                v.space()
+                v.text("capacity", "${fmt_bytes(budget)} per disc", lk.muted)
+            }
+            progress_meter(mut v, (queued.to_f64() / budget.to_f64()).to_f32())
+            if !full { v.text("wait", "Archive another drive to fill the disc, or burn a partial disc now.", lk.muted) }
+        }
+        v.row("tools", ui.Box { gap: 10.0 }) { mut v =>
+            if !a.burn.active && a.ov.pending.is_empty() && queued > 0 {
                 if full {
                     ui.kit.button(mut v, "burn", "Burn full discs", primary(busy), .Dark, Msg.Burn(false))
                 } else {
-                    v.text("wait", "Spoon waits for a full disc. Archive another drive, or burn everything queued now on a disc that is not full.", lk.muted)
+                    ui.kit.button(mut v, "finish", "Burn partial disc now", secondary(busy), .Dark, Msg.Burn(true))
                 }
+                v.space()
             }
-            // With a full disc queued, burning everything now would also plan a last disc
-            // that is not full; that is only offered once less than a disc is left.
-            if !full { ui.kit.button(mut v, "finish", "Burn everything queued now", secondary(busy), .Dark, Msg.Burn(true)) }
-        }
-        v.row("tools", ui.Box { gap: 10.0 }) { mut v =>
             ui.kit.button(mut v, "verify", "Verify existing disc", secondary(busy || a.busy()), .Dark, Msg.CheckDisc(""))
             ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy || a.busy()), .Dark, Msg.Doctor)
         }
@@ -827,14 +849,14 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
 
 priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if a.ov.discs.is_empty() { return }
-    v.col("discs", ui.Box { gap: 4.0, style: lk.card }) { mut v =>
+    v.col("discs", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
         v.text("h", "Disc history", lk.heading)
         for d in a.ov.discs {
             v.row("d-${d.label}", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text("l", d.label, lk.body)
                 let st = if d.state == "verified" { lk.good } else if d.state == "coaster" { lk.bad } else { lk.muted }
-                v.text("s", if d.state == "coaster" { "set aside" } else { d.state }, st)
-                v.text("u", fmt_bytes(d.used.to_u64()), lk.muted)
+                v.text_box("s", if d.state == "coaster" { "set aside" } else { d.state }, .Fixed(92.0), .Hug, st)
+                v.text_box("u", fmt_bytes(d.used.to_u64()), .Fixed(86.0), .Hug, lk.muted)
                 v.text("a", short_time(d.at), lk.muted)
                 if d.state == "verified" {
                     if !d.recheck.is_empty() { v.text("check", d.recheck, if d.recheck.starts_with("Check failed") { lk.bad } else { lk.good }) }
@@ -855,7 +877,7 @@ priv fn restore_button(a: App, mut v: ui.View<Msg>, title: str, drive: str, path
 
 priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.row("searchbar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        v.field("search", "Search every drive: words, or filters such as type:image drive:HDD-001 size:>1GB modified:<2010", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
+        v.field("search", "Search all drives by path or filter, e.g. type:image drive:HDD-001", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
         ui.kit.button(mut v, "advanced", if a.advanced { "Hide advanced" } else { "Advanced search" }, secondary(false), .Dark, Msg.Advanced)
     }
     if a.advanced { draw_advanced(a, mut v, lk) }
@@ -870,14 +892,16 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
         v.col("hits", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
             if a.hits.is_empty() { v.text("none", "No matches. Words match the starts of words in paths; filters must all match.", lk.muted) }
+            else { v.text("head", "Search results", lk.heading) }
             for i in 0..a.hits.len() {
                 let h = a.hits[i]
                 v.row("h$i", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.col("p", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                        v.text("path", "${h.drive}/${h.path}", lk.body)
+                        v.text("path", std.path.file_name(h.path) ?? h.path.clone(), lk.body)
                         let when = if h.mtime_ns == 0 { "" } else { " · modified ${day_text(h.mtime_ns)}" }
-                        v.text("w", "${fmt_bytes(h.size.to_u64())}$when · ${where_text(h.state, h.discs)}", lk.muted)
+                        v.text("w", "${h.drive}/${parent_prefix(h.path)}  ·  ${fmt_bytes(h.size.to_u64())}$when", lk.muted)
                     }
+                    v.text("location", where_text(h.state, h.discs), if h.state == "verified" { lk.good } else { lk.muted })
                     if h.state == "verified" { restore_button(a, mut v, "Restore…", h.drive, h.path) }
                 }
                 v.on_click(Msg.OpenHit(i))
@@ -907,8 +931,8 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 if !a.disc.is_empty() && !a.disc_drives.contains(d.id) { continue }
                 v.row("d${d.id}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                        v.text("l", d.label, lk.body)
-                        v.text("s", "${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())} · from ${d.source} · ${drive_state_text(d.state)}", lk.muted)
+                        v.text("l", d.label, lk.heading)
+                        v.text("s", d.source, lk.muted)
                         for u in a.ov.unread {
                             if u.drive_id == d.id { v.text("u", "${count(u.n, "copy problem")}", lk.bad) }
                         }
@@ -916,6 +940,12 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                             if p.drive_id == d.id { v.text("p", "${count(p.n, "item")} you left out", lk.skip) }
                         }
                     }
+                    v.col("size", ui.Box { w: .Fixed(120.0), gap: 3.0, align: .End }) { mut v =>
+                        v.text("bytes", fmt_bytes(d.bytes.to_u64()), lk.body)
+                        v.text("files", count(d.files, "file"), lk.muted)
+                    }
+                    v.text_box("state", drive_state_text(d.state), .Fixed(180.0), .Hug, if d.state == "backed_up" { lk.good } else { lk.muted })
+                    v.text("open", "›", lk.link)
                 }
                 v.on_click(Msg.OpenDrive(d.id))
             }
@@ -947,6 +977,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         // Everything the drive could not read, wherever it is, so it is never hunted for.
         v.col("unread", ui.Box { gap: 2.0, style: lk.warn }) { mut v =>
             v.text("h", "${a.drive_label}: ${count(l.unread.len().to_i64(), "copy problem")}", lk.heading)
+            v.text("help", "Keep the original drive. Select a path to open its folder. Archive the drive again to retry.", lk.muted)
             for s in l.unread {
                 v.row("u-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.text("n", s.path, lk.body)
@@ -984,7 +1015,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() { v.text("none", "This folder is empty.", lk.muted) }
         for f in l.folders {
             v.row("f-${f.name}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                v.text("n", "📁  ${f.name}", lk.body)
+                v.text("n", "${f.name}  ›", lk.link)
                 v.space()
                 v.text("s", "${count(f.files, "file")} · ${fmt_bytes(f.bytes.to_u64())}", lk.muted)
             }
@@ -1038,7 +1069,7 @@ priv fn draw_rename(a: App, mut v: ui.View<Msg>, lk: Looks) {
 priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let f = a.form
     let t = ui.Theme.dark()
-    let chip_base = ui.Style { radius: 13.0, border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(11.0, 5.0), hover_bg: .Some(t.border) }
+    let chip_base = ui.Style { radius: 7.0, border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(8.0, 6.0), hover_bg: .Some(t.border) }
     let chip = v.style(chip_base)
     let chip_on = v.style(ui.Style { border: .Some(rgb(BLUE)), bg: .Some(rgb(BLUE).with_alpha(0.28)), hover_bg: .Some(rgb(BLUE).with_alpha(0.4)), ..chip_base })
     let label_w = ui.Box { w: .Fixed { pt: 120.0 } }
