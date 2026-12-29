@@ -812,3 +812,23 @@ test "a rename Spoon stopped before its staging folder moved is finished before 
         assert !std.sys.Fs.exists("/home/staging/HDD-001")?
     }
 }
+
+test "a disc planned again after spoiling a blank does not take that blank's number" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let d = begin_drive("D", "/drive", no_volume_id(), "")?
+        let _ = record_file(d.id, "a", 16, 0, plain_file(), hash_bytes(b"a"), "/s/a", "D/a")?
+        assert plan_discs(small_disc(10), 0, true)? == 1
+        std.sys.Fs.write("/image", b"image")?
+        set_image(1, "/image", 5, "")?
+        assert spoil_blank(get_disc(1)?, "burn failed")?
+        // Its image changed after that, so the disc is planned again.
+        unplan(1, "image changed after it was checked")?
+        assert plan_discs(small_disc(10), 0, true)? == 1
+        let again = next_disc()?.get()?
+        assert again.label == "DISC-0002"
+        set_image(again.id, "/image", 5, "")?
+        assert spoil_blank(get_disc(again.id)?, "burn failed")?
+        assert disc_states()? == "DISC-0001 blank 1=coaster DISC-0002=built DISC-0002 blank 1=coaster"
+    }
+}

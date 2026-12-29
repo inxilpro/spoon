@@ -174,8 +174,13 @@ priv fn write_disc(pieces: [Placed], capacity: u64) needs { sql.Db, std.sys.Cloc
     let used: u64 = 0
     for p in pieces { used += cost(p.length) }
     let u = used.to_i64()
-    // Numbered after the highest disc so far; a spoiled blank (`DISC-0007 blank 1`) takes no number.
-    let last = sql"SELECT COALESCE(MAX(CAST(substr(label, 6) AS INTEGER)), 0) FROM discs WHERE label LIKE 'DISC-%' AND label NOT LIKE '% %'".scalar<i64>()?
+    // Numbered after the highest disc so far. A spoiled blank (`DISC-0007 blank 1`) holds its
+    // disc's number: a disc planned again after spoiling one must not be numbered 7 again, or
+    // its own first spoiled blank would take that blank's label.
+    let last = sql"""
+SELECT COALESCE(MAX(CAST(CASE WHEN instr(label, ' ') > 0 THEN substr(label, 6, instr(label, ' ') - 6) ELSE substr(label, 6) END AS INTEGER)), 0)
+FROM discs WHERE label LIKE 'DISC-%'
+""".scalar<i64>()?
     let label = disc_label(last + 1)
     let row = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES($label, 'planned', $cap, $u, $at) RETURNING id".returning_one<IdOnly>()?
     let id = row.id
@@ -539,8 +544,8 @@ pub fn requeue_disc(label: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock
         fail Stop { reason: "$label is ${d.state}: only a disc that is not burned yet can go back in the queue" }
     }
     let did = d.id
-    // Its spoiled blanks are named after it (`DISC-0007 blank 1`), and the next disc planned
-    // takes its number, so its blanks would clash with that disc's.
+    // Its spoiled blanks are named after it (`DISC-0007 blank 1`), so the disc they were
+    // burned for stays in the catalog.
     if sql"SELECT attempts FROM discs WHERE id = $did".scalar<i64>()? > 0 {
         fail Stop { reason: "$label already spoiled a blank, so it keeps its number: burn it, or mark it a coaster once burned" }
     }
