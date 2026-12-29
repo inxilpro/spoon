@@ -15,7 +15,7 @@
 #   --no-packages  skip apt-get
 set -eu
 
-VERSION="0.0.24"
+VERSION="0.0.25"
 REPO="https://github.com/inxilpro/spoon/releases/download/v$VERSION"
 PACKAGES="mdadm lvm2 xfsprogs btrfs-progs jfsutils reiserfsprogs ntfs-3g exfatprogs cryptsetup ldmtool smartmontools gddrescue python3"
 
