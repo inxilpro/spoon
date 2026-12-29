@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+"""Image an unmounted disk on the mini. Only the local administrator can start a rescue."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def source_info(source):
+    rows = json.loads(output('lsblk', '-Jbp', '-o',
+                             'NAME,TYPE,SIZE,LOG-SEC,DISK-SEQ,WWN,MOUNTPOINTS', source))['blockdevices']
+    require(len(rows) == 1 and rows[0]['type'] in ('disk', 'loop'), 'Select one whole disk, not a partition.')
+    disk = rows[0]
+    for node in [disk, *disk.get('children', [])]:
+        require(not any(node['mountpoints']) and (node is disk or node['type'] == 'part')
+                and not any((Path('/sys/class/block') / Path(node['name']).name / 'holders').iterdir()),
+                'Source is mounted or in use. Do not image the system disk or the rescue destination.')
+    require(disk['size'] and disk['disk-seq'], 'Cannot establish the source size and identity.')
+    # A USB adapter may report its own serial for every disk. Without a WWN only
+    # resume the same kernel device, never another disk at a recycled /dev/sdX.
+    identity = disk['wwn'] or [Path('/proc/sys/kernel/random/boot_id').read_text().strip(), disk['disk-seq']]
+    return dict(identity=identity, size=disk['size'], sector=disk['log-sec'])
+
+
+def complete(info):
+    # ddrescue can exit successfully with bad sectors. Require continuous coverage
+    # of the original device, including the last sector, not just a full-size file.
+    end = rescued = last_good = 0
+    with open('disk.map') as lines:
+        rows = (line.split() for line in lines if line.strip() and not line.startswith('#'))
+        next(rows, None)  # current position and pass
+        for pos, length, state in rows:
+            n = int(length, 0)
+            require(int(pos, 0) == end and n > 0 and state in ('+', '-', '?', '*', '/'), 'Invalid rescue map.')
+            end += n
+            if state == '+':
+                rescued += n
+                last_good = end
+    require(end == info['size'], 'Map does not cover this disk. Do not archive this image.')
+    require(last_good <= Path('disk.img').stat().st_size <= end, 'Image size disagrees with the map. Keep both for recovery.')
+    print(f'{rescued:,} bytes rescued; {end - rescued:,} unread or untried.')
+    return rescued == end
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['copy', 'retry', 'status', 'attach', 'detach'])
+    parser.add_argument('drive', help='Spoon label, e.g. HDD-017')
+    parser.add_argument('destination', type=Path, help='mount point of a healthy ext4 or XFS disk')
+    parser.add_argument('source', type=Path, nargs='?', help='whole device for copy or retry only')
+    a = parser.parse_args()
+    copying = a.action in ('copy', 'retry')
+    require(copying == bool(a.source), 'Specify the source only for copy or retry.')
+    require(os.geteuid() == 0, 'Run with sudo on the mini.')
+    require(re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}', a.drive), 'Invalid drive label.')
+    if copying:
+        require(a.source.is_absolute() and a.source.is_block_device(), 'Choose an absolute block device path.')
+        source = a.source.resolve(strict=True)
+        info = source_info(source)
+    os.umask(0o077)
+    os.chdir(a.destination)
+    require(os.path.ismount('.') and Path.cwd() != Path('/') and
+            output('findmnt', '-n', '-o', 'FSTYPE', '-M', Path.cwd()) in ('ext4', 'xfs'),
+            'Use the mount point of a separate healthy ext4 or XFS disk.')
+    folder = Path('Spoon-rescue-' + a.drive)
+    if a.action == 'copy':
+        folder.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    st = os.fstat(fd)
+    require(st.st_uid == 0 and not st.st_mode & 0o077 and st.st_dev == os.stat('.').st_dev,
+            'Expected a private root-owned rescue folder on the destination.')
+    os.fchdir(fd)
+    if a.action != 'status':
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for path in Path('.').iterdir():
+        s = path.lstat()
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1,
+                'Unexpected file in the rescue folder. Check it before continuing.')
+    record = Path('source.json')
+    image = Path('disk.img')
+    loop = output('losetup', '-j', image.resolve(), '-n', '-O', 'NAME') if image.exists() else ''
+    if a.action == 'detach':
+        require(loop and len(loop.splitlines()) == 1, 'Expected one attached image.')
+        source_info(loop)  # refuses mounted partitions and active holders
+        subprocess.run(['losetup', '-d', loop], check=True)
+        require(not output('losetup', '-j', image.resolve()), 'Image still busy. Leave the destination connected.')
+        return
+    if a.action == 'status':
+        return 0 if complete(json.loads(record.read_text())) else 1
+    require(not loop, 'Image already attached. Finish archiving and detach it first.')
+    if a.action == 'attach':
+        info = json.loads(record.read_text())
+        require(complete(info), 'Incomplete image. Keep the map and image for recovery, not a verified archive.')
+        dev = output('losetup', '--read-only', '--partscan', '--sector-size', str(info['sector']),
+                     '--find', '--show', image.resolve())
+        print(f'{dev} attached read-only. Archive its volumes from the Linux companion in Spoon.')
+        return
+
+    resume = record.exists()
+    if resume:
+        require(json.loads(record.read_text()) == info, 'Different source or disk reconnected without a stable WWN. Use a new label.')
+        require(image.exists() and Path('disk.map').exists(), 'Missing image or map. Preserve the folder and use a new label.')
+        if complete(info):
+            print('Already complete. No more source reads needed.')
+            return
+    else:
+        require(a.action == 'copy' and not any(Path('.').iterdir()), 'Start with copy and a new label.')
+    allocated = image.stat().st_blocks * 512 if resume else 0
+    require(shutil.disk_usage('.').free >= max(0, info['size'] - allocated) + 64 * 1024**2,
+            'Not enough space for the entire disk and its map. Choose a larger destination.')
+    print(f"{source} ({info['size']:,} bytes) → {image.resolve()}", flush=True)
+    with open(source, 'rb', buffering=0) as disk:
+        require(source_info(source) == info, 'Source changed.')
+        handle = f'/proc/self/fd/{disk.fileno()}'
+        subprocess.run(['blockdev', '--setro', handle], pass_fds=(disk.fileno(),), check=True)
+        if not resume:
+            with record.open('x') as f:
+                json.dump(info, f)
+                f.flush()
+                os.fsync(f.fileno())
+        cmd = ['ddrescue', '--preallocate', '--mapfile-interval=5,5', '-b', str(info['sector']),
+               '-n' if a.action == 'copy' else '-r1']
+        if resume:
+            cmd.append('--check-input-size')
+        # Keep the folder lock in ddrescue even if the controlling session dies.
+        subprocess.run([*cmd, handle, image, 'disk.map'], pass_fds=(fd, disk.fileno()), check=True)
+    os.sync()
+    require(complete(info), 'Incomplete. Keep the image and map. Use retry only if another pass is safe.')
+    print('All sectors copied. Disconnect the original before attaching the image. Keep the original.')
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit('Stopped. Keep the image and map together. Repeat copy with the same drive to resume.')
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f'Rescue stopped: {error}. Keep the image and map together.')

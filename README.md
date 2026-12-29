@@ -44,6 +44,47 @@ Each run's log is in `~/Spoon/spoon.log` (or `~/Spoon/Practice/spoon.log`). Quit
 Spoon copies resumes the copy next time; quitting while it burns ruins that disc, so the app
 asks first.
 
+## Image a failing drive first
+
+If a drive clicks, repeatedly spins down or has irreplaceable data, power it off and consider
+professional recovery. Otherwise, for a drive showing read errors, use the Debian 13 mini to
+copy readable sectors first, before scanning folders or waiting for discs. The companion
+installer includes `spoon-rescue`. Run it as a local administrator on the mini, not through
+Spoon's restricted SSH account. From a source checkout you can run `sudo scripts/spoon-rescue`
+with `gddrescue`, `python3` and `util-linux` installed.
+
+Use `lsblk -o NAME,SIZE,MODEL,SERIAL,MOUNTPOINTS` to identify the **whole unmounted source**.
+Mount a separate trusted, healthy ext4 or XFS disk for the destination. It needs room for the
+entire source capacity plus the map, even if only a few files matter. A 4 TB disk needs over
+4 TB free on the mini, separate from the Mac's rolling budget. Do not start Archive on the
+original while imaging. Substitute your actual device, label and destination in this example:
+
+```sh
+sudo spoon-rescue copy HDD-017 /mnt/healthy /dev/sdb
+sudo spoon-rescue status HDD-017 /mnt/healthy
+```
+
+The first pass avoids scraping bad sectors. Ctrl-C stops it. Repeat `copy` to resume with
+the same source and destination. Keep the disk connected: if its adapter hides the disk's
+worldwide name, reconnecting or rebooting invalidates its identity. Never swap drives in a
+powered dock during recovery. If more reads are safe, `retry` in place of `copy` scrapes
+remaining areas and requests one retry pass. A failed read leaves a gap even when ddrescue
+exits successfully. Spoon refuses to attach incomplete images. Keep `Spoon-rescue-HDD-017/`
+intact for further recovery. Nothing deletes the image or map automatically.
+
+After zero unread bytes, disconnect the source so the companion sees only one copy of its
+filesystem UUID. Attach the image read-only, archive its supported volumes from Spoon's
+drive list, then detach after Spoon has unmounted them:
+
+```sh
+sudo spoon-rescue attach HDD-017 /mnt/healthy
+# After archiving and unmounting all volumes:
+sudo spoon-rescue detach HDD-017 /mnt/healthy
+```
+
+The map records sector reads, not file integrity or disc verification. Keep the original and
+image until you have verified your archive and a second independent copy.
+
 ## Install the command-line tool
 
 The command line and the app share the same catalog in `~/Spoon`.
