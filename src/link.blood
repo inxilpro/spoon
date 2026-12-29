@@ -23,8 +23,9 @@ pub fn companion_settings() -> Companion needs { std.sys.Env } {
 pub fn Companion.host_file(c: Companion) -> str { std.path.join(c.dir, "host") }
 pub fn Companion.public_key(c: Companion) -> str { std.path.join(c.dir, "id_ed25519.pub") }
 pub fn Companion.known_hosts(c: Companion) -> str { std.path.join(c.dir, "known_hosts") }
-pub fn Companion.ssh_config(c: Companion) -> str { std.path.join(c.dir, "ssh_config") }
-pub fn Companion.log(c: Companion) -> str { std.path.join(c.dir, "ssh.log") }
+priv fn Companion.ssh_config(c: Companion, sock: str) -> str {
+    std.path.join(c.dir, "ssh_config-${std.path.file_name(sock) ?? "agent"}")
+}
 
 /// The companion's host, such as `mini.local` or `mini.local:2222`, or empty before pairing.
 pub fn Companion.host(c: Companion) -> str needs { std.sys.Fs } {
@@ -153,10 +154,10 @@ Host spoon-companion
   HostName $name
   Port $port
   User spoon
-  IdentityAgent $sock
+  IdentityAgent "$sock"
   IdentitiesOnly yes
-  IdentityFile ${c.public_key()}
-  UserKnownHostsFile ${c.known_hosts()}
+  IdentityFile "${c.public_key()}"
+  UserKnownHostsFile "${c.known_hosts()}"
   StrictHostKeyChecking yes
   HostKeyAlgorithms ssh-ed25519
   BatchMode yes
@@ -209,9 +210,13 @@ pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sy
     let .Some(key) = Keychain.get(KEYCHAIN_ACCOUNT) else { fail std.sys.io(std.sys.IoKind.NotFound, "Spoon's key for the companion is not in the Keychain; set the companion up again") }
     std.sys.Fs.make_dir_all(c.dir)?
     // A Unix socket path must stay short, so it goes in the temporary folder.
-    let sock = std.path.join(c.tmp, "spoon-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}.sock")
-    let _ = try std.sys.Fs.remove(sock)
-    std.sys.Fs.write(c.ssh_config(), std.bytes.of_str(ssh_config_text(c, host, sock)))?
+    let sock = std.path.join(c.tmp, "spoon-${std.sys.Process.pid()}-${std.sys.Clock.now()}.sock")
+    // The poller and several copies can be starting ssh at the same time.
+    let config = c.ssh_config(sock)
+    let log = "$config.log"
+    std.sys.Fs.write(config, std.bytes.of_str(ssh_config_text(c, host, sock)))?
+    defer { let _ = try std.sys.Fs.remove(config) }
+    defer { let _ = try std.sys.Fs.remove(log) }
     let conn = SshConn { sock: sock.clone() }
     let started = try {
         let a = std.sys.command("/usr/bin/ssh-agent")
@@ -234,9 +239,9 @@ pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sy
         wrote?
         if out.status != (std.sys.Exit.Code { code: 0 }) { fail std.sys.io(std.sys.IoKind.Invalid, "ssh-add refused Spoon's key: ${out.stderr.trim()}") }
         let s = std.sys.command("/usr/bin/ssh")
-        for x in ["-F", c.ssh_config(), "-T", "spoon-companion"] { std.sys.arg(mut s, x) }
+        for x in ["-F", config.clone(), "-T", "spoon-companion"] { std.sys.arg(mut s, x) }
         s.env = .Some(child_env(c, sock))
-        put_child(mut conn.ssh, std.sys.spawn_io(s, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: c.log(), append: false }, own_group: true, reset_sigpipe: true })?)
+        put_child(mut conn.ssh, std.sys.spawn_io(s, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone(), append: false }, own_group: true, reset_sigpipe: true })?)
         let data = std.bytes.Bytes.new()
         let hello = ssh_call(mut conn, Request { op: "hello" }, mut data)?
         if hello.i != WIRE_VERSION {
@@ -246,7 +251,7 @@ pub fn ssh_connect(c: Companion) -> SshConn needs { Keychain, std.sys.Fs, std.sy
     }
     if started is .Err(e) {
         // What ssh said, such as a refused key or an unknown host, says more than a closed pipe.
-        let said = ((try std.sys.Fs.read_text(c.log())).ok() ?? "").trim()
+        let said = ((try std.sys.Fs.read_text(log)).ok() ?? "").trim()
         ssh_close(move conn)
         fail if said.is_empty() { e } else { std.sys.io(e.kind, said) }
     }
@@ -329,15 +334,34 @@ test "the SSH config uses Spoon's own agent, key and known hosts, and nothing el
     assert t.contains("HostName mini.local\n")
     assert t.contains("Port 2222\n")
     assert t.contains("User spoon\n")
-    assert t.contains("IdentityAgent /tmp/s.sock\n")
+    assert t.contains("IdentityAgent \"/tmp/s.sock\"\n")
     assert t.contains("IdentitiesOnly yes\n")
-    assert t.contains("IdentityFile /Users/me/Spoon/companion/id_ed25519.pub\n")
-    assert t.contains("UserKnownHostsFile /Users/me/Spoon/companion/known_hosts\n")
+    assert t.contains("IdentityFile \"/Users/me/Spoon/companion/id_ed25519.pub\"\n")
+    assert t.contains("UserKnownHostsFile \"/Users/me/Spoon/companion/known_hosts\"\n")
     assert t.contains("BatchMode yes\n")
     assert t.contains("StrictHostKeyChecking yes\n")
     assert t.contains("HostKeyAlgorithms ssh-ed25519\n")
     assert ssh_config_text(c, "mini.local", "/s").contains("Port 22\n")
     assert install_command("ssh-ed25519 AAAA spoon").ends_with("| sudo sh -s -- 'ssh-ed25519 AAAA spoon'")
+}
+
+test "simultaneous companion connections keep their own agents with spaces in Spoon's path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("spoon-ssh")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = Companion { dir: "${t.path()}/Archive Disk" }
+        std.sys.Fs.make_dir_all(c.dir)?
+        let one = "${t.path()}/one.sock"
+        let two = "${t.path()}/two.sock"
+        let first = c.ssh_config(one)
+        let second = c.ssh_config(two)
+        std.sys.write_text(first, ssh_config_text(c, "mini.local", one))?
+        std.sys.write_text(second, ssh_config_text(c, "mini.local", two))?
+        // -G parses the configuration without connecting to the companion.
+        let config = run_ok("/usr/bin/ssh", ["-G", "-F", first, "spoon-companion"])?
+        assert config.contains("identityagent $one\n")
+        assert config.contains("identityfile ${c.public_key()}\n")
+    }
 }
 
 test "only the scanned Ed25519 key is offered for trust" {
