@@ -768,3 +768,25 @@ test "a scan's notes stay with what is kept and go with what is skipped" {
     // A path that only starts with a mark's name is not inside it.
     assert !left_out_by(out.skipped, "Video/Old/x") && left_out_by(out.skipped, "Video/x") && !left_out_by(out.skipped, "Videos/x")
 }
+
+test "skipping a folder and keeping one file leaves out what ticking the other files does" {
+    let files = [entry("Docs/a.pdf", 300), entry("Docs/b.pdf", 20), entry("Docs/c.pdf", 1), entry("notes.txt", 7)]
+    let folder = pick_tree("HDD-001", files, Map.new())
+    folder.set_path("Docs", true)
+    folder.set_path("Docs/c.pdf", false)
+    let each = pick_tree("HDD-001", files, Map.new())
+    each.set_path("Docs/a.pdf", true)
+    each.set_path("Docs/b.pdf", true)
+    assert folder.left_out() == [true, true, false, false]
+    assert folder.left_out() == each.left_out()
+    assert folder.saved_bytes == each.saved_bytes
+    assert folder.saved_files == each.saved_files
+    let docs = folder.find("Docs").get()?
+    assert folder.view(0).rows[0].left == each.view(0).rows[0].left
+    assert folder.kept(docs) == 1
+    let total: u64 = 0
+    for s in folder.skips() { if s.kind == SkipKind.Picked { total += s.bytes } }
+    let total_each: u64 = 0
+    for s in each.skips() { if s.kind == SkipKind.Picked { total_each += s.bytes } }
+    assert total == 320 && total_each == 320
+}
