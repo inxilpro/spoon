@@ -167,7 +167,8 @@ pub fn companion_volumes(view: CompanionView, drives: [DriveRow]) -> Vec<Volume>
         }
         let name = if d.name.is_empty() { d.path.clone() } else { d.name.clone() }
         let kind = if d.fstype.is_empty() { "unknown format" } else { d.fstype.clone() }
-        out.push(Volume { name, path, label, state, device: d.path.clone(), uuid: d.uuid.clone(), host: view.host.clone(), detail: "$kind · ${fmt_bytes(d.size)} · on ${view.host}", problem: d.problem.clone() })
+        let detail = if d.size == 0 { "empty · on ${view.host}" } else { "$kind · ${fmt_bytes(d.size)} · on ${view.host}" }
+        out.push(Volume { name, path, label, state, device: d.path.clone(), uuid: d.uuid.clone(), host: view.host.clone(), detail, problem: d.problem.clone() })
     }
     out
 }
@@ -232,6 +233,8 @@ test "a companion's drives join the drive list, and its known drive keeps its la
     assert vs[0].label == "LNX-001"
     assert vs[0].detail == "ext4 · 900.0 GB · on mini.local"
     assert vs[1].name == "/dev/sdb2"
+    let slot = companion_volumes(CompanionView { host: "mini.local", devices: [Device { path: "/dev/sdc", name: "Cruzer", problem: "nothing is in this slot or reader" }] }, [])
+    assert slot[0].detail == "empty · on mini.local"
     assert !vs[1].problem.is_empty()
     assert vs[1].label.is_empty()
     assert companion_volumes(CompanionView {}, [known]).is_empty()

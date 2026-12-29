@@ -186,9 +186,7 @@ priv fn collect(d: Lsblk, model: str, mut out: Vec<Device>) {
         for m in d.mountpoints { if m is .Some(at) { root = at.clone() } }
         let uuid = d.uuid.clone() ?? ""
         let label = d.label.clone() ?? ""
-        let problem = if fstype.is_empty() { "the companion cannot tell what file system this is" }
-            else if uuid.is_empty() { "this file system has no UUID" }
-            else { "" }
+        let problem = device_problem(fstype, uuid, d.size)
         out.push(Device { path: d.path.clone(), name: if label.is_empty() { model.clone() } else { label }, fstype, uuid, size: d.size, model: model.clone(), root, problem })
     }
     for c in d.children { collect(c, model, mut out) }
@@ -244,6 +242,17 @@ pub fn mounted_read_only(mounts: str, dir: str) -> bool {
     false
 }
 
+/// Why a file system cannot be archived from the companion, or empty when it can.
+pub fn device_problem(fstype: str, uuid: str, size: u64) -> str {
+    // A card reader or dock with nothing in it is still a device, of size 0.
+    if size == 0 { "nothing is in this slot or reader" }
+    // Linux has no APFS driver; the Mac reads these drives itself.
+    else if fstype == "apfs" { "APFS, which Linux cannot read; plug this drive into the Mac instead" }
+    else if fstype.is_empty() { "the companion cannot tell what file system this is" }
+    else if uuid.is_empty() { "this file system has no UUID" }
+    else { "" }
+}
+
 /// Fills in what `blkid -p -o export` says about a device lsblk could not identify.
 pub fn apply_blkid(mut d: Device, out: str) {
     let label = ""
@@ -253,10 +262,7 @@ pub fn apply_blkid(mut d: Device, out: str) {
         let (k, v) = (line[..eq].clone(), line[eq + 1..].clone())
         if k == "TYPE" && d.fstype.is_empty() { d.fstype = v } else if k == "UUID" && d.uuid.is_empty() { d.uuid = v } else if k == "LABEL" { label = v }
     }
-    if container(d.fstype) { d.problem = "${d.fstype} holds other file systems; Debian has not opened it" }
-    else if d.fstype.is_empty() { d.problem = "the companion cannot tell what file system this is" }
-    else if d.uuid.is_empty() { d.problem = "this file system has no UUID" }
-    else { d.problem = "" }
+    d.problem = if container(d.fstype) { "${d.fstype} holds other file systems; Debian has not opened it" } else { device_problem(d.fstype, d.uuid, d.size) }
     if !label.is_empty() && d.name == d.model { d.name = label }
 }
 
@@ -446,6 +452,26 @@ test "the machine's own disk and volume containers are never offered" {
     assert !ds[1].problem.is_empty()
     assert ds[2].fstype == "btrfs"
     assert ds[2].model == "ST2000DM001"
+}
+
+test "APFS partitions and empty slots are listed with why they cannot be archived" {
+    let json = """
+{"blockdevices": [
+ {"path":"/dev/sda","type":"disk","fstype":null,"label":null,"uuid":null,"size":1000204886016,"model":"APPLE HDD HTS541010A9E662","mountpoints":[null],"children":[
+   {"path":"/dev/sda1","type":"part","fstype":"vfat","label":"EFI","uuid":"70D6-1701","size":209715200,"model":null,"mountpoints":[null]},
+   {"path":"/dev/sda2","type":"part","fstype":"apfs","label":null,"uuid":"3a67c069-dc66","size":999995129856,"model":null,"mountpoints":[null]}]},
+ {"path":"/dev/sdc","type":"disk","fstype":null,"label":null,"uuid":null,"size":0,"model":"Cruzer","mountpoints":[null]}
+]}
+"""
+    let ds = parse_devices(json)?
+    assert ds.len() == 3
+    assert ds[0].problem.is_empty()
+    assert ds[1].problem.contains("APFS")
+    assert ds[2].problem == "nothing is in this slot or reader"
+    // blkid's answer for an empty slot does not make it look readable.
+    let slot = Device { path: "/dev/sdc", size: 0 }
+    apply_blkid(mut slot, "TYPE=ext4\nUUID=5a1e\n")
+    assert slot.problem == "nothing is in this slot or reader"
 }
 
 test "a device udev has not probed is identified with blkid" {
