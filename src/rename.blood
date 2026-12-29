@@ -111,7 +111,9 @@ pub fn renamed_text(r: Renamed) -> str {
 /// between: the catalog already points into the new folder. Runs before a copy or burn
 /// uses staging. Only a folder no drive is named after any more moves.
 pub fn finish_renames(h: Home) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Stop } {
-    for e in sql"SELECT id, detail AS label FROM events WHERE kind = 'rename' ORDER BY id".query_as<LabelRow>()? {
+    // Each rename finishes its predecessor under the same locks. Only the last one
+    // can be pending; an older event may refer to a different drive with this label.
+    for e in sql"SELECT id, detail AS label FROM events WHERE kind = 'rename' ORDER BY id DESC LIMIT 1".query_as<LabelRow>()? {
         let parts = e.label.split("\t")
         if parts.len() != 2 { continue }
         let from = parts[0].clone()
@@ -122,6 +124,24 @@ pub fn finish_renames(h: Home) needs { sql.Db, std.sys.Fs } fails { sql.Error, s
         if sql"SELECT count(*) FROM drives WHERE lower(label) = lower($from)".scalar<i64>()? > 0 { continue }
         if find_drive(to)? is .None { continue }
         move_staging(old_dir, new_dir)?
+    }
+}
+
+test "an interrupted rename after reusing a label moves only to the latest destination" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        let _ = begin_drive("A", "/first", no_volume_id(), "")?
+        let _ = rename_drive(h, "A", "B")?
+        let _ = begin_drive("A", "/second", no_volume_id(), "")?
+        std.sys.Fs.make_dir_all("/home/staging/A")?
+        std.sys.write_text("/home/staging/A/photo", "second")?
+        let _ = rename_drive(h, "A", "C")?
+        // Interrupt the second rename after the catalog commit but before the move.
+        std.sys.Fs.rename("/home/staging/C", "/home/staging/A")?
+        finish_renames(h)?
+        assert !std.sys.Fs.exists("/home/staging/B")?
+        assert std.sys.Fs.read_text("/home/staging/C/photo")? == "second"
     }
 }
 
