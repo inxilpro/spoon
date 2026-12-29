@@ -652,10 +652,17 @@ priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
 priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
     v.col("drives", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
         v.text("h", "Mounted drives", lk.heading)
-        if a.volumes.is_empty() {
+        let readable = a.volumes.filter(|x| x.problem.is_empty())
+        let unreadable = a.volumes.filter(|x| !x.problem.is_empty())
+        if readable.is_empty() {
             v.text("none", "Plug in an old drive. It shows up here as soon as macOS mounts it.", lk.muted)
         }
-        for vol in a.volumes {
+        // Drives Spoon cannot archive wait behind a toggle below the others.
+        let shown = readable.clone()
+        if a.show_unreadable { for x in unreadable { shown.push(x.clone()) } }
+        for i in 0..shown.len() {
+            let vol = shown[i].clone()
+            if i == readable.len() { unreadable_toggle(a, mut v, unreadable.len()) }
             v.row("v-${vol.path}", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                 let copying = a.copies.any(|c| !c.running.is_empty() && c.source == vol.path)
                 v.col("n", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
@@ -669,6 +676,8 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                     } }
                     let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
                     v.text("state", if left > 0 { "$note · ${count(left, "item")} you skipped" } else { note.clone() }, if !vol.problem.is_empty() { lk.bad } else if vol.state == "backed_up" && !copying { lk.good } else { lk.muted })
+                    let cv = a.companion
+                    if !vol.host.is_empty() && !cv.said.is_empty() && cv.said_uuid == vol.uuid { v.text("said", cv.said, if cv.said_ok { lk.good } else { lk.bad }) }
                 }
                 // A copied drive can be archived again to copy what was skipped.
                 let again = vol.state != "" && vol.state != "ingesting"
@@ -676,8 +685,11 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                 if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
                 if copying {
                     v.text("copying", "Archive in progress", lk.muted)
-                } else if a.picked != vol.path && vol.problem.is_empty() && (!again || left > 0) {
-                    ui.kit.button(mut v, "pick", if again { "Archive again…" } else { "Archive…" }, secondary(full), .Dark, Msg.Pick(vol.path.clone()))
+                } else {
+                    if vol.mounted { ui.kit.button(mut v, "unmount", "Unmount", secondary(!a.companion.doing.is_empty()), .Dark, Msg.CompanionUnmount(vol.uuid.clone(), vol.name.clone())) }
+                    if a.picked != vol.path && vol.problem.is_empty() && (!again || left > 0) {
+                        ui.kit.button(mut v, "pick", if again { "Archive again…" } else { "Archive…" }, secondary(full), .Dark, Msg.Pick(vol.path.clone()))
+                    }
                 }
             }
             if a.picked == vol.path {
@@ -722,7 +734,14 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                 }
             }
         }
+        if !a.show_unreadable && !unreadable.is_empty() { unreadable_toggle(a, mut v, unreadable.len()) }
     }
+}
+
+priv fn unreadable_toggle(a: App, mut v: ui.View<Msg>, n: u64) {
+    let what = if n == 1 { "1 unreadable drive" } else { "$n unreadable drives" }
+    let label = if a.show_unreadable { "Hide $what ⌄" } else { "View $what ›" }
+    ui.kit.button(mut v, "unreadable", label, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 8.0 }, .Dark, Msg.Unreadable)
 }
 
 /// The drive name the picked partition must have, because another partition on its disk was
@@ -792,8 +811,24 @@ priv fn draw_companion(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 ("Connecting to ${cv.host}…", lk.muted)
             }
             v.text("status", text, style)
-            if !cv.reached && !cv.public_key.is_empty() {
-                v.text("i1", "Run this once on ${cv.host}, in a terminal there. It installs Spoon's agent and the tools to read Linux file systems, and lets this Mac's own key, and no other, start the agent:", lk.body)
+            let by_hand = cv.outdated() && !cv.self_update && cv.doing.is_empty()
+            if !cv.doing.is_empty() {
+                v.text("doing", cv.doing, lk.muted)
+            } else if cv.outdated() {
+                let older = "spoon-agent ${cv.version} on ${cv.host} is older than this Spoon (${AGENT_VERSION})."
+                if a.copying_from(cv.host) {
+                    v.text("old", "$older Update it once the copy from ${cv.host} finishes.", lk.body)
+                } else if by_hand {
+                    v.text("old", "$older It is too old to update itself, so run the command below on ${cv.host} once more, in a terminal there. After that, Spoon updates it for you.", lk.body)
+                } else {
+                    v.text("old", "$older Spoon can download the new one from its GitHub release, check it against the release's checksum, and replace it. Your drives and the trusted key stay as they are.", lk.body)
+                    ui.kit.button(mut v, "update", "Update companion", primary(false), .Dark, Msg.CompanionUpdate)
+                }
+            }
+            // An unmount's result shows beside its drive (see `draw_drives`).
+            if !cv.said.is_empty() && cv.said_uuid.is_empty() { v.text("said", cv.said, if cv.said_ok { lk.good } else { lk.bad }) }
+            if (!cv.reached || by_hand) && !cv.public_key.is_empty() {
+                if !by_hand { v.text("i1", "Run this once on ${cv.host}, in a terminal there. It installs Spoon's agent and the tools to read Linux file systems, and lets this Mac's own key, and no other, start the agent:", lk.body) }
                 v.text("cmd", install_command(cv.public_key), lk.mono)
                 ui.kit.button(mut v, "copy", "Copy command", secondary(false), .Dark, Msg.CompanionCopy)
             }

@@ -3,10 +3,18 @@ namespace spoon
 /// `spoon-agent`: answers Spoon.app's requests about drives plugged into a Linux machine (see
 /// `wire.blood`). It only reads: drives are mounted read-only, with their device set read-only
 /// first, under `AGENT_ROOT`. `spoon.agent.main` runs it on stdin and stdout, which SSH carries.
-pub const AGENT_VERSION: str = "0.0.33"
+pub const AGENT_VERSION: str = "0.0.34"
 
 /// Where the agent mounts drives, one folder per file system UUID.
 pub const AGENT_ROOT: str = "/run/spoon"
+
+/// Where install-companion.sh puts the agent. sudo lets the `spoon` account run this path, and
+/// only this path, so an update replaces the file there and changes no other trust.
+pub const AGENT_BIN: str = "/usr/local/bin/spoon-agent"
+const RESCUE_BIN: str = "/usr/local/bin/spoon-rescue"
+/// Beside the agent, on the same file system, so putting an update in place is one rename.
+const UPDATE_DIR: str = "/usr/local/bin/.spoon-update"
+pub const RELEASES: str = "https://github.com/inxilpro/spoon/releases/download"
 
 /// Names on the drive that are not UTF-8, which Spoon sees under their Latin-1 reading: the
 /// path Spoon uses, and the path's bytes on the drive. Filled in as folders are listed.
@@ -124,6 +132,7 @@ priv fn answer_or_fail(req: Request, mut data: std.bytes.Bytes, mut names: Names
         unmount_drive(req.uuid)?
         return Reply { ok: true }
     }
+    if req.op == "update" { return Reply { ok: true, text: update_agent(req.version)? } }
     fail std.sys.io(std.sys.IoKind.Invalid, "unknown request ${req.op}")
 }
 
@@ -307,22 +316,24 @@ priv fn tool_io(e: ToolError) -> std.sys.IoError { std.sys.io(std.sys.IoKind.Oth
 priv fn mount_drive(uuid: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if !uuid_ok(uuid) { fail std.sys.io(std.sys.IoKind.Invalid, "not a file system UUID: $uuid") }
     let dir = "$AGENT_ROOT/$uuid"
+    if copying_pid(uuid) is .Some(_) { fail std.sys.io(std.sys.IoKind.Invalid, "another copy is already reading this drive") }
     for d in devices()? {
         if d.uuid != uuid { continue }
         if !d.problem.is_empty() { fail std.sys.io(std.sys.IoKind.Invalid, d.problem) }
         if d.root == dir {
             // Left from an earlier run; reused only if it is still read-only.
             let mounts = try { std.sys.Fs.read_text("/proc/self/mounts")? } catch { std.Malformed { .. } => "", _ => ? }
-            if mounted_read_only(mounts, dir) { return dir }
-            fail std.sys.io(std.sys.IoKind.Invalid, "${d.path} is mounted read-write at $dir; run `sudo umount $dir` and try again")
+            if !mounted_read_only(mounts, dir) { fail std.sys.io(std.sys.IoKind.Invalid, "${d.path} is mounted read-write at $dir; run `sudo umount $dir` and try again") }
+        } else {
+            std.sys.Fs.make_dir_all(dir)?
+            try { let _ = run_ok("blockdev", ["--setro", d.path.clone()])? } catch { e => fail tool_io(e) }
+            let (t, o) = mount_options(d.fstype)
+            try { let _ = run_ok("mount", ["-t", t, "-o", o, d.path.clone(), dir.clone()])? } catch { e => {
+                let _ = try std.sys.Fs.remove(dir)
+                fail tool_io(e)
+            } }
         }
-        std.sys.Fs.make_dir_all(dir)?
-        try { let _ = run_ok("blockdev", ["--setro", d.path.clone()])? } catch { e => fail tool_io(e) }
-        let (t, o) = mount_options(d.fstype)
-        try { let _ = run_ok("mount", ["-t", t, "-o", o, d.path.clone(), dir.clone()])? } catch { e => {
-            let _ = try std.sys.Fs.remove(dir)
-            fail tool_io(e)
-        } }
+        std.sys.Fs.write(copy_marker(uuid), std.bytes.of_str("${std.sys.Process.pid()}\n"))?
         return dir
     }
     fail std.sys.io(std.sys.IoKind.NotFound, "no drive with file system $uuid is plugged in")
@@ -330,10 +341,85 @@ priv fn mount_drive(uuid: str) -> str needs { std.sys.Fs, std.sys.Process } fail
 
 priv fn unmount_drive(uuid: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if !uuid_ok(uuid) { fail std.sys.io(std.sys.IoKind.Invalid, "not a file system UUID: $uuid") }
+    if copying_pid(uuid) is .Some(_) { fail std.sys.io(std.sys.IoKind.Invalid, "a copy is reading this drive; stop it in Spoon, or let it finish, first") }
     let dir = "$AGENT_ROOT/$uuid"
-    if !std.sys.Fs.exists(dir)? { return }
-    try { let _ = run_ok("umount", [dir.clone()])? } catch { e => fail tool_io(e) }
-    std.sys.Fs.remove(dir)?
+    if std.sys.Fs.exists(dir)? {
+        try { let _ = run_ok("umount", [dir.clone()])? } catch { e => fail tool_io(e) }
+        std.sys.Fs.remove(dir)?
+    }
+    let _ = try std.sys.Fs.remove(copy_marker(uuid))
+}
+
+/// Where the connection that mounted a drive for a copy writes its process ID, so other
+/// connections (the window's) refuse to unmount it, or to update the agent, while it reads.
+/// The copy reads one file at a time, so `umount` alone would not notice it between files.
+priv fn copy_marker(uuid: str) -> str { "$AGENT_ROOT/.copying-$uuid" }
+
+/// Another agent that is copying from the drive with `uuid`: its marker names a process that
+/// is still a running spoon-agent. A marker left by a copy that died counts for nothing.
+priv fn copying_pid(uuid: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let pid = ((try std.sys.Fs.read_text(copy_marker(uuid))).ok() ?? "").trim()
+    if pid.is_empty() || pid == "${std.sys.Process.pid()}" { return .None }
+    let comm = ((try std.sys.Fs.read_text("/proc/$pid/comm")).ok() ?? "").trim()
+    if comm == "spoon-agent" { .Some(pid) } else { .None }
+}
+
+/// Whether another connection is copying from any drive.
+priv fn copying_any() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(entries) = try std.sys.Fs.list(AGENT_ROOT) else { return false }
+    for e in entries {
+        if e.name.starts_with(".copying-") && copying_pid(e.name[9..].clone()) is .Some(_) { return true }
+    }
+    false
+}
+
+/// The first word of `sha256sum`-style text.
+priv fn first_word(text: str) -> str {
+    let t = text.trim()
+    let i = t.find(" ") ?? t.len()
+    t[..i].clone()
+}
+
+/// Replaces the agent and spoon-rescue with release `version`'s, downloaded from GitHub and
+/// checked against the release's checksums, then checked to run, before either is put in
+/// place. Each is put in place with one rename, so a failed update leaves the old agent
+/// working. Running connections keep the old agent until they reconnect. Only newer releases
+/// are installed: whoever holds Spoon's key can update the agent but not roll it back.
+priv fn update_agent(version: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if version_parts(version) is .None { fail std.sys.io(std.sys.IoKind.Invalid, "not a release version: $version") }
+    if version == AGENT_VERSION { return "spoon-agent $version is already installed" }
+    if !older_version(AGENT_VERSION, version) { fail std.sys.io(std.sys.IoKind.Invalid, "spoon-agent $AGENT_VERSION is newer than $version, and Spoon does not install an older agent") }
+    if copying_any() { fail std.sys.io(std.sys.IoKind.Invalid, "a copy is reading a drive on this machine; update after it finishes") }
+    let _ = try std.sys.Fs.remove_tree(UPDATE_DIR)
+    std.sys.Fs.create_dir_mode(UPDATE_DIR, 448)?
+    let done = try {
+        for (asset, name) in [("spoon-agent-linux-x86_64", "spoon-agent"), ("spoon-rescue", "spoon-rescue")] {
+            let url = "$RELEASES/v$version/$asset"
+            let file = "$UPDATE_DIR/$name"
+            for (from, to) in [(url.clone(), file.clone()), ("$url.sha256", "$file.sha256")] {
+                try { let _ = run_ok("curl", ["-fsSL", "--proto", "=https", "--max-time", "120", "-o", to.clone(), from.clone()])? } catch {
+                    e => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "could not download $asset from release v$version (${e.detail.trim()})"),
+                }
+            }
+            let want = first_word((try std.sys.Fs.read_text("$file.sha256")).ok() ?? "")
+            let got = try { first_word(run_ok("sha256sum", [file.clone()])?) } catch { e => fail tool_io(e) }
+            if want.len() != 64 || want != got { fail std.sys.io(std.sys.IoKind.Invalid, "$asset from release v$version does not match its checksum; nothing was replaced") }
+            try { let _ = run_ok("chmod", ["755", file.clone()])? } catch { e => fail tool_io(e) }
+        }
+        // An agent built for a newer CPU than this one dies here, not after it replaced this one.
+        let out = try { run_tool("$UPDATE_DIR/spoon-agent", ["--version"])? } catch { e => fail tool_io(e) }
+        let said = "${out.stderr.trim()}${out.stdout.trim()}"
+        if out.status != (std.sys.Exit.Code { code: 0 }) || said != "spoon-agent $version" {
+            fail std.sys.io(std.sys.IoKind.Invalid, "the downloaded spoon-agent does not run here (${out.status}: $said); nothing was replaced")
+        }
+        std.sys.Fs.rename("$UPDATE_DIR/spoon-rescue", RESCUE_BIN)?
+        std.sys.Fs.rename("$UPDATE_DIR/spoon-agent", AGENT_BIN)?
+    }
+    let _ = try std.sys.Fs.remove_tree(UPDATE_DIR)
+    match move done {
+        .Ok(_) => "spoon-agent $version is installed",
+        .Err(e) => fail e,
+    }
 }
 
 /// Linux's `llistxattr`, `lgetxattr` and `statx`. A `[u8]` argument passes as a pointer and a
@@ -530,6 +616,29 @@ test "a cloned drive and its original are both held back while both are plugged 
     assert ds[1].problem.is_empty()
     assert !ds[2].problem.is_empty()
     assert ds[3].problem == "the companion cannot tell what file system this is"
+}
+
+test "a drive a copy is reading is not unmounted, and the agent is not updated under it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, FileMeta.None } {
+        std.sys.Fs.make_dir_all("/proc/77")?
+        std.sys.Fs.write("/proc/77/comm", b"spoon-agent\n")?
+        std.sys.Fs.make_dir_all("/run/spoon")?
+        std.sys.Fs.write("/run/spoon/.copying-5a1e", b"77\n")?
+        let data = std.bytes.Bytes.new()
+        let names = Names {}
+        let busy = agent_answer(Request { op: "unmount", uuid: "5a1e" }, mut data, mut names)
+        assert busy.error == "Invalid"
+        assert busy.message.contains("a copy is reading this drive")
+        assert agent_answer(Request { op: "update", version: "99.0.0" }, mut data, mut names).message.contains("a copy is reading")
+        // The copy died, and its process ID now belongs to something else.
+        std.sys.Fs.write("/proc/77/comm", b"bash\n")?
+        assert agent_answer(Request { op: "unmount", uuid: "5a1e" }, mut data, mut names).ok
+        assert !std.sys.Fs.exists("/run/spoon/.copying-5a1e")?
+        // Update refuses before it downloads anything.
+        assert agent_answer(Request { op: "update", version: "0.0.1" }, mut data, mut names).message.contains("does not install an older agent")
+        assert agent_answer(Request { op: "update", version: "1.2.3;reboot" }, mut data, mut names).message.contains("not a release version")
+        assert agent_answer(Request { op: "update", version: AGENT_VERSION }, mut data, mut names).text.contains("already installed")
+    }
 }
 
 test "the agent lists, stats and reads a drive, hashing what it read" {

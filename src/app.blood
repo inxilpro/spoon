@@ -144,6 +144,8 @@ pub struct App {
     /// The Linux companion, as its poller last saw it, and the host being typed to set one up.
     pub companion: CompanionView = CompanionView {}
     pub companion_input: str = ""
+    /// The drive list shows the drives Spoon cannot archive.
+    pub show_unreadable: bool = false
     /// The phone page (see `Web`): on or off, its address or why it has none, and the QR
     /// code of that address (`web_qr_n` modules a side) once made.
     pub web_on: bool = false
@@ -178,6 +180,8 @@ pub struct Volume {
     pub host: str = "",
     pub detail: str = "",
     pub problem: str = "",
+    /// A drive on the companion that its agent has mounted, read-only, and can unmount.
+    pub mounted: bool = false,
 }
 
 pub enum Msg {
@@ -236,6 +240,12 @@ pub enum Msg {
     CompanionCopy,
     CompanionTrust,
     CompanionForget,
+    /// Update the companion's agent to this Spoon's version, or unmount one of its drives
+    /// (by file system UUID and name), so it can be unplugged.
+    CompanionUpdate,
+    CompanionUnmount(str, str),
+    /// Show or hide the drives Spoon cannot archive, below the others.
+    Unreadable,
     /// A folder of the open drive by its prefix, such as `Photos/2019/`.
     Goto(str),
     /// Back to the folder `n` levels deep (0: the drive's root; -1: the list of drives).
@@ -430,6 +440,15 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             for f in [c.host_file(), c.known_hosts(), c.public_key()] { let _ = try std.sys.Fs.remove(f) }
             a.companion = CompanionView {}
         },
+        // The window offers neither while a copy reads from the companion; the agent refuses too.
+        .CompanionUpdate => {
+            if !a.copying_from(a.companion.host) { ask_companion(copies[0], CompanionAsk.Update) }
+        },
+        .CompanionUnmount(uuid, name) => {
+            let path = "${a.companion.host}:$AGENT_ROOT/$uuid"
+            if !a.copies.any(|c| !c.running.is_empty() && c.source == path) { ask_companion(copies[0], CompanionAsk.Unmount { uuid, name }) }
+        },
+        .Unreadable => a.show_unreadable = !a.show_unreadable,
         .Choose => a.choose = !a.choose,
         .Label(l) => {
             a.label = l
@@ -852,6 +871,16 @@ priv fn App.start_burn(mut a: App, burner: std.sync.Shared<std.sync.Mutex<Board>
 
 /// Whether any copy slot has a job.
 pub fn App.busy(a: App) -> bool { a.copies.any(|c| !c.running.is_empty()) }
+
+/// Whether a slot is copying a drive on companion `host`.
+pub fn App.copying_from(a: App, host: str) -> bool {
+    !host.is_empty() && a.copies.any(|c| !c.running.is_empty() && c.source.starts_with("$host:/"))
+}
+
+/// Hands the companion's poller, which owns the connection, something the person asked for.
+priv fn ask_companion(board: std.sync.Shared<std.sync.Mutex<Board>>, move k: CompanionAsk) {
+    std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.companion_ask = .Some(k.clone()) })
+}
 
 /// Whether any slot is copying a drive (not running another job).
 pub fn App.copying(a: App) -> bool { a.copies.any(|c| c.running.starts_with("Copying")) }

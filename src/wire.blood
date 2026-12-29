@@ -13,14 +13,42 @@ pub const MAX_READ: u64 = 16_777_216
 
 @derive(std.Json, Eq, Show)
 pub struct Request {
-    /// hello, exists, list, stat, read_link, read, meta, volume, items, devices, mount, unmount
+    /// hello, exists, list, stat, read_link, read, meta, volume, items, devices, mount, unmount,
+    /// update. An agent answers an op it does not know with an `Invalid` error ("unknown
+    /// request"), and ignores fields it does not know.
     pub op: str,
     pub path: str = "",
     pub at: u64 = 0,
     pub len: u64 = 0,
     /// The file system UUID for mount and unmount.
     pub uuid: str = "",
+    /// For update: the release to install, such as 0.0.34.
+    pub version: str = "",
 }
+
+/// The numbers of a release version such as 0.0.34, or `.None` for anything else.
+pub fn version_parts(v: str) -> Option<Vec<u64>> {
+    let parts = v.split(".")
+    if parts.len() != 3 { return .None }
+    let out: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 6 { return .None }
+        for i in 0..p.len() { if p.byte(i) < 48 || p.byte(i) > 57 { return .None } }
+        out.push(std.num.parse_u64(p) ?? 0)
+    }
+    .Some(out)
+}
+
+/// Whether release `a` comes before release `b`; false when either is not a release version.
+pub fn older_version(a: str, b: str) -> bool {
+    let .Some(x) = version_parts(a) else { return false }
+    let .Some(y) = version_parts(b) else { return false }
+    for i in 0..3 { if x[i] != y[i] { return x[i] < y[i] } }
+    false
+}
+
+/// An agent before 0.0.34 answers update with this.
+pub fn unknown_request(e: std.sys.IoError) -> bool { e.kind == std.sys.IoKind.Invalid && e.path.starts_with("unknown request") }
 
 /// `std.sys.Stat`, as it crosses the wire.
 @derive(std.Json, Eq, Show)
@@ -191,6 +219,17 @@ test "an error crosses the wire with its kind and code" {
     let back = reply_error(std.json.decode<Reply>(std.json.encode(wire_error(eio.clone())))?)
     assert back == eio
     assert reply_error(wire_error(std.sys.io(std.sys.IoKind.Denied, "x"))).kind == std.sys.IoKind.Denied
+}
+
+test "release versions compare by their numbers, not as text" {
+    assert older_version("0.0.9", "0.0.34")
+    assert !older_version("0.0.34", "0.0.9")
+    assert older_version("0.0.99", "0.1.0")
+    assert !older_version("0.0.34", "0.0.34")
+    assert !older_version("0.0.33", "0.0.34-rc1")
+    assert !older_version("0.0.33", "../../x.0.1")
+    assert version_parts("1.2.3") == .Some([1, 2, 3])
+    assert version_parts("1.2") is .None
 }
 
 test "an oversized frame is refused before it is read" {

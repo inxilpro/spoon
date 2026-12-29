@@ -10,12 +10,15 @@
 # It makes a `spoon` user that can log in over SSH only with that key, only to run
 # `sudo spoon-agent --stdio`: no shell, no port forwarding. The agent only reads; it mounts
 # drives read-only under /run/spoon. Running it again replaces the key and the agent.
+# From 0.0.34 on, Spoon.app updates the agent itself (the agent's update request downloads
+# the newer release's spoon-agent and spoon-rescue, checks their checksums and renames them
+# into place), so run this again only for an older agent, a new key, or new tools.
 #
 #   --agent FILE   install this spoon-agent instead of downloading one
 #   --no-packages  skip apt-get
 set -eu
 
-VERSION="0.0.33"
+VERSION="0.0.34"
 REPO="https://github.com/inxilpro/spoon/releases/download/v$VERSION"
 PACKAGES="mdadm lvm2 xfsprogs btrfs-progs jfsutils reiserfsprogs ntfs-3g exfatprogs cryptsetup ldmtool smartmontools gddrescue python3"
 

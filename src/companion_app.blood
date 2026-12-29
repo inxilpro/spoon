@@ -22,6 +22,29 @@ pub struct CompanionView {
     /// A connection worked at least once, so the companion is set up.
     pub reached: bool = false,
     pub devices: Vec<Device> = [],
+    /// What the poller is doing that the person asked for (`CompanionAsk`), or empty.
+    pub doing: str = "",
+    /// How the last thing the person asked for went, and whether it worked.
+    pub said: str = "",
+    pub said_ok: bool = false,
+    /// The drive the last unmount was for, so its note goes once the drive is unplugged.
+    pub said_uuid: str = "",
+    /// False once the agent said it cannot update itself (before 0.0.34).
+    pub self_update: bool = true,
+}
+
+/// What the person asked the companion's poller to do, on its connection.
+@derive(Eq, Show)
+pub enum CompanionAsk {
+    /// Install this Spoon's version of spoon-agent there (the agent's update request).
+    Update,
+    /// Unmount the drive with this file system UUID, called `name` in the window.
+    Unmount { uuid: str, name: str },
+}
+
+/// Whether the companion's agent is an older release than this Spoon, so it can be updated.
+pub fn CompanionView.outdated(v: CompanionView) -> bool {
+    v.status == "connected" && older_version(v.version, AGENT_VERSION)
 }
 
 /// The SHA256 fingerprint in `ssh-keygen -l` output.
@@ -38,10 +61,14 @@ priv fn quitting(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
     std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit })
 }
 
-/// Waits about `ms` milliseconds, or less when the window closes.
+priv fn asked(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
+    std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.companion_ask.is_some() })
+}
+
+/// Waits about `ms` milliseconds, or less when the window closes or the person asks for something.
 priv fn nap(board: std.sync.Shared<std.sync.Mutex<Board>>, ms: u64) needs { std.sys.Clock } {
     let waited: u64 = 0
-    while waited < ms && !quitting(board) {
+    while waited < ms && !quitting(board) && !asked(board) {
         std.sys.Clock.sleep(std.time.millis(250))
         waited += 250
     }
@@ -131,9 +158,21 @@ pub fn companion_poller(board: std.sync.Shared<std.sync.Mutex<Board>>, c: Compan
             .Some(sc) => {
                 let live = sc
                 let data = std.bytes.Bytes.new()
+                let ask = std.sync.Shared.with_mutex<Board, Option<CompanionAsk>>(board, |mut b: Board| -> Option<CompanionAsk> { std.mem.replace(mut b.companion_ask, .None) })
+                // After an update, the next connection starts the new agent.
+                let fresh = match ask { .Some(k) => companion_do(mut live, k, mut view, board), .None => false }
+                if fresh {
+                    ssh_close(move live)
+                    set_view(board, view)
+                    continue
+                }
                 match try ssh_call(mut live, Request { op: "devices" }, mut data) {
                     .Ok(r) => {
                         view.devices = r.devices.clone()
+                        if !view.said_uuid.is_empty() && !view.devices.any(|d| d.uuid == view.said_uuid) {
+                            view.said = ""
+                            view.said_uuid = ""
+                        }
                         drop_conn(std.mem.replace(mut conn, .Some(live)))
                     },
                     .Err(e) => {
@@ -152,6 +191,54 @@ pub fn companion_poller(board: std.sync.Shared<std.sync.Mutex<Board>>, c: Compan
     drop_conn(move conn)
 }
 
+priv fn why(e: std.sys.IoError) -> str { if e.path.is_empty() { e.kind.message() } else { e.path.clone() } }
+
+/// Does what the person asked on the poller's connection and says how it went in `view`.
+/// Returns whether the agent was updated, so the connection has to start again.
+priv fn companion_do(mut live: SshConn, k: CompanionAsk, mut view: CompanionView, board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { std.sys.Process } {
+    let data = std.bytes.Bytes.new()
+    view.said = ""
+    view.said_uuid = ""
+    match k {
+        .Update => {
+            view.doing = "Updating spoon-agent on ${view.host} to $AGENT_VERSION…"
+            set_view(board, view)
+            let r = try ssh_call(mut live, Request { op: "update", version: AGENT_VERSION }, mut data)
+            view.doing = ""
+            match r {
+                .Ok(reply) => {
+                    view.said = "${view.host}: ${reply.text}."
+                    view.said_ok = true
+                    true
+                },
+                .Err(e) => {
+                    view.said_ok = false
+                    if unknown_request(e) { view.self_update = false } else { view.said = "Could not update spoon-agent on ${view.host}: ${why(e)}" }
+                    false
+                },
+            }
+        },
+        .Unmount { uuid, name } => {
+            view.doing = "Unmounting $name on ${view.host}…"
+            set_view(board, view)
+            let r = try ssh_call(mut live, Request { op: "unmount", uuid: uuid.clone() }, mut data)
+            view.doing = ""
+            view.said_uuid = uuid.clone()
+            match r {
+                .Ok(_) => {
+                    view.said = "$name is unmounted. You can unplug it from ${view.host}."
+                    view.said_ok = true
+                },
+                .Err(e) => {
+                    view.said = "Could not unmount $name: ${why(e)}"
+                    view.said_ok = false
+                },
+            }
+            false
+        },
+    }
+}
+
 /// The companion's drives as rows of the drive list, matched to the catalog like local ones.
 pub fn companion_volumes(view: CompanionView, drives: [DriveRow]) -> Vec<Volume> {
     let out: Vec<Volume> = []
@@ -167,8 +254,9 @@ pub fn companion_volumes(view: CompanionView, drives: [DriveRow]) -> Vec<Volume>
         }
         let name = if d.name.is_empty() { d.path.clone() } else { d.name.clone() }
         let kind = if d.fstype.is_empty() { "unknown format" } else { d.fstype.clone() }
-        let detail = if d.size == 0 { "empty · on ${view.host}" } else { "$kind · ${fmt_bytes(d.size)} · on ${view.host}" }
-        out.push(Volume { name, path, label, state, device: d.path.clone(), uuid: d.uuid.clone(), disk: d.disk.clone(), host: view.host.clone(), detail, problem: d.problem.clone() })
+        let mounted = !d.root.is_empty()
+        let detail = if d.size == 0 { "empty · on ${view.host}" } else { "$kind · ${fmt_bytes(d.size)} · on ${view.host}${if mounted { " · mounted read-only" } else { "" }}" }
+        out.push(Volume { name, path, label, state, device: d.path.clone(), uuid: d.uuid.clone(), disk: d.disk.clone(), host: view.host.clone(), detail, problem: d.problem.clone(), mounted })
     }
     out
 }
@@ -186,7 +274,7 @@ priv fn unmount_note(host: str, root: str, uuid: str) -> str needs { Link } {
         .Ok(_) => "",
         .Err(e) => {
             let why = if e.path.is_empty() { e.kind.message() } else { e.path.clone() }
-            " $host could not unmount the drive ($why), so it is still mounted, read-only, at $root. Run `sudo umount $root` there before you unplug it."
+            " $host could not unmount the drive ($why), so it is still mounted, read-only, at $root. Press Unmount beside it in Mounted drives before you unplug it."
         },
     }
 }
@@ -237,6 +325,16 @@ test "a companion's drives join the drive list, and its known drive keeps its la
     assert slot[0].detail == "empty · on mini.local"
     assert !vs[1].problem.is_empty()
     assert vs[1].label.is_empty()
-    assert companion_volumes(CompanionView {}, [known]).is_empty()
+    assert companion_volumes(CompanionView {}, [known.clone()]).is_empty()
+    // A drive the agent left mounted can be unmounted from the window; others cannot.
+    let left = companion_volumes(CompanionView { host: "mini.local", devices: [Device { path: "/dev/sdd1", name: "old", fstype: "xfs", uuid: "77ab", size: 1_000_000_000, root: "/run/spoon/77ab" }] }, [])
+    assert left[0].mounted
+    assert left[0].detail == "xfs · 1.0 GB · on mini.local · mounted read-only"
+    assert !vs[0].mounted
+    // Only an older agent is offered an update; a newer one, or one not connected, is not.
+    assert CompanionView { status: "connected", version: "0.0.9" }.outdated()
+    assert !CompanionView { status: "connected", version: AGENT_VERSION }.outdated()
+    assert !CompanionView { status: "connected", version: "99.0.0" }.outdated()
+    assert !CompanionView { status: "failed", version: "0.0.9" }.outdated()
     assert fingerprint_of("256 SHA256:ukPdgGb07UEc [127.0.0.1]:2222 (ED25519)\n") == "SHA256:ukPdgGb07UEc"
 }

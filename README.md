@@ -53,6 +53,15 @@ drag Spoon to Applications. It is signed and notarized.
   the location you choose. Insert the requested discs as prompted.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
   builds and checks real disc images but never writes a disc. Try a whole drive there first.
+- **Linux companion**, on Archive, reads drives the Mac cannot (ext4, XFS, Btrfs, RAID and
+  more) from a Linux computer on your network, over SSH, without writing to them. Spoon shows
+  the install command to run there once with sudo. When the companion's spoon-agent is older
+  than Spoon, Update companion downloads the matching release, checks it against the
+  release's checksum and replaces it, keeping the trusted host key and Spoon's access as they
+  are. Agents before 0.0.34 cannot update themselves, so run the install command once more on
+  those. A drive Spoon left mounted there, such as after a dropped connection, has an Unmount
+  button; neither works while a copy reads from the companion. Drives Spoon cannot archive
+  wait behind View unreadable drives at the bottom of the list.
 - **Phone progress page**, at the bottom of Archive, lets a phone on the same home network
   follow along: each job's step, percent and time left, the file or disc it is on, whether
   Spoon is waiting for you (a blank disc, what to skip), stalls and errors, recent drives and

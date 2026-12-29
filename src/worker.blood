@@ -40,6 +40,8 @@ pub struct Board {
     pub fill_fraction: f64 = -1.0
     /// The companion and its drives, from `companion_poller`.
     pub companion: CompanionView = CompanionView {}
+    /// What the window asked the companion's poller to do, until the poller takes it.
+    pub companion_ask: Option<CompanionAsk> = .None
 }
 
 @derive(Copy, Eq, Show)
