@@ -55,7 +55,10 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `web.blood`: the read-only phone progress page. The window writes a `PhoneView` (`phone_view`)
   each poll; `web_server` serves it on the Mac's private LAN addresses only, at a secret path,
   linked by the Mac's Bonjour name (`local_host`) so a bookmark survives a new address,
-  and `web_measure` sizes staging and images. Off until turned on in the window.
+  and `web_measure` sizes staging and images. Off until turned on in Settings.
+- `kit/` (`namespace spoon.kit`): the window's component library: colours, text styles,
+  buttons, toolbars, switches, sidebar items and jobs, banners, sections, tables, and the
+  Settings window's tabs and rows. It knows nothing of `App` or `Msg`; change the look here.
 - `app.blood`, `app_view.blood`, `browse.blood`: the window's state and updates, its drawing,
   and the catalog queries for browsing. The window's timed catalog refresh runs on a reader thread
   (`catalog_reader`, asked through `Refresh`), so a big catalog never stalls the window. `gui/main.blood` (`spoon.gui.main`) starts both threads.

@@ -1,0 +1,397 @@
+namespace spoon.kit
+
+// ---- Buttons ------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// The one action a card is for: blue.
+    Primary
+    /// Every other action: a gray pill.
+    Secondary
+    /// An action that cannot be undone: red text on a red tint.
+    Danger
+    /// A link-like action without a fill.
+    Plain
+}
+
+@derive(Copy)
+pub struct Button {
+    pub kind: Kind = .Secondary
+    pub small: bool = false
+    pub disabled: bool = false
+}
+
+/// A push button. A disabled one stays in place, dimmed, and sends nothing.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, b: Button, move msg: Msg) {
+    let (bg, fg) = match b.kind {
+        .Primary => (rgb(BLUE), rgb(0xFFFFFF)),
+        .Secondary => (rgb(CONTROL), rgb(TEXT)),
+        .Danger => (ui.Color.over_srgb(rgb(CARD), rgb(RED), 0.18), rgb(RED)),
+        .Plain => (ui.Color.clear(), rgb(BLUE)),
+    }
+    let font = ui.Font.aligned(if b.small { 13.0 } else { 14.0 }, ui.FACE_MEDIUM, .Center)
+    let pad = if b.small { ui.Insets.xy(10.0, 3.0) } else { ui.Insets.xy(14.0, 5.0) }
+    let h: f32 = if b.small { 26.0 } else { 30.0 }
+    if b.disabled {
+        let _ = move msg
+        let st = v.style(ui.Style { bg: .Some(bg), radius: 7.0, pad, opacity: 0.4 })
+        let text = v.style(ui.Style { font, color: .Some(fg) })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, style: st }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text_box("label", label, .Hug, .Hug, text)
+        }
+        return
+    }
+    let lift = if b.kind == Kind.Primary { 0.12 } else { 0.08 }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.over_srgb(if b.kind == Kind.Plain { rgb(CARD) } else { bg }, rgb(0xFFFFFF), lift))
+        pressed_bg: .Some(ui.Color.over_srgb(if b.kind == Kind.Plain { rgb(CARD) } else { bg }, rgb(0xFFFFFF), lift * 1.8))
+        color: .Some(fg)
+        radius: 7.0
+        pad
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+}
+
+/// The capsule of related actions at the right of a page header, like a Mac toolbar group.
+/// Each item says whether it is the first, which draws no divider before it.
+pub fn toolbar<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2C2C2F)), border_w: 1.0, border: .Some(rgb(0x3A3A3D)), pad: ui.Insets.xy(4.0, 3.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, gap: 0.0, style: st }) { mut v => body(mut v) }
+}
+
+pub fn toolbar_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, first: bool, disabled: bool, move msg: Msg) {
+    if !first {
+        let line = v.style(ui.Style { bg: .Some(rgb(0x48484C)) })
+        v.rect("$key-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: line })
+    }
+    let font = ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 4.0) })
+        let text = v.style(ui.Style { font, color: .Some(rgb(TERTIARY)) })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: st }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text_box("label", label, .Hug, .Hug, text)
+        }
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style { font, color: .Some(rgb(TEXT)), bg: .Some(rgb(0x2C2C2F)), corners: .Capsule, pad: ui.Insets.xy(12.0, 4.0), hover_bg: .Some(rgb(0x3A3A3E)), pressed_bg: .Some(rgb(0x444448)), focus_for: id })
+    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, st, move msg)
+}
+
+/// The round back button beside a page title.
+pub fn back_button<Msg>(mut v: ui.View<Msg>, key: str, move msg: Msg) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2C2C2F)), border_w: 1.0, border: .Some(rgb(0x3A3A3D)), hover_bg: .Some(rgb(0x38383C)), pressed_bg: .Some(rgb(0x424246)) })
+    v.row(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, "Back")
+        v.system_symbol("icon", "chevron.left", 16.0, 14.0, 2u8, .Color { color: rgb(TEXT) })
+    }
+}
+
+/// An on/off switch, blue when on. `label` is what it turns on; the row beside it shows it.
+pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, disabled: bool, move msg: Msg) {
+    let w: f32 = 40.0
+    let h: f32 = 24.0
+    let knob: f32 = 20.0
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { rgb(BLUE) } else { rgb(0x48484C) }), opacity: if disabled { 0.45 } else { 1.0 }, animate: true })
+        if disabled {
+            let _ = move msg
+            v.rect("track", ui.Box { w: .Fill, h: .Fill, style: track })
+            v.describe(ui.DISABLED, "")
+        } else {
+            // The row beside the switch names it; a label here would draw inside the track.
+            let _ = label
+            v.button_box("track", "", .Fill, .Fill, track, move msg)
+            v.describe_switch(on)
+        }
+        let left = if on { w - knob - 2.0 } else { 2.0 }
+        let rail = v.style(ui.Style { pad: ui.Insets { left, top: 2.0, right: w - knob - left, bottom: 2.0 }, animate: true })
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, style: rail }) { mut v =>
+            v.decorative()
+            let thumb = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0xF2F2F5)), opacity: if disabled { 0.6 } else { 1.0 }, shadow_blur: 2.0, shadow_dy: 0.5, shadow_alpha: 0.3 })
+            v.rect("thumb", ui.Box { w: .Fixed { pt: knob }, h: .Fixed { pt: knob }, style: thumb })
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Check { Unchecked, Checked, Indeterminate }
+
+/// A checkbox, blue when checked, with its label (if any) beside it; the whole row clicks.
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: Check, move msg: Msg) {
+    let on = state != Check.Unchecked
+    let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb(TEXT)) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if state == Check.Checked { ui.CHECKED } else { 0u8 }, label)
+        let box = v.style(ui.Style { radius: 4.0, bg: .Some(if on { rgb(BLUE) } else { rgb(0x1A1A1C) }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(rgb(0x5A5A5F)) })
+        v.row("box", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: box }) { mut v =>
+            if state == Check.Checked { v.system_symbol("mark", "checkmark", 12.0, 10.0, 3u8, .Color { color: rgb(0xFFFFFF) }) }
+            if state == Check.Indeterminate { v.system_symbol("mark", "minus", 12.0, 10.0, 3u8, .Color { color: rgb(0xFFFFFF) }) }
+        }
+        if !label.is_empty() { v.text("label", label, text) }
+    }
+}
+
+// ---- Sidebar ------------------------------------------------------------------------------
+
+/// A page in the sidebar: its SF Symbol and name, highlighted while it is open.
+pub fn nav_item<Msg>(mut v: ui.View<Msg>, key: str, symbol: str, label: str, selected: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 8.0
+        bg: if selected { .Some(rgb(0x3C3C40)) } else { .None }
+        hover_bg: if selected { .None } else { .Some(rgb(0x323236)) }
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let text = v.style(ui.Style { font: ui.Font.sized(14.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(rgb(TEXT)) })
+    v.row(key, ui.Box { h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        v.system_symbol("icon", symbol, 20.0, 15.0, 1u8, .Color { color: if selected { rgb(BLUE) } else { rgb(SECONDARY) } })
+        v.text("label", label, text)
+    }
+}
+
+/// A job in the sidebar: what it is and how far along (or a word such as Waiting), a bar
+/// (below 0: an empty track), and two short details under it.
+pub fn job<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, title: str, value: str, fraction: f32, left: str, right: str, tone: Tone) {
+    let accent = if tone == Tone.Warn { rgb(AMBER) } else { rgb(BLUE) }
+    let head = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(if tone == Tone.Warn { rgb(AMBER) } else { rgb(TEXT) }) })
+    v.col(key, ui.Box { gap: 6.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text("title", title, head)
+            v.space()
+            v.text("value", value, head)
+        }
+        bar(mut v, "bar", fraction, accent, 5.0)
+        v.row("detail", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("left", left, k.small)
+            v.space()
+            v.text("right", right, if tone == Tone.Warn { k.warn } else if tone == Tone.Bad { k.bad } else { k.small })
+        }
+    }
+}
+
+// ---- Progress and stats -------------------------------------------------------------------
+
+/// A rounded progress bar `h` points high; below 0 draws only the track.
+pub fn bar<Msg>(mut v: ui.View<Msg>, key: str, fraction: f32, color: ui.Color, h: f32) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x3E3E42)), clip_children: true })
+    let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(color), opacity: if fraction > 0.0 { 1.0 } else { 0.0 } })
+    let f = if fraction < 0.0 { 0.0 } else if fraction > 1.0 { 1.0 } else { fraction }
+    // Fill and its remainder share the width as grid fractions, so the bar needs no width.
+    let cols: [ui.GridTrack; 2] = if f <= 0.0 { [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }] } else if f >= 1.0 { [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }] } else { [.Fr { n: f }, .Fr { n: 1.0 - f }] }
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: track }, cols) { mut v =>
+        v.decorative()
+        v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: fill })
+        v.spacer("rest", .Fill, .Fixed { pt: h })
+    }
+}
+
+/// A number with what it counts under it, as in a hero card.
+pub fn stat<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, value: str, caption: str) {
+    v.col(key, ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+        v.text("value", value, k.stat)
+        v.text("caption", caption, k.muted)
+    }
+}
+
+/// A status: its tone's symbol, then the text in the tone's color (secondary for plain).
+pub fn status<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, text: str, tone: Tone) {
+    v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+        let symbol = tone.symbol()
+        if !symbol.is_empty() { v.system_symbol("icon", symbol, 16.0, 14.0, 1u8, .Color { color: tone.color() }) }
+        let st = match tone { .Good => k.body, .Warn => k.warn, .Bad => k.bad, .Info => k.link, .Plain => k.muted }
+        v.text("text", text, st)
+    }
+}
+
+/// A disc as a picture: a platter, its hub, and a ring that fills with `fraction` (none below
+/// 0), in `color`.
+pub fn disc_art<Msg>(mut v: ui.View<Msg>, key: str, size: f32, fraction: f32, color: ui.Color) {
+    let platter = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x38383C)), border_w: 1.0, border: .Some(rgb(0x45454A)) })
+    let hub = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2A2A2D)), border_w: 6.0, border: .Some(rgb(0x4A4A4E)) })
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        v.rect("platter", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: platter })
+        v.row("hub-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.rect("hub", ui.Box { w: .Fixed { pt: size * 0.36 }, h: .Fixed { pt: size * 0.36 }, style: hub })
+        }
+        if fraction >= 0.0 {
+            let f = if fraction > 1.0 { 1.0 } else { fraction }
+            v.canvas("ring", ui.Size { w: size, h: size }) { mut c, _ =>
+                let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+                let r = size * 0.25
+                let track = ui.canvas.StrokeStyle { width: 9.0, ink: rgb(0x4A4A4E) }
+                c.arc(center, r, 0.0, 6.2831853, track)
+                let lit = ui.canvas.StrokeStyle { width: 9.0, ink: color, caps: ui.CAP_ROUND }
+                // From twelve o'clock, clockwise.
+                if f > 0.0 { c.ring(center, r, -1.5707963, 4.7123890, f, lit) }
+            }
+        }
+    }
+}
+
+// ---- Pages --------------------------------------------------------------------------------
+
+/// A page's header: its title (and a line under it), then `trailing` at the right.
+pub fn page_header<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, title: str, subtitle: str, trailing: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.col("titles", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+            v.text("title", title, k.page)
+            if !subtitle.is_empty() { v.text("subtitle", subtitle, k.small) }
+        }
+        v.space()
+        trailing(mut v)
+    }
+}
+
+/// A titled group of content: the title sits above `body`, outside its card.
+pub fn section<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        if !title.is_empty() {
+            v.row("title", ui.Box { pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("t", title, k.section) }
+        }
+        body(mut v)
+    }
+}
+
+/// A padded card, plain, asking (blue edge) or warning (amber).
+pub fn panel<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, tone: Tone, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 12.0, style: k.panel_for(tone) }) { mut v => body(mut v) }
+}
+
+/// A one-line notice: its tone's symbol (or a spinner while `busy`), the text, then
+/// `trailing` at the right, such as a Dismiss button.
+pub fn banner<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, tone: Tone, busy: bool, text: str, trailing: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(CARD_EDGE)), pad: ui.Insets.xy(14.0, 8.0) })
+    v.row(key, ui.Box { gap: 10.0, align: .Center, h: .Hug, min_h: 40.0, style: st }) { mut v =>
+        if busy {
+            ui.kit.spinner(mut v, "spin", 15.0, rgb(BLUE))
+        } else if !tone.symbol().is_empty() {
+            v.system_symbol("icon", tone.symbol(), 18.0, 15.0, 1u8, .Color { color: tone.color() })
+        }
+        v.text("text", text, if tone == Tone.Bad { k.bad } else { k.body })
+        v.space()
+        trailing(mut v)
+    }
+}
+
+/// The amber notice that practice mode is on, with `trailing` at its right.
+pub fn practice_banner<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, title: str, text: str, trailing: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center, style: k.practice }) { mut v =>
+        v.system_symbol("icon", "circle.dashed", 24.0, 20.0, 1u8, .Color { color: rgb(AMBER) })
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            let head = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(AMBER)) })
+            v.text("title", title, head)
+            v.text("body", text, k.body)
+        }
+        trailing(mut v)
+    }
+}
+
+// ---- Tables -------------------------------------------------------------------------------
+
+/// A table column: its title, its width, and whether its cells align right (numbers).
+pub struct Col {
+    pub title: str
+    pub w: ui.Sizing = .Fill
+    pub end: bool = false
+}
+
+/// A grouped table: a card with the column titles at the top (none when `cols` is empty)
+/// and `body`'s rows under them.
+pub fn table<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, cols: [Col], body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 0.0, style: k.card, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        if !cols.is_empty() {
+            v.row("head", ui.Box { gap: 16.0, align: .Center, style: k.row }) { mut v =>
+                for i in 0..cols.len() {
+                    v.col_ix(i, ui.Box { w: cols[i].w, align: if cols[i].end { .End } else { .Start } }) { mut v => v.text("t", cols[i].title, k.column) }
+                }
+            }
+        }
+        body(mut v)
+    }
+}
+
+/// One row of a table, under a line unless it is the first and the table has no titles.
+/// `hover` lights it under the pointer, for a row the caller makes clickable with `on_click`
+/// right after it.
+pub fn row<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, line: bool, hover: bool, body: |mut ui.View<Msg>| -> ()) {
+    if line { v.rect("$key-line", ui.Box { h: .Fixed { pt: 1.0 }, style: k.line, pad: ui.Insets.xy(8.0, 0.0) }) }
+    v.row(key, ui.Box { gap: 16.0, align: .Center, h: .Hug, min_h: 44.0, style: if hover { k.hover_row } else { k.row } }) { mut v => body(mut v) }
+}
+
+/// A compact row for long lists of one-line items, such as a folder's files.
+pub fn list_row<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, line: bool, hover: bool, body: |mut ui.View<Msg>| -> ()) {
+    if line { v.rect("$key-line", ui.Box { h: .Fixed { pt: 1.0 }, style: k.line }) }
+    v.row(key, ui.Box { gap: 16.0, align: .Center, h: .Hug, min_h: 34.0, style: if hover { k.hover_list } else { k.list } }) { mut v => body(mut v) }
+}
+
+/// A cell of `col`'s width and alignment.
+pub fn cell<Msg>(mut v: ui.View<Msg>, key: str, col: Col, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: col.w, gap: 2.0, align: if col.end { .End } else { .Start } }) { mut v => body(mut v) }
+}
+
+/// A cell with one line of text.
+pub fn cell_text<Msg>(mut v: ui.View<Msg>, key: str, col: Col, text: str, style: ui.StyleId) {
+    v.col(key, ui.Box { w: col.w, align: if col.end { .End } else { .Start } }) { mut v => v.text("t", text, style) }
+}
+
+/// A cell with a line and a smaller line under it (skipped when empty).
+pub fn cell_two<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, col: Col, text: str, under: str, style: ui.StyleId) {
+    v.col(key, ui.Box { w: col.w, gap: 2.0, align: if col.end { .End } else { .Start } }) { mut v =>
+        v.text("t", text, style)
+        if !under.is_empty() { v.text("u", under, k.small) }
+    }
+}
+
+// ---- Settings -----------------------------------------------------------------------------
+
+/// The Settings window's tabs: an SF Symbol over each name, the open one highlighted.
+pub fn settings_tabs<Msg>(mut v: ui.View<Msg>, key: str, symbols: [str], names: [str], at: u64, pick: |u64| -> Msg) {
+    v.row(key, ui.Box { gap: 2.0, justify: .Center, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+        for i in 0..names.len() {
+            let on = i == at
+            let st = v.style(ui.Style { radius: 7.0, bg: if on { .Some(rgb(0x3A3A3E)) } else { .None }, hover_bg: if on { .None } else { .Some(rgb(0x2E2E32)) }, pad: ui.Insets.xy(6.0, 5.0) })
+            let text = v.style(ui.Style { font: ui.Font.aligned(11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center), color: .Some(if on { rgb(TEXT) } else { rgb(SECONDARY) }) })
+            v.col_ix(i, ui.Box { w: .Fixed { pt: 78.0 }, gap: 3.0, align: .Center, style: st }) { mut v =>
+                v.on_click(pick(i))
+                v.describe(0u8, names[i])
+                v.system_symbol("icon", symbols[i], 22.0, 18.0, 1u8, .Color { color: if on { rgb(BLUE) } else { rgb(SECONDARY) } })
+                v.text_box("name", names[i], .Fill, .Hug, text)
+            }
+        }
+    }
+}
+
+/// A group of settings rows in one card.
+pub fn form<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 0.0, style: k.card, pad: ui.Insets.xy(16.0, 2.0) }) { mut v => body(mut v) }
+}
+
+/// A settings row: its name (and a line under it), then `trailing` at the right. Rows after
+/// the first sit under a line.
+pub fn form_row<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, line: bool, label: str, under: str, trailing: |mut ui.View<Msg>| -> ()) {
+    if line { v.rect("$key-line", ui.Box { h: .Fixed { pt: 1.0 }, style: k.line }) }
+    v.row(key, ui.Box { gap: 12.0, align: .Center, h: .Hug, min_h: 46.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        v.col("label", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("t", label, k.strong)
+            if !under.is_empty() { v.text("u", under, k.muted) }
+        }
+        trailing(mut v)
+    }
+}
+
+/// A footnote under a group, inset to line up with its rows.
+pub fn note<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, text: str) {
+    v.row(key, ui.Box { pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 4.0 } }) { mut v => v.text("t", text, k.muted) }
+}

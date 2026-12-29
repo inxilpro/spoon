@@ -1,0 +1,133 @@
+/// Spoon's own components, drawn with `pkg/ui`: the palette, type and surfaces, and the parts
+/// the window is built from (sidebar items, page headers, sections, tables, buttons, switches,
+/// banners, stats, progress bars). They know nothing about Spoon's state or messages: each takes
+/// the message to send, so a page can change without touching them and they can change without
+/// touching the pages. Interned styles last one frame, so `draw` makes one `Kit` and passes it
+/// down.
+namespace spoon.kit
+
+// ---- Palette ------------------------------------------------------------------------------
+
+/// macOS's dark-mode system colors, so the window reads as a Mac app.
+pub const BLUE: u32 = 0x0A84FF
+pub const GREEN: u32 = 0x32D74B
+pub const RED: u32 = 0xFF6961
+pub const AMBER: u32 = 0xFFB340
+/// The window, the sidebar beside it, the cards on it, and the lines between rows.
+pub const WINDOW: u32 = 0x1E1E20
+pub const SIDEBAR: u32 = 0x2A2A2D
+pub const CARD: u32 = 0x262628
+pub const CARD_EDGE: u32 = 0x333336
+pub const SEPARATOR: u32 = 0x38383B
+pub const CONTROL: u32 = 0x3A3A3D
+/// Primary, secondary and tertiary text.
+pub const TEXT: u32 = 0xF2F2F5
+pub const SECONDARY: u32 = 0xA1A1A8
+pub const TERTIARY: u32 = 0x75757C
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// What a status, banner or card means. Every tone has one color.
+@derive(Copy, Eq, Show)
+pub enum Tone { Plain, Info, Good, Warn, Bad }
+
+pub fn Tone.color(t: Tone) -> ui.Color {
+    match t {
+        .Plain => rgb(SECONDARY),
+        .Info => rgb(BLUE),
+        .Good => rgb(GREEN),
+        .Warn => rgb(AMBER),
+        .Bad => rgb(RED),
+    }
+}
+
+/// The SF Symbol a status of this tone leads with, or empty for none.
+pub fn Tone.symbol(t: Tone) -> str {
+    match t {
+        .Good => "checkmark.circle",
+        .Warn => "exclamationmark.triangle",
+        .Bad => "exclamationmark.circle",
+        _ => "",
+    }
+}
+
+// ---- Type and surfaces --------------------------------------------------------------------
+
+/// Every style the parts use, interned once a frame.
+@derive(Copy)
+pub struct Kit {
+    /// Page titles in the header, the big title of a hero card, a section's title, a row's
+    /// main text.
+    pub page: ui.StyleId
+    pub hero: ui.StyleId
+    pub heading: ui.StyleId
+    pub section: ui.StyleId
+    pub body: ui.StyleId
+    pub strong: ui.StyleId
+    pub muted: ui.StyleId
+    pub small: ui.StyleId
+    pub column: ui.StyleId
+    pub mono: ui.StyleId
+    pub stat: ui.StyleId
+    pub good: ui.StyleId
+    pub bad: ui.StyleId
+    pub warn: ui.StyleId
+    pub link: ui.StyleId
+    /// A grouped card, its rows, the line between them, a recessed well, and a text field.
+    pub card: ui.StyleId
+    pub row: ui.StyleId
+    pub hover_row: ui.StyleId
+    pub list: ui.StyleId
+    pub hover_list: ui.StyleId
+    pub line: ui.StyleId
+    pub inset: ui.StyleId
+    pub field: ui.StyleId
+    /// Padded cards: plain, asking for something, warning, and the practice-mode banner.
+    pub panel: ui.StyleId
+    pub ask: ui.StyleId
+    pub caution: ui.StyleId
+    pub practice: ui.StyleId
+}
+
+pub fn Kit.new<Msg>(mut v: ui.View<Msg>) -> Kit {
+    let card = ui.Style { radius: 12.0, corners: .Squircle, bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(CARD_EDGE)) }
+    let hero = ui.Style { pad: ui.Insets.xy(22.0, 20.0), ..card }
+    Kit {
+        page: v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }),
+        hero: v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }),
+        heading: v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }),
+        section: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }),
+        body: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb(TEXT)) }),
+        strong: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(rgb(TEXT)) }),
+        muted: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(SECONDARY)) }),
+        small: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(SECONDARY)) }),
+        column: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(rgb(TERTIARY)) }),
+        mono: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(rgb(SECONDARY)) }),
+        stat: v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }),
+        good: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(GREEN)) }),
+        bad: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(RED)) }),
+        warn: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(AMBER)) }),
+        link: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(BLUE)) }),
+        card: v.style(card),
+        row: v.style(ui.Style { pad: ui.Insets.xy(16.0, 9.0) }),
+        hover_row: v.style(ui.Style { pad: ui.Insets.xy(16.0, 9.0), radius: 7.0, hover_bg: .Some(rgb(0x2F2F32)), pressed_bg: .Some(rgb(0x353538)) }),
+        list: v.style(ui.Style { pad: ui.Insets.xy(16.0, 5.0) }),
+        hover_list: v.style(ui.Style { pad: ui.Insets.xy(16.0, 5.0), radius: 7.0, hover_bg: .Some(rgb(0x2F2F32)), pressed_bg: .Some(rgb(0x353538)) }),
+        line: v.style(ui.Style { bg: .Some(rgb(SEPARATOR)) }),
+        inset: v.style(ui.Style { radius: 8.0, bg: .Some(rgb(0x1A1A1C)), border_w: 1.0, border: .Some(rgb(0x2C2C2F)), pad: ui.Insets.xy(12.0, 10.0) }),
+        field: v.style(ui.Style { radius: 7.0, bg: .Some(rgb(0x1A1A1C)), border_w: 1.0, border: .Some(rgb(0x45454A)), pad: ui.Insets.xy(10.0, 0.0) }),
+        panel: v.style(hero),
+        ask: v.style(ui.Style { border: .Some(rgb(0x2F5F99)), ..hero }),
+        caution: v.style(ui.Style { border: .Some(rgb(0x7A5A2A)), bg: .Some(rgb(0x2B261F)), ..hero }),
+        practice: v.style(ui.Style { border: .Some(rgb(0x8A5E1C)), bg: .Some(rgb(0x33291B)), pad: ui.Insets.xy(16.0, 12.0), ..card }),
+    }
+}
+
+/// A padded card's style for its tone: plain, asking (blue edge), or warning (amber).
+pub fn Kit.panel_for(k: Kit, tone: Tone) -> ui.StyleId {
+    match tone {
+        .Info => k.ask,
+        .Warn | .Bad => k.caution,
+        _ => k.panel,
+    }
+}

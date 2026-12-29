@@ -4,10 +4,12 @@ namespace spoon
 pub extern service Native {
     /// Starts Sparkle; 0 when the app runs outside a bundle that embeds it.
     pub fn start_updater() -> i32 = "spoon_updater_start"
-    /// Adds About Spoon and View > Show Ignored Items once pkg/ui builds the menu bar.
+    /// Adds About Spoon, Settings… and View > Show Ignored Items once pkg/ui builds the menu bar.
     pub fn install_menus() -> i32 = "spoon_install_menus"
     /// 1 while View > Show Ignored Items is checked.
     pub fn show_ignored() -> i32 = "spoon_show_ignored"
+    /// 1 once after Spoon > Settings… was chosen.
+    pub fn take_settings() -> i32 = "spoon_take_settings"
     /// Starts printing a label (see `start_label`); 0 while another one is printing.
     pub fn print_label(fields: [u8], length_mm: i32, density: i32) -> i32 = "spoon_label_print"
     /// How the last label went (see `label_status`).
@@ -24,6 +26,15 @@ pub extern service Native {
     pub fn qr_modules(text: [u8], mut out: [u8]) -> i32 = "spoon_qr_modules"
 }
 
+/// The app's windows: the main one and Settings.
+@derive(Copy, Eq, Show)
+pub enum Win { Main, Settings }
+
+/// The main window's pages (`App.tab`).
+pub const TAB_ARCHIVE: u64 = 0
+pub const TAB_CATALOG: u64 = 1
+pub const TAB_BURN: u64 = 2
+
 pub struct BurnView {
     pub active: bool = false
     pub prompt: str = ""
@@ -38,8 +49,10 @@ pub const COPY_SLOTS: u64 = 4
 
 /// One copy worker's job as the window shows it: its progress, prompts, pick step and result.
 pub struct CopyView {
-    /// The job's title, or empty while the slot is free.
+    /// The job's title, or empty while the slot is free, and the last job's title, which
+    /// stays after it ends so its outcome shows with jobs of its kind.
     pub running: str = ""
+    pub last: str = ""
     /// The drive it copies, for the drive list.
     pub source: str = ""
     pub line: str = ""
@@ -77,8 +90,11 @@ pub struct App {
     pub limited: bool = false
     /// Practice mode: a separate catalog and the fake burner (see `home_for`).
     pub practice: bool = false
-    /// 0: Archive, 1: Catalog.
+    /// The main window's page (`TAB_ARCHIVE`, `TAB_CATALOG` or `TAB_BURN`).
     pub tab: u64 = 0
+    /// The Settings window is open, at this tab (see `SETTINGS_TABS`).
+    pub settings: bool = false
+    pub settings_tab: u64 = 0
     pub ov: Overview = Overview {}
     /// Why the catalog could not be read, or empty.
     pub problem: str = ""
@@ -188,6 +204,10 @@ pub enum Msg {
     Poll,
     Volumes,
     Tab(u64),
+    /// Open or close the Settings window, or show one of its tabs.
+    OpenSettings,
+    CloseSettings,
+    SettingsTab(u64),
     Practice,
     Pick(str),
     Unpick,
@@ -304,9 +324,13 @@ pub const SEARCH_MAX: i64 = 300
 /// the next key before searching.
 pub const SEARCH_PAUSE_MS: i64 = 250
 
-pub fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window(ui.app.MAIN, "Spoon", 980.0, 720.0)
+pub fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window(Win.Main, "Spoon", 1180.0, 760.0)
     sh.on_close(.Close)
+    if a.settings {
+        sh.window(Win.Settings, SETTINGS_TABS[std.num.min(a.settings_tab, SETTINGS_TABS.len() - 1)], 640.0, 480.0)
+        sh.on_close(.CloseSettings)
+    }
     sh.every("poll", std.time.millis(250), .Poll)
     sh.every("volumes", std.time.seconds(3), .Volumes)
 }
@@ -337,6 +361,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             // Older files' types are all in: a type search may find more now.
             if a.fill >= 0.0 && fill < 0.0 && !a.query.trim().is_empty() { a.search() }
             a.fill = fill
+            if Native.take_settings() == 1 { a.settings = true }
             let ignored = Native.show_ignored() == 1
             if ignored != a.show_ignored {
                 a.show_ignored = ignored
@@ -350,6 +375,9 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         },
         .Volumes => a.scan_volumes(),
         .Tab(t) => { a.confirm_omit = .None; a.confirm_lost = ""; a.tab = t },
+        .OpenSettings => a.settings = true,
+        .CloseSettings => a.settings = false,
+        .SettingsTab(t) => a.settings_tab = t,
         .Practice => {
             if a.busy() || a.burn.active { return }
             a.confirm_omit = .None
@@ -948,6 +976,7 @@ priv fn CopyView.poll(mut c: CopyView, board: std.sync.Shared<std.sync.Mutex<Boa
     })
     let (title, source, line, log, prompt, outcome, failed, done) = snap
     if line != c.line || c.line_ns == 0 { c.line_ns = now }
+    if !title.is_empty() { c.last = title.clone() }
     c.running = title
     c.source = source
     c.line = line
@@ -1197,7 +1226,7 @@ priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Ref
 
 /// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
 /// (true). The window keeps one connection open: opening one checks the whole file.
-pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     app.limited = std.sys.Fs.exists(h.limit_file()) ?? false
     let problem = ""
     let r1 = try {
@@ -1244,7 +1273,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg
     r2
 }
 
-priv fn turns(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn turns(mut app: App, mut r: ui.app.Runner<Win, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let keep = app.problem.clone()
     app.label_mm = load_label_length()
     app.reload()

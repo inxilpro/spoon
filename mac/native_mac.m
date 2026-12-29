@@ -16,12 +16,18 @@
 // ---- Menus --------------------------------------------------------------------------------
 
 static atomic_int g_show_ignored = 0;
+static atomic_int g_open_settings = 0;
 
 @interface SpoonMenuTarget : NSObject
 - (void)toggleIgnored:(NSMenuItem *)sender;
+- (void)openSettings:(NSMenuItem *)sender;
 @end
 
 @implementation SpoonMenuTarget
+- (void)openSettings:(NSMenuItem *)sender {
+    (void)sender;
+    atomic_store(&g_open_settings, 1);
+}
 - (void)toggleIgnored:(NSMenuItem *)sender {
     int on = !atomic_load(&g_show_ignored);
     atomic_store(&g_show_ignored, on);
@@ -200,6 +206,12 @@ static void add_items(int attempts_left) {
         [app_menu insertItem:about atIndex:0];
         [app_menu insertItem:[NSMenuItem separatorItem] atIndex:1];
     }
+    if ([app_menu indexOfItemWithTitle:@"Settings…"] < 0) {
+        NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(openSettings:) keyEquivalent:@","];
+        settings.target = g_menu_target;
+        [app_menu insertItem:settings atIndex:2];
+        [app_menu insertItem:[NSMenuItem separatorItem] atIndex:3];
+    }
 
     NSMenu *view = nil;
     for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
@@ -241,6 +253,11 @@ int32_t spoon_install_menus(void) {
 /// 1 while View > Show Ignored Items is checked.
 int32_t spoon_show_ignored(void) {
     return atomic_load(&g_show_ignored);
+}
+
+/// 1 once after Spoon > Settings… was chosen.
+int32_t spoon_take_settings(void) {
+    return atomic_exchange(&g_open_settings, 0);
 }
 
 // ---- Sparkle ------------------------------------------------------------------------------

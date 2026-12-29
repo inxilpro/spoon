@@ -25,10 +25,11 @@ pub fn progress_parts(line: str) -> ProgressParts {
 
 priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
-/// Style ids last one frame, so `draw` interns them once and passes them down.
+/// The window's styles: the kit's, under the names the pages use. Style ids last one frame,
+/// so `draw` interns them once and passes them down.
 @derive(Copy)
 priv struct Looks {
-    title: ui.StyleId
+    k: spoon.kit.Kit
     heading: ui.StyleId
     body: ui.StyleId
     big: ui.StyleId
@@ -46,87 +47,68 @@ priv struct Looks {
     skip: ui.StyleId
 }
 
-priv const GREEN: u32 = 0x63DBAF
-priv const RED: u32 = 0xFF918E
-priv const AMBER: u32 = 0xFFCA73
-priv const BLUE: u32 = 0x82BCFF
-
-pub fn draw(_w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let card_base = ui.Style { radius: 14.0, corners: .Squircle, bg: .Some(rgb(0x1B1E24)), border_w: 1.0, border: .Some(rgb(0x30343C)), pad: ui.Insets.xy(18.0, 14.0) }
-    let lk = Looks {
-        title: v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }),
-        heading: v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
-        body: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR) }),
-        big: v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD) }),
-        muted: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(0xB1BAC8)) }),
-        mono: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(rgb(0xB1BAC8)) }),
-        good: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(GREEN)) }),
-        bad: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(RED)) }),
-        card: v.style(card_base),
-        inset: v.style(ui.Style { radius: 8.0, bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 10.0) }),
-        ask: v.style(ui.Style { border: .Some(rgb(0x4977AC)), ..card_base }),
-        warn: v.style(ui.Style { border: .Some(rgb(0x996D36)), bg: .Some(rgb(0x27231F)), ..card_base }),
-        row: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), hover_bg: .Some(t.border) }),
-        link: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(BLUE)) }),
-        field: v.style(ui.Style { radius: 8.0, bg: .Some(t.bg), border_w: 1.0, border: .Some(t.subtle), pad: ui.Insets.xy(10.0, 0.0) }),
-        skip: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(AMBER)) }),
+priv fn looks(mut v: ui.View<Msg>) -> Looks {
+    let k = spoon.kit.Kit.new(mut v)
+    Looks {
+        k,
+        heading: k.heading,
+        body: k.body,
+        big: v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(rgb(spoon.kit.TEXT)) }),
+        muted: k.muted,
+        mono: k.mono,
+        good: k.good,
+        bad: k.bad,
+        card: k.panel,
+        inset: k.inset,
+        ask: k.ask,
+        warn: k.caution,
+        row: k.hover_row,
+        link: k.link,
+        field: k.field,
+        skip: k.warn,
     }
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 24.0, top: 38.0, right: 24.0, bottom: 20.0 } })
-    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: 20.0 }) { mut v =>
-            v.text("title", "Spoon", lk.title)
-            ui.kit.segments(mut v, "tabs", ["Archive", "Catalog"], a.tab, 220.0, .Dark, { i => Msg.Tab(i) })
-            let tt = a.ov.totals
-            if v.width() >= 820.0 { v.text("sum", "${count(tt.drives, "drive")}  ·  ${count(tt.files, "file")}  ·  ${count(tt.discs_verified, "verified disc")}", lk.muted) }
-            v.space()
-            if !a.busy() && !a.burn.active {
-                v.col("mode", ui.Box { w: .Fixed(176.0) }) { mut v =>
-                    ui.kit.switch_compact(mut v, "practice", "Practice mode", a.practice, Msg.Practice, .Dark)
+}
+
+priv const GREEN: u32 = spoon.kit.GREEN
+priv const RED: u32 = spoon.kit.RED
+priv const AMBER: u32 = spoon.kit.AMBER
+priv const BLUE: u32 = spoon.kit.BLUE
+
+/// The sidebar's pages, in its order: tab numbers, SF Symbols and names.
+priv const NAV_TABS: [u64; 3] = [TAB_BURN, TAB_ARCHIVE, TAB_CATALOG]
+
+pub fn draw(w: Win, a: App, mut v: ui.View<Msg>) {
+    let lk = looks(mut v)
+    if w == Win.Settings {
+        draw_settings(a, mut v, lk)
+        return
+    }
+    let root = v.style(ui.Style { bg: .Some(rgb(spoon.kit.WINDOW)) })
+    v.row("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, Msg.OpenSettings)
+        draw_sidebar(a, mut v, lk)
+        v.col("main", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 22.0, top: 8.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            v.col("top", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                draw_header(a, mut v, lk)
+                draw_notices(a, mut v, lk)
+            }
+            // A new key starts the page at the top (see `page_key`).
+            v.scroll(page_key(a), ui.Box { h: .Fill }) { mut v =>
+                v.col("inner", ui.Box { gap: 22.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 10.0, bottom: 18.0 } }) { mut v =>
+                    if a.tab == TAB_BURN { draw_burn(a, mut v, lk) } else if a.tab == TAB_CATALOG { draw_catalog(a, mut v, lk) } else { draw_archive(a, mut v, lk) }
                 }
-            } else {
-                // A job runs against one catalog and burner, so the mode cannot change under it.
-                v.text("practice", "Practice ${if a.practice { "on" } else { "off" }} · locked", lk.muted)
-            }
-        }
-        if a.practice {
-            v.text("practice-note", "Practice mode   ·   Separate catalog. Spoon creates and checks images on this Mac. Nothing goes on a real disc.", lk.skip)
-        }
-        if !a.problem.is_empty() { v.text("problem", a.problem, lk.bad) }
-        draw_print_note(a, mut v, lk)
-        // The current step stays in sight below the tabs while browsing the catalog or
-        // scrolling past the job log.
-        if a.burn.active || a.busy() {
-            if !a.burn.prompt.is_empty() {
-                v.text("burn-help", "Disc needed · ${if a.tab == 0 { "See the burner prompt below" } else { "Open Archive to continue" }}", lk.skip)
-            } else if a.burn.active {
-                let b = progress_parts(a.burn.line)
-                let label = if b.label.is_empty() { "Preparing discs" } else { b.label.clone() }
-                let pct = if b.fraction < 0.0 { "" } else { " · ${(b.fraction * 100.0).to_u64()}%" }
-                let timing = step_timing(b.detail, "", frozen_ns(a.burn.line, a.burn_ns, a.now_ns))
-                v.text("burn-step", "Burner   ·   $label$pct   $timing", if timing.starts_with("(no progress") { lk.bad } else { lk.body })
-            }
-            draw_step(a, mut v, lk)
-        }
-        // A new key starts the Archive page at the top, so a job's progress (or its outcome)
-        // shows when the job starts or ends, even if the page was scrolled down to its button.
-        // `jobs_seen` counts finished jobs, so each job gets keys of its own.
-        // The pick step starts each folder it opens at the top, where its path and totals are.
-        let page = page_key(a)
-        v.scroll(page, ui.Box { h: .Fill }) { mut v =>
-            v.col("inner", ui.Box { gap: 14.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
-                if a.tab == 0 { draw_archive(a, mut v, lk) } else { draw_catalog(a, mut v, lk) }
             }
         }
     }
 }
 
-/// The Archive page's scroll key. A new key starts the page at the top, so a job's progress
+/// The page's scroll key. A new key starts the Archive page at the top, so a job's progress
 /// (or its outcome) shows when a job starts or ends, even if the page was scrolled down to its
 /// button. The pick step starts each folder it opens at the top, where its path and totals
 /// are, and wins over other copies starting or ending.
 priv fn page_key(a: App) -> str {
-    if a.tab != 0 { return "page" }
+    if a.tab == TAB_CATALOG { return "page" }
+    if a.tab == TAB_BURN { return "page-burn" }
     for i in 0..a.copies.len() {
         let c = a.copies[i]
         if c.picking { return "page-pick-$i-${c.pick_rev}-${c.pick_folder}" }
@@ -140,48 +122,181 @@ priv fn page_key(a: App) -> str {
     "page-$jobs-$running"
 }
 
-/// Below the tabs: the job that needs the person, else the one running job's step, how far
-/// along it is, and its time left (or how long it has taken, or the stall notice). With
-/// several copies running, how many.
-priv fn draw_step(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    let n: u64 = 0
-    let at: u64 = 0
-    for i in 0..a.copies.len() {
-        let c = a.copies[i]
-        if c.running.is_empty() { continue }
-        if !c.prompt.is_empty() || c.picking {
-            v.text("attention", if a.tab != 0 { "Open Archive to continue" } else if c.picking { "Waiting for your file selection" } else { "Waiting for your decision" }, lk.skip)
-            return
-        }
-        n += 1
-        at = i
-    }
-    if n == 0 { return }
-    if n > 1 {
-        v.text("several", "Copying $n drives", lk.body)
-        return
-    }
-    let c = a.copies[at]
-    if !c.space_note.is_empty() { v.text("space", c.space_note, lk.skip); return }
-    let p = progress_parts(c.line)
-    let elapsed = if c.step_ns != 0 && a.now_ns > c.step_ns { "${fmt_duration(a.now_ns - c.step_ns)} elapsed" } else { "" }
-    v.col("step", ui.Box { gap: 5.0 }) { mut v =>
-        v.row("summary", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            let label = if p.label.is_empty() { c.running } else { p.label }
-            v.text("label", label, lk.body)
-            if p.fraction >= 0.0 { v.text("percent", "${(p.fraction * 100.0).to_u64()}%", lk.heading) }
+// ---- Sidebar ------------------------------------------------------------------------------
+
+/// What is running, the pages, and Settings at the bottom.
+priv fn draw_sidebar(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let panel = v.style(ui.Style { bg: .Some(rgb(spoon.kit.SIDEBAR)) })
+    let edge = v.style(ui.Style { bg: .Some(rgb(spoon.kit.SEPARATOR)) })
+    // Flush with the window's edges: the traffic lights sit over its top left corner.
+    v.row("sidebar", ui.Box { w: .Fixed { pt: 244.0 }, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("panel", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: panel, pad: ui.Insets { left: 10.0, top: 48.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+            draw_burn_job(a, mut v, k)
+            draw_copy_jobs(a, mut v, k)
+            v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+            let names = ["Burn", "Archive", "Catalog"]
+            let symbols = ["flame", "archivebox", "books.vertical"]
+            for i in 0..NAV_TABS.len() {
+                v.col_ix(i, ui.Box {}) { mut v => spoon.kit.nav_item(mut v, "nav", symbols[i], names[i], a.tab == NAV_TABS[i], Msg.Tab(NAV_TABS[i])) }
+            }
             v.space()
-            let timing = step_timing(p.detail, elapsed, frozen_ns(c.line, c.line_ns, a.now_ns))
-            v.text("time", timing, if timing.starts_with("(no progress") { lk.bad } else { lk.body })
+            let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(rgb(0x323236)), pad: ui.Insets.xy(10.0, 0.0) })
+            v.row("settings", ui.Box { h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+                v.on_click(Msg.OpenSettings)
+                v.describe(0u8, "Settings")
+                v.system_symbol("icon", "gearshape", 20.0, 15.0, 1u8, .Color { color: rgb(spoon.kit.SECONDARY) })
+                v.text("label", "Settings…", k.body)
+            }
         }
-        if p.fraction >= 0.0 && a.tab != 0 { progress_meter(mut v, p.fraction) }
+        v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge })
     }
 }
 
-/// A full queue or a completed step is healthy. Keep the kit's warning thresholds
-/// above the meter's clamped range so progress never turns red.
-priv fn progress_meter(mut v: ui.View<Msg>, fraction: f32) {
-    ui.kit.meter(mut v, "meter", fraction, 2.0, 2.0, 0.0, .Dark)
+/// `s` with its first letter in capitals, for a progress label used as a title.
+priv fn sentence(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first: str = s[..1]
+    let rest: str = s[1..]
+    "${first.upper()}$rest"
+}
+
+/// The burner: how far along, or that it waits for a disc, or that it is idle.
+priv fn draw_burn_job(a: App, mut v: ui.View<Msg>, k: spoon.kit.Kit) {
+    let practice = if a.practice { spoon.kit.Tone.Warn } else { spoon.kit.Tone.Plain }
+    if !a.burn.active {
+        spoon.kit.job(mut v, k, "burn", "Burning", "", -1.0, "Nothing is burning", "", .Plain)
+        return
+    }
+    if !a.burn.prompt.is_empty() {
+        spoon.kit.job(mut v, k, "burn", "Burning", "Waiting", -1.0, "Disc needed", "", .Warn)
+        return
+    }
+    let p = progress_parts(a.burn.line)
+    let label = if p.label.is_empty() { "Preparing discs" } else { p.label.clone() }
+    let pct = if p.fraction < 0.0 { "" } else { "${(p.fraction * 100.0).to_u64()}%" }
+    let timing = step_timing(p.detail, "", frozen_ns(a.burn.line, a.burn_ns, a.now_ns))
+    let tone = if timing.starts_with("(no progress") { spoon.kit.Tone.Bad } else { practice }
+    spoon.kit.job(mut v, k, "burn", "Burning", pct, p.fraction, label, timing, tone)
+}
+
+/// Each running copy (and other job), or that nothing is being archived.
+priv fn draw_copy_jobs(a: App, mut v: ui.View<Msg>, k: spoon.kit.Kit) {
+    let shown: u64 = 0
+    for i in 0..a.copies.len() {
+        let c = a.copies[i]
+        if c.running.is_empty() { continue }
+        shown += 1
+        let words = c.running.split(" ")
+        let verb = if words.is_empty() { "" } else { words[0].clone() }
+        let title = if verb == "Copying" { "Archiving" } else { verb.clone() }
+        let what: str = if c.running.len() > verb.len() + 1 { c.running[verb.len() + 1..].clone() } else { "" }
+        let name = if verb == "Copying" && words.len() > 1 { words[1].clone() } else { what }
+        v.col_ix(i, ui.Box {}) { mut v =>
+            if !c.prompt.is_empty() || c.picking {
+                spoon.kit.job(mut v, k, "job", title, "Waiting", -1.0, name, "Needs you", .Warn)
+            } else if !c.space_note.is_empty() {
+                spoon.kit.job(mut v, k, "job", title, "Waiting", -1.0, name, "Waiting for space", .Warn)
+            } else {
+                let p = progress_parts(c.line)
+                let elapsed = if c.step_ns != 0 && a.now_ns > c.step_ns { "${fmt_duration(a.now_ns - c.step_ns)} elapsed" } else { "" }
+                let timing = step_timing(p.detail, elapsed, frozen_ns(c.line, c.line_ns, a.now_ns))
+                let pct = if p.fraction < 0.0 { "" } else { "${(p.fraction * 100.0).to_u64()}%" }
+                spoon.kit.job(mut v, k, "job", title, pct, p.fraction, name, timing, if timing.starts_with("(no progress") { .Bad } else { .Plain })
+            }
+        }
+    }
+    if shown == 0 { spoon.kit.job(mut v, k, "idle", "Archiving", "", -1.0, "Nothing is being archived", "", .Plain) }
+}
+
+// ---- Header and notices -------------------------------------------------------------------
+
+priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let locked = a.busy() || a.burn.active
+    if a.tab == TAB_BURN {
+        spoon.kit.page_header(mut v, k, "head", "Burn", "") { mut v =>
+            spoon.kit.toolbar(mut v, "tools") { mut v =>
+                spoon.kit.toolbar_item(mut v, "doctor", "Check Burner", true, locked, Msg.Doctor)
+                spoon.kit.toolbar_item(mut v, "verify", "Verify Existing Disc", false, locked, Msg.CheckDisc(""))
+            }
+        }
+        return
+    }
+    if a.tab == TAB_ARCHIVE {
+        spoon.kit.page_header(mut v, k, "head", "Archive", "") { mut _v => }
+        return
+    }
+    if a.drive_id != 0 && a.query.trim().is_empty() {
+        let sub = ""
+        for d in a.ov.drives { if d.id == a.drive_id { sub = "${count(d.files, "file")}, ${fmt_bytes(d.bytes.to_u64())}" } }
+        v.row("head", ui.Box { h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center }) { mut v =>
+            spoon.kit.back_button(mut v, "back", Msg.Crumb(-1))
+            v.col("titles", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                v.text("title", a.drive_label, k.page)
+                v.text("subtitle", sub, k.small)
+            }
+            v.space()
+            spoon.kit.toolbar(mut v, "tools") { mut v =>
+                spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked, Msg.Restore(a.drive_label.clone(), a.folder.clone()))
+                spoon.kit.toolbar_item(mut v, "print", "Print Label", false, a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
+                spoon.kit.toolbar_item(mut v, "rename", "Rename…", false, a.rename_from == a.drive_label, Msg.RenameOpen(a.drive_label.clone()))
+            }
+        }
+        return
+    }
+    let tt = a.ov.totals
+    spoon.kit.page_header(mut v, k, "head", "Catalog", "${count(tt.drives, "drive")}, ${count(tt.files, "file")}, ${count(tt.discs_verified, "verified disc")}") { mut v =>
+        spoon.kit.button(mut v, "advanced", if a.advanced { "Hide Advanced" } else { "Advanced Search" }, spoon.kit.Button {}, Msg.Advanced)
+        v.row("search", ui.Box { w: .Fixed { pt: 380.0 }, align: .Center }) { mut v =>
+            v.field("field", "Search all drives by path, type:image, drive:HDD-001", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
+        }
+    }
+}
+
+/// What applies whichever page is open: practice mode, a problem, a label printing, the
+/// question before quitting, and a job on another page that waits for the person.
+priv fn draw_notices(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    if a.practice {
+        spoon.kit.practice_banner(mut v, k, "practice", "Practice Mode", "Separate catalog. Spoon creates and checks images on this Mac. Nothing goes on a real disc.") { mut v =>
+            // A job runs against one catalog and burner, so the mode cannot change under it.
+            spoon.kit.button(mut v, "off", "Turn Off Practice Mode", spoon.kit.Button { small: true, disabled: a.busy() || a.burn.active }, Msg.Practice)
+        }
+    }
+    if !a.problem.is_empty() { spoon.kit.banner(mut v, k, "problem", .Bad, false, a.problem) { mut _v => } }
+    draw_print_note(a, mut v, lk)
+    if a.confirm_quit {
+        spoon.kit.panel(mut v, k, "quit", .Warn) { mut v =>
+            v.text("q1", if a.burn.active { "The burner is still working." } else { "Spoon is still working: ${working(a)}." }, lk.big)
+            v.text("q2", "Quitting now stops it. A copy picks up where it stopped next time, but a disc that is burning is ruined.", lk.body)
+            v.row("q3", ui.Box { gap: 10.0 }) { mut v =>
+                spoon.kit.button(mut v, "keep", "Keep Running", spoon.kit.Button { kind: .Primary }, Msg.KeepRunning)
+                spoon.kit.button(mut v, "quit", "Quit Anyway", spoon.kit.Button {}, Msg.QuitNow)
+            }
+        }
+    }
+    if a.tab != TAB_BURN && a.burn.active && !a.burn.prompt.is_empty() {
+        spoon.kit.banner(mut v, k, "burn-help", .Warn, false, "Disc needed") { mut v =>
+            spoon.kit.button(mut v, "open", "Open Burn", spoon.kit.Button { small: true }, Msg.Tab(TAB_BURN))
+        }
+    }
+    for i in 0..a.copies.len() {
+        let c = a.copies[i]
+        if c.running.is_empty() || (c.prompt.is_empty() && !c.picking) { continue }
+        let here = if disc_job(c) { TAB_BURN } else { TAB_ARCHIVE }
+        if a.tab == here { continue }
+        spoon.kit.banner(mut v, k, "attention", .Warn, false, if c.picking { "Waiting for your file selection" } else { "Waiting for your decision" }) { mut v =>
+            spoon.kit.button(mut v, "open", if here == TAB_BURN { "Open Burn" } else { "Open Archive" }, spoon.kit.Button { small: true }, Msg.Tab(here))
+        }
+        return
+    }
+}
+
+/// Jobs about discs and the burner, which show on the Burn page; the others show on Archive.
+priv fn disc_job(c: CopyView) -> bool {
+    let t = if c.running.is_empty() { c.last.clone() } else { c.running.clone() }
+    t.starts_with("Checking") || t.starts_with("Putting") || t.starts_with("Marking")
 }
 
 /// Progress.render separates fields with two spaces. A stall notice wins over the time left,
@@ -200,82 +315,203 @@ pub fn step_timing(detail: str, elapsed: str, frozen: u64) -> str {
 /// How the last label went, until the person dismisses it: printing runs beside everything else.
 priv fn draw_print_note(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if a.print_state == LABEL_IDLE || (a.print_seen && a.print_state != LABEL_WORKING) { return }
-    v.row("print-note", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        if a.print_state == LABEL_WORKING { ui.kit.spinner(mut v, "spin", 14.0, rgb(BLUE)) }
-        let st = if a.print_state == LABEL_FAILED { lk.bad } else if a.print_state == LABEL_PRINTED { lk.good } else { lk.body }
-        v.text("t", a.print_note, st)
-        if a.print_state != LABEL_WORKING {
-            v.text("x", "Dismiss", lk.link)
-            v.on_click(Msg.DismissPrint)
-        }
+    let tone = if a.print_state == LABEL_FAILED { spoon.kit.Tone.Bad } else if a.print_state == LABEL_PRINTED { spoon.kit.Tone.Good } else { spoon.kit.Tone.Plain }
+    spoon.kit.banner(mut v, lk.k, "print-note", tone, a.print_state == LABEL_WORKING, a.print_note) { mut v =>
+        if a.print_state != LABEL_WORKING { spoon.kit.button(mut v, "x", "Dismiss", spoon.kit.Button { kind: .Plain, small: true }, Msg.DismissPrint) }
     }
 }
 
 /// The small button that prints a label; off while another label prints.
 priv fn print_button(a: App, mut v: ui.View<Msg>, key: str, move msg: Msg) {
-    let style = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.print_state == LABEL_WORKING }
-    ui.kit.button(mut v, key, "Print label", style, .Dark, move msg)
+    spoon.kit.button(mut v, key, "Print Label", spoon.kit.Button { small: true, disabled: a.print_state == LABEL_WORKING }, move msg)
 }
 
-priv fn primary(disabled: bool) -> ui.kit.ButtonStyle { ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, disabled } }
-priv fn secondary(disabled: bool) -> ui.kit.ButtonStyle { ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0, disabled } }
-
-priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    let busy = a.busy()
-    if a.confirm_quit {
-        v.col("quit", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
-            v.text("q1", if a.burn.active { "The burner is still working." } else { "Spoon is still working: ${working(a)}." }, lk.big)
-            v.text("q2", "Quitting now stops it. A copy picks up where it stopped next time, but a disc that is burning is ruined.", lk.body)
-            v.row("q3", ui.Box { gap: 10.0 }) { mut v =>
-                ui.kit.button(mut v, "keep", "Keep running", primary(false), .Dark, Msg.KeepRunning)
-                ui.kit.button(mut v, "quit", "Quit anyway", secondary(false), .Dark, Msg.QuitNow)
-            }
-        }
-    }
-    if a.burn.active {
-        v.col("burning", ui.Box { gap: 8.0, style: if a.burn.prompt.is_empty() { lk.card } else { lk.ask } }) { mut v =>
-            if !a.burn.prompt.is_empty() {
-                v.text("request", a.burn.prompt, lk.big)
-                v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
-                    ui.kit.button(mut v, "continue", "Continue burn", primary(false), .Dark, Msg.BurnAnswer(.Continue))
-                    ui.kit.button(mut v, "stop", "Stop burner", secondary(false), .Dark, Msg.BurnAnswer(.Stop))
-                }
-            } else {
-                let p = progress_parts(a.burn.line)
-                v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    ui.kit.spinner(mut v, "spin", 16.0, rgb(BLUE))
-                    v.text("what", if p.label.is_empty() { "Preparing discs" } else { p.label.clone() }, lk.heading)
-                    v.space()
-                    ui.kit.button(mut v, "pause", "Stop before next burn", secondary(false), .Dark, Msg.PauseBurn)
-                }
-                if p.fraction >= 0.0 { progress_meter(mut v, p.fraction) }
-                if !p.detail.is_empty() { v.text("detail", p.detail, lk.mono) }
-                let stall = frozen_ns(a.burn.line, a.burn_ns, a.now_ns)
-                if stall > 0 { v.text("stall", "No burner progress for ${fmt_duration(stall)}.", lk.bad) }
-            }
-        }
-    } else if !a.burn.outcome.is_empty() {
-        v.text("burn-result", a.burn.outcome, if a.burn.failed { lk.bad } else { lk.body })
-    }
-    for i in 0..a.copies.len() {
-        let c = a.copies[i]
-        if c.running.is_empty() && c.outcome.is_empty() { continue }
-        v.col("slot$i", ui.Box { gap: 14.0 }) { mut v => draw_copy(a, c, i, mut v, lk) }
-    }
-    draw_unread(a, mut v, lk, busy)
-    draw_drives(a, mut v, lk, a.free_slot() is .None)
-    draw_queue(a, mut v, lk, a.burn.active || (busy && !a.copying()))
-    draw_discs(a, mut v, lk)
-    draw_companion(a, mut v, lk)
-    draw_phone(a, mut v, lk)
-    draw_labels(a, mut v, lk)
-}
+priv fn primary(disabled: bool) -> spoon.kit.Button { spoon.kit.Button { kind: .Primary, disabled } }
+priv fn secondary(disabled: bool) -> spoon.kit.Button { spoon.kit.Button { disabled } }
+priv fn small(disabled: bool) -> spoon.kit.Button { spoon.kit.Button { small: true, disabled } }
 
 /// The titles of the jobs running, for the quit warning.
 priv fn working(a: App) -> str {
     let t: Vec<str> = []
     for c in a.copies { if !c.running.is_empty() { t.push(c.running.clone()) } }
     std.text.join(t, "; ")
+}
+
+// ---- Burn ---------------------------------------------------------------------------------
+
+priv fn draw_burn(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    for i in 0..a.copies.len() {
+        let c = a.copies[i]
+        if (c.running.is_empty() && c.outcome.is_empty()) || !disc_job(c) { continue }
+        v.col("slot$i", ui.Box { gap: 14.0 }) { mut v => draw_copy(a, c, i, mut v, lk) }
+    }
+    draw_burner(a, mut v, lk)
+    draw_queue(a, mut v, lk)
+    draw_discs(a, mut v, lk)
+}
+
+/// The burner: a disc it needs, the disc it is burning, how the last run ended, or what is
+/// ready for a disc and the buttons that burn it.
+priv fn draw_burner(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let asking = a.burn.active && !a.burn.prompt.is_empty()
+    let p = progress_parts(a.burn.line)
+    let ring = if a.practice { rgb(AMBER) } else { rgb(BLUE) }
+    spoon.kit.panel(mut v, k, "burner", if asking { .Info } else { .Plain }) { mut v =>
+        v.row("hero", ui.Box { gap: 28.0, align: .Center }) { mut v =>
+            spoon.kit.disc_art(mut v, "art", 148.0, if a.burn.active && !asking { std.num.max(p.fraction, 0.0) } else { -1.0 }, ring)
+            v.col("about", ui.Box { gap: 12.0 }) { mut v =>
+                if asking {
+                    v.text("request", a.burn.prompt, lk.big)
+                    v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+                        spoon.kit.button(mut v, "continue", "Continue Burn", primary(false), Msg.BurnAnswer(.Continue))
+                        spoon.kit.button(mut v, "stop", "Stop Burner", secondary(false), Msg.BurnAnswer(.Stop))
+                    }
+                } else if a.burn.active {
+                    v.text("what", if p.label.is_empty() { "Preparing discs" } else { sentence(p.label) }, k.hero)
+                    let stall = frozen_ns(a.burn.line, a.burn_ns, a.now_ns)
+                    let timing = step_timing(p.detail, "", stall)
+                    if p.fraction >= 0.0 || !timing.is_empty() {
+                        v.row("stats", ui.Box { gap: 36.0 }) { mut v =>
+                            if p.fraction >= 0.0 { spoon.kit.stat(mut v, k, "done", "${(p.fraction * 100.0).to_u64()}%", "Done") }
+                            if !timing.is_empty() && stall == 0 && !timing.starts_with("(no progress") { spoon.kit.stat(mut v, k, "left", timing.replace("~", "About ").replace(" left", ""), "Time left") }
+                        }
+                    }
+                    if !p.detail.is_empty() { v.text("detail", p.detail, lk.mono) }
+                    if stall > 0 { v.text("stall", "No burner progress for ${fmt_duration(stall)}.", lk.bad) }
+                    spoon.kit.button(mut v, "pause", "Stop Before Next Burn", secondary(false), Msg.PauseBurn)
+                } else {
+                    if !a.burn.outcome.is_empty() { spoon.kit.status(mut v, k, "burn-result", a.burn.outcome, if a.burn.failed { .Bad } else { .Good }) }
+                    draw_ready(a, mut v, lk)
+                }
+            }
+        }
+    }
+}
+
+/// While the burner is idle: what is ready for a disc, and the buttons that burn it.
+priv fn draw_ready(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let tt = a.ov.totals
+    let queued = tt.queued_bytes.to_u64()
+    let budget = std.num.max(a.ov.disc_budget, 1)
+    let full = queued >= budget / 10 * 9
+    let busy = a.busy() && !a.copying()
+    if !a.ov.pending.is_empty() {
+        v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", k.hero)
+        spoon.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), Msg.Burn(false))
+        if a.ov.pending_state == "planned" || a.ov.pending_state == "built" {
+            v.text("undo-n", "Not burned yet. Putting it back deletes its image and keeps its files in the queue until there is a full disc's worth; nothing is copied again.", lk.muted)
+            spoon.kit.button(mut v, "undo", "Put ${a.ov.pending} Back in the Queue", secondary(a.busy()), Msg.Requeue(a.ov.pending.clone()))
+        }
+        return
+    }
+    if queued == 0 {
+        v.text("empty", "Nothing is waiting for a disc.", k.hero)
+        return
+    }
+    v.text("bytes", "${fmt_bytes(queued)} queued", k.hero)
+    v.row("stats", ui.Box { gap: 36.0 }) { mut v =>
+        spoon.kit.stat(mut v, k, "files", "${count(tt.queued, "file")}", "Waiting for a disc")
+        spoon.kit.stat(mut v, k, "capacity", fmt_bytes(budget), "Per disc")
+    }
+    spoon.kit.bar(mut v, "fill", (queued.to_f64() / budget.to_f64()).to_f32(), rgb(GREEN), 6.0)
+    if !full { v.text("wait", "Archive another drive to fill the disc, or burn a partial disc now.", lk.muted) }
+    v.row("go", ui.Box { gap: 10.0 }) { mut v =>
+        if full {
+            spoon.kit.button(mut v, "burn", "Burn Full Discs", primary(busy), Msg.Burn(false))
+        } else {
+            spoon.kit.button(mut v, "finish", "Burn Partial Disc Now", secondary(busy), Msg.Burn(true))
+        }
+    }
+}
+
+priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let tt = a.ov.totals
+    let queued = tt.queued_bytes.to_u64()
+    let cols = [spoon.kit.Col { title: "Disc", w: .Fixed { pt: 170.0 } }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 90.0 }, end: true }, spoon.kit.Col { title: "Status" }]
+    spoon.kit.section(mut v, k, "queue", "Disc Queue") { mut v =>
+        spoon.kit.table(mut v, k, "table", cols) { mut v =>
+            if !a.ov.pending.is_empty() {
+                spoon.kit.row(mut v, k, "pending", true, false) { mut v =>
+                    spoon.kit.cell_text(mut v, "disc", cols[0], a.ov.pending, k.strong)
+                    spoon.kit.cell_text(mut v, "size", cols[1], "—", k.muted)
+                    spoon.kit.cell_text(mut v, "state", cols[2], sentence(a.ov.pending_state), k.body)
+                }
+            }
+            if queued > 0 {
+                spoon.kit.row(mut v, k, "queued", true, false) { mut v =>
+                    spoon.kit.cell_text(mut v, "disc", cols[0], "Not planned yet", k.muted)
+                    spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(queued), k.body)
+                    spoon.kit.cell_text(mut v, "state", cols[2], if a.burn.active { "Waiting for another disc. You can copy a drive while the burner works." } else { "${count(tt.queued, "file")} waiting for a disc" }, k.muted)
+                }
+            }
+            if queued == 0 && a.ov.pending.is_empty() {
+                spoon.kit.row(mut v, k, "empty", true, false) { mut v => v.text("t", "Nothing is waiting for a disc.", k.muted) }
+            }
+        }
+        if a.limited { spoon.kit.note(mut v, k, "budget", "Spoon reserves 250 GB for disc images and the catalog. Copying waits for space and resumes after verification.") }
+    }
+}
+
+priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    if a.ov.discs.is_empty() { return }
+    let k = lk.k
+    let locked = a.busy() || a.burn.active
+    let cols = [spoon.kit.Col { title: "Disc", w: .Fixed { pt: 170.0 } }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 90.0 }, end: true }, spoon.kit.Col { title: "Verified" }, spoon.kit.Col { title: "", w: .Fixed { pt: 300.0 }, end: true }]
+    spoon.kit.section(mut v, k, "discs", "Disc History") { mut v =>
+        spoon.kit.table(mut v, k, "table", cols) { mut v =>
+            for d in a.ov.discs {
+                spoon.kit.row(mut v, k, "d-${d.label}", true, false) { mut v =>
+                    spoon.kit.cell_text(mut v, "disc", cols[0], d.label, k.strong)
+                    spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(d.used.to_u64()), k.body)
+                    spoon.kit.cell(mut v, "state", cols[2]) { mut v =>
+                        if d.state == "verified" {
+                            spoon.kit.status(mut v, k, "s", short_time(d.at), .Good)
+                        } else if d.state == "coaster" {
+                            spoon.kit.status(mut v, k, "s", "Set aside · ${short_time(d.at)}", .Bad)
+                        } else {
+                            spoon.kit.status(mut v, k, "s", "${sentence(d.state)} · ${short_time(d.at)}", .Plain)
+                        }
+                        if !d.recheck.is_empty() { v.text("check", d.recheck, if d.recheck.starts_with("Check failed") { lk.bad } else { lk.good }) }
+                        if d.state == "coaster" && !d.note.is_empty() { v.text("note", d.note, lk.mono) }
+                    }
+                    if d.state == "verified" {
+                        v.row("actions", ui.Box { w: cols[3].w, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                            spoon.kit.button(mut v, "verify", "Verify", small(locked), Msg.CheckDisc(d.label.clone()))
+                            print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
+                            if a.confirm_lost != d.label { spoon.kit.button(mut v, "lost", "Lost or Damaged…", small(locked), Msg.AskLost(d.label.clone())) }
+                        }
+                    }
+                }
+                if d.state == "verified" && a.confirm_lost == d.label {
+                    v.col("lost-${d.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
+                        v.text("t", "Mark ${d.label} lost or damaged?", lk.big)
+                        v.text("b", "Do this only when the disc is gone or no longer reads. Files that are on no other verified disc will show as not archived, and Spoon will ask you to connect their drives and archive them again for a new disc. This cannot be undone.", lk.body)
+                        v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                            spoon.kit.button(mut v, "cancel", "Cancel", secondary(false), Msg.CancelLost)
+                        }
+                        // A separate row keeps a double-click on the first button from confirming.
+                        spoon.kit.button(mut v, "lose", "Mark ${d.label} Lost", spoon.kit.Button { kind: .Danger, disabled: locked }, Msg.LoseDisc(d.label.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Archive ------------------------------------------------------------------------------
+
+priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let busy = a.busy()
+    for i in 0..a.copies.len() {
+        let c = a.copies[i]
+        if (c.running.is_empty() && c.outcome.is_empty()) || disc_job(c) { continue }
+        v.col("slot$i", ui.Box { gap: 14.0 }) { mut v => draw_copy(a, c, i, mut v, lk) }
+    }
+    draw_unread(a, mut v, lk, busy)
+    draw_drives(a, mut v, lk, a.free_slot() is .None)
 }
 
 /// One copy slot: its prompt or pick step, its progress, or how it ended.
@@ -285,29 +521,37 @@ priv fn draw_copy(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks) {
             v.text("p0", "Spoon needs you", lk.muted)
             v.text("p1", c.prompt, lk.big)
             v.row("p2", ui.Box { gap: 10.0 }) { mut v =>
-                ui.kit.button(mut v, "continue", "Continue", primary(false), .Dark, Msg.Continue(i))
-                ui.kit.button(mut v, "stop", "Stop", secondary(false), .Dark, Msg.StopRun(i))
+                spoon.kit.button(mut v, "continue", "Continue", primary(false), Msg.Continue(i))
+                spoon.kit.button(mut v, "stop", "Stop", secondary(false), Msg.StopRun(i))
             }
         }
     }
     if c.picking { draw_picker(a, c, i, mut v, lk) }
     if !c.running.is_empty() {
         v.col("job", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
+            let p = progress_parts(c.line)
+            let measured = p.fraction >= 0.0 && c.space_note.is_empty() && !c.picking
             v.row("j0", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                ui.kit.spinner(mut v, "spin", 16.0, rgb(BLUE))
-                v.text("jt", c.running, lk.heading)
+                if !measured { ui.kit.spinner(mut v, "spin", 16.0, rgb(BLUE)) }
+                v.text("jt", c.running, lk.big)
+                v.space()
+                if measured { v.text("pct", "${(p.fraction * 100.0).to_u64()}%", lk.big) }
             }
             draw_phases(c, mut v, lk)
-            let p = progress_parts(c.line)
             let took = if c.step_ns != 0 && a.now_ns > c.step_ns { " · ${fmt_duration(a.now_ns - c.step_ns)} elapsed" } else { "" }
             if !c.space_note.is_empty() {
                 v.text("storage", c.space_note, lk.skip)
             } else if c.picking {
                 v.text("pl", "Waiting for you to choose what to skip, above.", lk.body)
             } else if p.fraction >= 0.0 {
-                v.text("pl", "${(p.fraction * 100.0).to_u64()}%   ·   ${p.label}$took", lk.big)
-                progress_meter(mut v, p.fraction)
-                v.text("pd", p.detail, lk.body)
+                spoon.kit.bar(mut v, "bar", p.fraction, rgb(BLUE), 6.0)
+                v.row("pl", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.text("label", "${sentence(p.label)}$took", lk.muted)
+                    v.space()
+                    let timing = step_timing(p.detail, "", 0)
+                    if !timing.is_empty() { v.text("left", timing.replace("~", "About "), lk.muted) }
+                }
+                v.text("pd", p.detail, lk.mono)
             } else if !c.line.is_empty() {
                 v.text("pl", "${c.line}$took", lk.body)
             } else if c.prompt.is_empty() {
@@ -333,7 +577,7 @@ priv fn draw_copy(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks) {
                         "Stops before the next disc is burned. Burn again to pick up where it stopped."
                     }
                     v.row("pause-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                        ui.kit.button(mut v, "pause", "Pause", secondary(false), .Dark, Msg.Pause(i))
+                        spoon.kit.button(mut v, "pause", "Pause", secondary(false), Msg.Pause(i))
                         v.text("pause-note", note, lk.muted)
                     }
                 }
@@ -341,73 +585,23 @@ priv fn draw_copy(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks) {
             draw_log(c, mut v, lk, 8)
         }
     } else if !c.outcome.is_empty() {
-        v.col("outcome", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
-            // A pause is the person's choice, not a failure.
-            let paused = c.failed && c.outcome.starts_with("Paused.")
-            let incomplete = a.ov.waiting.any(|u| c.outcome.starts_with("${u.label}:"))
+        // A pause is the person's choice, not a failure.
+        let paused = c.failed && c.outcome.starts_with("Paused.")
+        let incomplete = a.ov.waiting.any(|u| c.outcome.starts_with("${u.label}:"))
+        if !c.failed && !c.keep_log && !incomplete {
+            spoon.kit.banner(mut v, lk.k, "outcome", .Good, false, "Finished: ${c.outcome}") { mut v =>
+                spoon.kit.button(mut v, "x", "Dismiss", spoon.kit.Button { kind: .Plain, small: true }, Msg.Dismiss(i))
+            }
+            return
+        }
+        v.col("outcome", ui.Box { gap: 8.0, style: if c.failed && !paused || incomplete { lk.warn } else { lk.card } }) { mut v =>
             v.row("o", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                v.text("o0", if paused { "Paused" } else if c.failed { "Stopped" } else if incomplete { "Copy incomplete" } else { "Finished" }, if paused { lk.body } else if c.failed || incomplete { lk.bad } else { lk.good })
+                v.text("o0", if paused { "Paused" } else if c.failed { "Stopped" } else if incomplete { "Copy incomplete" } else { "Finished" }, if paused { lk.heading } else if c.failed || incomplete { lk.bad } else { lk.good })
                 v.space()
-                v.text("x", "Dismiss", lk.link)
-                v.on_click(Msg.Dismiss(i))
+                spoon.kit.button(mut v, "x", "Dismiss", spoon.kit.Button { kind: .Plain, small: true }, Msg.Dismiss(i))
             }
             v.text("o1", c.outcome, lk.body)
             if c.failed || c.keep_log { draw_log(c, mut v, lk, 12) }
-        }
-    }
-}
-
-/// The phone page: on or off, and while on its address and a QR code of it.
-priv fn draw_phone(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    v.col("phone", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.text("h", "Phone progress page", lk.heading)
-            v.space()
-            v.col("toggle", ui.Box { w: .Fixed(228.0) }) { mut v =>
-                ui.kit.switch_compact(mut v, "on", "Share progress", a.web_on, Msg.PhonePage, .Dark)
-            }
-        }
-        if !a.web_on {
-            v.text("off", "View progress on the same network. Keep the read-only link private: it shows drive and file names.", lk.muted)
-            return
-        }
-        if !a.web_note.is_empty() { v.text("note", a.web_note, lk.skip) }
-        if a.web_url.is_empty() {
-            if a.web_note.is_empty() { v.text("wait", "Starting…", lk.muted) }
-            return
-        }
-        v.row("link", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-            if a.web_qr_n > 0 {
-                let n = a.web_qr_n
-                // A light square with four modules of margin, as phone cameras expect, drawn
-                // as boxes a whole number of points wide so no seams show between modules.
-                let unit = std.num.max(148 / (n + 8), 2).to_f32()
-                let white = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), pad: ui.Insets.all(unit * 4.0) })
-                let dark = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
-                v.col("qr", ui.Box { w: .Fixed(unit * (n + 8).to_f32()), gap: 0.0, style: white }) { mut v =>
-                    for r in 0..n {
-                        v.row("r$r", ui.Box { w: .Fixed(unit * n.to_f32()), h: .Fixed(unit), gap: 0.0 }) { mut v =>
-                            let col: u64 = 0
-                            while col < n {
-                                let start = col
-                                let on = a.web_qr[r * n + col] != 0
-                                while col < n && (a.web_qr[r * n + col] != 0) == on { col += 1 }
-                                let w = ui.Box { w: .Fixed(unit * (col - start).to_f32()), h: .Fixed(unit), style: if on { dark } else { ui.StyleId.none() } }
-                                v.rect("c$start", w)
-                            }
-                        }
-                    }
-                }
-            }
-            v.col("text", ui.Box { gap: 8.0 }) { mut v =>
-                v.text("scan", "Scan with your phone's camera, or open:", lk.body)
-                v.text("url", a.web_url, lk.mono)
-                v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
-                    ui.kit.button(mut v, "copy", "Copy link", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: false }, .Dark, Msg.PhoneCopy)
-                    ui.kit.button(mut v, "new", "New link", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: false }, .Dark, Msg.PhoneNewLink)
-                }
-                v.text("who", "Bookmark it: the link stays the same until you press New link. Anyone on your network with it can see progress and file names, and New link stops the old one working. The phone must be on the same Wi-Fi as this Mac.", lk.muted)
-            }
         }
     }
 }
@@ -422,6 +616,7 @@ priv fn share(part: u64, whole: u64) -> str {
 
 /// Most picks the review list shows; the rest are summed.
 priv const CHOSEN_SHOWN: u64 = 40
+
 /// Width of the size bars, in points.
 priv const BAR_W: f32 = 120.0
 
@@ -452,9 +647,9 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
             }
         }
         v.row("go", ui.Box { gap: 10.0 }) { mut v =>
-            ui.kit.button(mut v, "copy", if p.picks == 0 { "Copy everything" } else { "Start copying" }, primary(false), .Dark, Msg.Continue(i))
-            if p.picks > 0 { ui.kit.button(mut v, "keep", "Keep everything", secondary(false), .Dark, Msg.PickClear(i)) }
-            ui.kit.button(mut v, "stop", "Stop", secondary(false), .Dark, Msg.StopRun(i))
+            spoon.kit.button(mut v, "copy", if p.picks == 0 { "Copy Everything" } else { "Start Copying" }, primary(false), Msg.Continue(i))
+            if p.picks > 0 { spoon.kit.button(mut v, "keep", "Keep Everything", secondary(false), Msg.PickClear(i)) }
+            spoon.kit.button(mut v, "stop", "Stop", secondary(false), Msg.StopRun(i))
         }
         // The nearest skipped folder at or above the open folder: the one that skips it, or the
         // one it is kept from.
@@ -475,12 +670,12 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
             let total = if p.folder_left == 0 && p.folder_bytes > 0 { "${fmt_bytes(p.folder_bytes)} skipped" } else if p.folder_left < p.folder_bytes { "${fmt_bytes(p.folder_left)} of ${fmt_bytes(p.folder_bytes)} kept" } else { fmt_bytes(p.folder_bytes) }
             v.text("total", total, if p.folder_left < p.folder_bytes { lk.skip } else { lk.muted })
             // Skipping or keeping the open folder from inside it, after looking at what it holds.
-            let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
+            let small = spoon.kit.Button { small: true }
             if p.folder != 0 {
                 if p.folder_inside {
-                    ui.kit.button(mut v, "keepf", "Keep this folder", small, .Dark, Msg.PickToggle(i, p.folder))
+                    spoon.kit.button(mut v, "keepf", "Keep This Folder", small, Msg.PickToggle(i, p.folder))
                 } else {
-                    ui.kit.button(mut v, "skipf", "Skip this folder", small, .Dark, Msg.PickToggle(i, p.folder))
+                    spoon.kit.button(mut v, "skipf", "Skip This Folder", small, Msg.PickToggle(i, p.folder))
                 }
             }
         }
@@ -501,8 +696,8 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                 v.row("r${r.node}", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     v.col("tick", ui.Box { w: .Fixed { pt: 26.0 } }) { mut v =>
                         // Ticked when all of it is skipped, a dash when only some of it is.
-                        let st = if skipped && r.left == 0 { ui.kit.CheckState.Checked } else if r.left == r.bytes && !skipped { ui.kit.CheckState.Unchecked } else { ui.kit.CheckState.Indeterminate }
-                        ui.kit.checkbox(mut v, "c", "", st, Msg.PickToggle(i, r.node), .Dark)
+                        let st = if skipped && r.left == 0 { spoon.kit.Check.Checked } else if r.left == r.bytes && !skipped { spoon.kit.Check.Unchecked } else { spoon.kit.Check.Indeterminate }
+                        spoon.kit.checkbox(mut v, "c", "", st, Msg.PickToggle(i, r.node))
                     }
                     let name_st = if skipped { lk.muted } else { lk.body }
                     if r.dir {
@@ -567,32 +762,13 @@ priv fn draw_picker(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks)
                         v.space()
                         let size = if keeping { "keeping ${fmt_bytes(ch.left)}" } else if ch.left > 0 { "${fmt_bytes(ch.bytes - ch.left)} skipped · ${fmt_bytes(ch.left)} kept inside" } else if ch.dir { "${count(ch.files.to_i64(), "file")} · ${fmt_bytes(ch.bytes - ch.copied)}" } else { fmt_bytes(ch.bytes - ch.copied) }
                         v.text("s", size, if keeping { lk.good } else { lk.muted })
-                        let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }
-                        ui.kit.button(mut v, "keep", if keeping { "Skip" } else { "Keep" }, small, .Dark, Msg.PickToggle(i, ch.node))
+                        let small = spoon.kit.Button { small: true }
+                        spoon.kit.button(mut v, "keep", if keeping { "Skip" } else { "Keep" }, small, Msg.PickToggle(i, ch.node))
                     }
                 }
                 if more > 0 { v.text("more", "and ${count(more.to_i64(), "more item")} (${fmt_bytes(more_bytes)})", lk.muted) }
             }
         }
-    }
-}
-
-/// The label printer's one setting: the length of the labels on its roll.
-priv fn draw_labels(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    v.col("labels", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
-        v.text("h", "Labels · NIIMBOT D11", lk.heading)
-        v.text("b", "Label drives when you name them and discs after verification. Stick labels on the case or sleeve, never on the disc.", lk.body)
-        v.row("len", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text("l", "Label length", lk.body)
-            let names: Vec<str> = []
-            let at: u64 = 0
-            for i in 0..LABEL_LENGTHS.len() {
-                names.push("${LABEL_LENGTHS[i]} mm")
-                if LABEL_LENGTHS[i] == a.label_mm { at = i }
-            }
-            ui.kit.segments(mut v, "mm", names, at, 300.0, .Dark, { i => Msg.LabelLength(LABEL_LENGTHS[i]) })
-        }
-        v.text("n", "Use the length on the roll (12 × 40 mm means 40 mm). Turn on the printer and disconnect the NIIMBOT phone app first.", lk.muted)
     }
 }
 
@@ -632,30 +808,42 @@ priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
                 v.text("b", "Keep the original. Archive ${u.source} again to retry the unreadable items.", lk.body)
             }
             v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                ui.kit.button(mut v, "show", "Review copy problems", secondary(false), .Dark, Msg.ShowUnread(u.id))
+                spoon.kit.button(mut v, "show", "Review Copy Problems", secondary(false), Msg.ShowUnread(u.id))
                 if confirming {
-                    ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.CancelOmit)
+                    spoon.kit.button(mut v, "cancel", "Cancel", secondary(false), Msg.CancelOmit)
                 } else {
                     v.space()
-                    ui.kit.button(mut v, "ask", "Archive ${u.label} without these items…", secondary(busy), .Dark, Msg.AskOmit(u.clone()))
+                    spoon.kit.button(mut v, "ask", "Archive ${u.label} Without These Items…", secondary(busy), Msg.AskOmit(u.clone()))
                 }
             }
             // A separate row keeps a double-click on the first button from confirming.
             if confirming {
-                ui.kit.button(mut v, "accept", "Leave out ${count(u.problems, "item")}", ui.kit.ButtonStyle { kind: .Danger, disabled: busy }, .Dark, Msg.Accept(u.clone()))
+                spoon.kit.button(mut v, "accept", "Leave Out ${count(u.problems, "Item")}", spoon.kit.Button { kind: .Danger, disabled: busy }, Msg.Accept(u.clone()))
             }
         }
     }
 }
 
-/// `full`: every copy slot is taken, so no other drive can start yet.
+/// `full`: every copy slot is taken, so no other drive can start yet. Drives on this Mac
+/// come first, then each companion's, in a table of their own.
 priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
-    v.col("drives", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
-        v.text("h", "Mounted drives", lk.heading)
-        let readable = a.volumes.filter(|x| x.problem.is_empty())
-        let unreadable = a.volumes.filter(|x| !x.problem.is_empty())
+    let hosts: Vec<str> = [""]
+    for x in a.volumes { if !hosts.contains(x.host) { hosts.push(x.host.clone()) } }
+    for h in 0..hosts.len() {
+        let host = hosts[h].clone()
+        v.col_ix(h, ui.Box {}) { mut v => draw_drive_group(a, host, mut v, lk, full) }
+    }
+}
+
+priv fn draw_drive_group(a: App, host: str, mut v: ui.View<Msg>, lk: Looks, full: bool) {
+    let k = lk.k
+    let cols = [spoon.kit.Col { title: "Drive" }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 290.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 236.0 }, end: true }]
+    spoon.kit.section(mut v, k, "drives", if host.is_empty() { "Drives on This Mac" } else { "Drives on $host" }) { mut v =>
+        spoon.kit.table(mut v, k, "table", cols) { mut v =>
+        let readable = a.volumes.filter(|x| x.host == host && x.problem.is_empty())
+        let unreadable = a.volumes.filter(|x| x.host == host && !x.problem.is_empty())
         if readable.is_empty() {
-            v.text("none", "Plug in an old drive. It shows up here as soon as macOS mounts it.", lk.muted)
+            spoon.kit.row(mut v, k, "none", true, false) { mut v => v.text("t", "Plug in an old drive. It shows up here as soon as macOS mounts it.", lk.muted) }
         }
         // Drives Spoon cannot archive wait behind a toggle below the others.
         let shown = readable.clone()
@@ -663,11 +851,10 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
         for i in 0..shown.len() {
             let vol = shown[i].clone()
             if i == readable.len() { unreadable_toggle(a, mut v, unreadable.len()) }
-            v.row("v-${vol.path}", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            spoon.kit.row(mut v, k, "v-${vol.path}", true, false) { mut v =>
                 let copying = a.copies.any(|c| !c.running.is_empty() && c.source == vol.path)
-                v.col("n", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                    v.text("name", vol.name, lk.body)
-                    if !vol.detail.is_empty() { v.text("detail", vol.detail, lk.muted) }
+                spoon.kit.cell_two(mut v, k, "n", cols[0], vol.name, vol.detail, lk.k.strong)
+                v.col("st", ui.Box { w: cols[1].w, gap: 2.0 }) { mut v =>
                     let note = if !vol.problem.is_empty() { "Spoon cannot archive this: ${vol.problem}" } else if copying { vol.label.clone() } else { match vol.state {
                         "" => "Not archived yet",
                         "ingesting" => "${vol.label}: not finished. Archive it again to resume or retry missing files.",
@@ -682,13 +869,15 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                 // A copied drive can be archived again to copy what was skipped.
                 let again = vol.state != "" && vol.state != "ingesting"
                 let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
-                if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
-                if copying {
-                    v.text("copying", "Archive in progress", lk.muted)
-                } else {
-                    if vol.mounted { ui.kit.button(mut v, "unmount", "Unmount", secondary(!a.companion.doing.is_empty()), .Dark, Msg.CompanionUnmount(vol.uuid.clone(), vol.name.clone())) }
-                    if a.picked != vol.path && vol.problem.is_empty() && (!again || left > 0) {
-                        ui.kit.button(mut v, "pick", if again { "Archive again…" } else { "Archive…" }, secondary(full), .Dark, Msg.Pick(vol.path.clone()))
+                v.row("act", ui.Box { w: cols[2].w, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                    if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
+                    if copying {
+                        v.text("copying", "Archive in progress", lk.muted)
+                    } else {
+                        if vol.mounted { spoon.kit.button(mut v, "unmount", "Unmount", small(!a.companion.doing.is_empty()), Msg.CompanionUnmount(vol.uuid.clone(), vol.name.clone())) }
+                        if a.picked != vol.path && vol.problem.is_empty() && (!again || left > 0) {
+                            spoon.kit.button(mut v, "pick", if again { "Archive Again…" } else { "Archive…" }, small(full), Msg.Pick(vol.path.clone()))
+                        }
                     }
                 }
             }
@@ -700,8 +889,8 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                     } else {
                         v.text("ph", "Print or write the label on ${vol.name}. Spoon copies files to this Mac first, then queues them for disc.", lk.body)
                     }
-                    let st = if a.choose || again { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }
-                    if !again { ui.kit.checkbox(mut v, "choose", "After the scan, let me choose files and folders to skip", st, Msg.Choose, .Dark) }
+                    let st = if a.choose || again { spoon.kit.Check.Checked } else { spoon.kit.Check.Unchecked }
+                    if !again { spoon.kit.checkbox(mut v, "choose", "After the scan, let me choose files and folders to skip", st, Msg.Choose) }
                     // A new partition's label is the drive's name and its number, shown apart.
                     let (vols, taken) = a.naming()
                     let parts = if again || !vol.label.is_empty() { Vec.new<Partition>() } else { disk_labels(vols, taken, a.picked, a.label) }
@@ -725,9 +914,9 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                         }
                         // A partition named without a number has to be renamed first (see `draw_partitions`).
                         let rename_first = parts.any(|p| !p.rename.is_empty() && p.path != a.picked)
-                        ui.kit.button(mut v, "go", if again { "Scan again" } else if a.choose { "Start scanning" } else { "Start copying" }, primary(full || rename_first), .Dark, Msg.Start)
-                        ui.kit.button(mut v, "print", "Print label", secondary(a.print_state == LABEL_WORKING), .Dark, Msg.PrintNewLabel)
-                        ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.Unpick)
+                        spoon.kit.button(mut v, "go", if again { "Scan Again" } else if a.choose { "Start Scanning" } else { "Start Copying" }, primary(full || rename_first), Msg.Start)
+                        spoon.kit.button(mut v, "print", "Print Label", secondary(a.print_state == LABEL_WORKING), Msg.PrintNewLabel)
+                        spoon.kit.button(mut v, "cancel", "Cancel", secondary(false), Msg.Unpick)
                     }
                     if !a.label_note.is_empty() { v.text("pn", a.label_note, lk.bad) }
                     if !parts.is_empty() { draw_partitions(a, parts, vols, fixed, mut v, lk) }
@@ -735,13 +924,14 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
             }
         }
         if !a.show_unreadable && !unreadable.is_empty() { unreadable_toggle(a, mut v, unreadable.len()) }
+        }
     }
 }
 
 priv fn unreadable_toggle(a: App, mut v: ui.View<Msg>, n: u64) {
     let what = if n == 1 { "1 unreadable drive" } else { "$n unreadable drives" }
     let label = if a.show_unreadable { "Hide $what ⌄" } else { "View $what ›" }
-    ui.kit.button(mut v, "unreadable", label, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 8.0 }, .Dark, Msg.Unreadable)
+    spoon.kit.button(mut v, "unreadable", label, spoon.kit.Button { kind: .Plain, small: true }, Msg.Unreadable)
 }
 
 /// The drive name the picked partition must have, because another partition on its disk was
@@ -770,7 +960,7 @@ priv fn draw_partitions(a: App, parts: [Partition], vols: [Volume], fixed: str, 
             v.text("t", "Rename ${p.label} to ${p.rename} first", lk.big)
             v.text("b", "${p.label} is another partition on this disk (${p.name}, $now). A name without a number is a drive of its own, so the other partitions cannot be ${p.label}.2 and so on beside it. As ${p.rename}, it shares the drive name ${p.label} with them.", lk.body)
             v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                ui.kit.button(mut v, "rename", "Rename to ${p.rename}", primary(a.busy() || a.burn.active), .Dark, Msg.RenameTo(p.label.clone(), p.rename.clone()))
+                spoon.kit.button(mut v, "rename", "Rename to ${p.rename}", primary(a.busy() || a.burn.active), Msg.RenameTo(p.label.clone(), p.rename.clone()))
                 let note = if copying { "Spoon renames it once its copy finishes, or after you pause it." } else if a.busy() || a.burn.active { "Spoon renames it once nothing is copying or burning." } else { "Its files, staged copies and skip choices move with it. Discs already made keep the old name in their own inventory." }
                 v.text("n", note, lk.muted)
             }
@@ -785,164 +975,13 @@ priv fn draw_partitions(a: App, parts: [Partition], vols: [Volume], fixed: str, 
     v.text("parts", "This disk has ${parts.len()} partitions, all under the drive name $base: ${std.text.join(names, ", ")}. $why Print label makes one label for the drive that lists them all.", lk.muted)
 }
 
-/// Setting up the Linux companion, and how it is doing.
-priv fn draw_companion(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    let cv = a.companion
-    v.col("companion", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
-        v.text("h", "Linux companion", lk.heading)
-        if cv.host.is_empty() {
-            v.text("what", "Mac can’t read a drive? Connect it to a Linux computer on your network. Spoon reads it over SSH without writing to it.", lk.muted)
-            v.row("set", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                v.text("label", "Host name", lk.body)
-                v.field("host", "mini.local", a.companion_input, ui.FieldSpec { w: .Fixed { pt: 260.0 }, style: lk.field }, { move s => Msg.CompanionHost(s) })
-                ui.kit.button(mut v, "setup", "Set up", secondary(a.companion_input.trim().is_empty()), .Dark, Msg.CompanionSetup)
-            }
-        } else {
-            let n = cv.devices.len().to_i64()
-            let (text, style) = if cv.status == "connected" {
-                ("Connected to ${cv.host} · spoon-agent ${cv.version} · ${count(n, "drive")} plugged in", lk.good)
-            } else if cv.status == "confirm" {
-                ("Check ${cv.host}'s host key before Spoon connects", lk.body)
-            } else if cv.status == "failed" && cv.reached {
-                ("Cannot reach ${cv.host}: ${cv.note}", lk.bad)
-            } else if cv.status == "failed" {
-                ("Waiting for ${cv.host} to be set up (${cv.note})", lk.muted)
-            } else {
-                ("Connecting to ${cv.host}…", lk.muted)
-            }
-            v.text("status", text, style)
-            let by_hand = cv.outdated() && !cv.self_update && cv.doing.is_empty()
-            if !cv.doing.is_empty() {
-                v.text("doing", cv.doing, lk.muted)
-            } else if cv.outdated() {
-                let older = "spoon-agent ${cv.version} on ${cv.host} is older than this Spoon (${AGENT_VERSION})."
-                if a.copying_from(cv.host) {
-                    v.text("old", "$older Update it once the copy from ${cv.host} finishes.", lk.body)
-                } else if by_hand {
-                    v.text("old", "$older It is too old to update itself, so run the command below on ${cv.host} once more, in a terminal there. After that, Spoon updates it for you.", lk.body)
-                } else {
-                    v.text("old", "$older Spoon can download the new one from its GitHub release, check it against the release's checksum, and replace it. Your drives and the trusted key stay as they are.", lk.body)
-                    ui.kit.button(mut v, "update", "Update companion", primary(false), .Dark, Msg.CompanionUpdate)
-                }
-            }
-            // An unmount's result shows beside its drive (see `draw_drives`).
-            if !cv.said.is_empty() && cv.said_uuid.is_empty() { v.text("said", cv.said, if cv.said_ok { lk.good } else { lk.bad }) }
-            if (!cv.reached || by_hand) && !cv.public_key.is_empty() {
-                if !by_hand { v.text("i1", "Run this once on ${cv.host}, in a terminal there. It installs Spoon's agent and the tools to read Linux file systems, and lets this Mac's own key, and no other, start the agent:", lk.body) }
-                v.text("cmd", install_command(cv.public_key), lk.mono)
-                ui.kit.button(mut v, "copy", "Copy command", secondary(false), .Dark, Msg.CompanionCopy)
-            }
-            if cv.status == "confirm" && !cv.offered.is_empty() {
-                v.text("ask", "When the command finishes, it prints this machine's host key. Trust it only if it shows the same fingerprint as this one. If they differ, something else answered as ${cv.host}.", lk.body)
-                v.text("offered", cv.fingerprint, lk.mono)
-                ui.kit.button(mut v, "trust", "Trust this key", primary(false), .Dark, Msg.CompanionTrust)
-            } else if !cv.fingerprint.is_empty() {
-                v.text("fp", "${cv.host}'s host key is ${cv.fingerprint}. Spoon refuses to connect if it changes.", lk.muted)
-            }
-            ui.kit.button(mut v, "forget", "Forget ${cv.host}", secondary(false), .Dark, Msg.CompanionForget)
-        }
-    }
-}
-
-priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
-    let tt = a.ov.totals
-    let queued = tt.queued_bytes.to_u64()
-    let budget = std.num.max(a.ov.disc_budget, 1)
-    let full = queued >= budget / 10 * 9
-    v.col("queue", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.text("h", "Disc queue", lk.heading)
-            v.space()
-            if !a.busy() && !a.burn.active {
-                v.col("toggle", ui.Box { w: .Fixed(206.0) }) { mut v =>
-                    ui.kit.switch_compact(mut v, "limit", "1 TB storage budget", a.limited, Msg.LimitStorage, .Dark)
-                }
-            }
-        }
-        if a.limited { v.text("budget", "Spoon reserves 250 GB for disc images and the catalog. Copying waits for space and resumes after verification.", lk.muted) }
-        if a.burn.active {
-            v.text("pending", "${fmt_bytes(queued)} waiting for another disc. You can copy a drive while the burner works.", lk.body)
-        } else if !a.ov.pending.is_empty() {
-            v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", lk.body)
-            ui.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), .Dark, Msg.Burn(false))
-            if a.ov.pending_state == "planned" || a.ov.pending_state == "built" {
-                v.text("undo-n", "Not burned yet. Putting it back deletes its image and keeps its files in the queue until there is a full disc's worth; nothing is copied again.", lk.muted)
-                ui.kit.button(mut v, "undo", "Put ${a.ov.pending} back in the queue", secondary(busy || a.busy()), .Dark, Msg.Requeue(a.ov.pending.clone()))
-            }
-        } else if queued == 0 {
-            v.text("empty", "Nothing is waiting for a disc.", lk.muted)
-        } else {
-            v.row("q", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                v.text("bytes", "${fmt_bytes(queued)} queued", lk.big)
-                v.text("files", count(tt.queued, "file"), lk.muted)
-                v.space()
-                v.text("capacity", "${fmt_bytes(budget)} per disc", lk.muted)
-            }
-            progress_meter(mut v, (queued.to_f64() / budget.to_f64()).to_f32())
-            if !full { v.text("wait", "Archive another drive to fill the disc, or burn a partial disc now.", lk.muted) }
-        }
-        v.row("tools", ui.Box { gap: 10.0 }) { mut v =>
-            if !a.burn.active && a.ov.pending.is_empty() && queued > 0 {
-                if full {
-                    ui.kit.button(mut v, "burn", "Burn full discs", primary(busy), .Dark, Msg.Burn(false))
-                } else {
-                    ui.kit.button(mut v, "finish", "Burn partial disc now", secondary(busy), .Dark, Msg.Burn(true))
-                }
-                v.space()
-            }
-            ui.kit.button(mut v, "verify", "Verify existing disc", secondary(busy || a.busy()), .Dark, Msg.CheckDisc(""))
-            ui.kit.button(mut v, "doctor", "Check the burner", secondary(busy || a.busy()), .Dark, Msg.Doctor)
-        }
-    }
-}
-
-priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    if a.ov.discs.is_empty() { return }
-    v.col("discs", ui.Box { gap: 10.0, style: lk.card }) { mut v =>
-        v.text("h", "Disc history", lk.heading)
-        for d in a.ov.discs {
-            v.row("d-${d.label}", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                v.text("l", d.label, lk.body)
-                let st = if d.state == "verified" { lk.good } else if d.state == "coaster" { lk.bad } else { lk.muted }
-                v.text_box("s", if d.state == "coaster" { "set aside" } else { d.state }, .Fixed(92.0), .Hug, st)
-                v.text_box("u", fmt_bytes(d.used.to_u64()), .Fixed(86.0), .Hug, lk.muted)
-                v.text("a", short_time(d.at), lk.muted)
-                if d.state == "verified" {
-                    if !d.recheck.is_empty() { v.text("check", d.recheck, if d.recheck.starts_with("Check failed") { lk.bad } else { lk.good }) }
-                    v.space()
-                    ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.busy() || a.burn.active }, .Dark, Msg.CheckDisc(d.label.clone()))
-                    print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
-                    if a.confirm_lost != d.label {
-                        ui.kit.button(mut v, "lost", "Lost or damaged…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.busy() || a.burn.active }, .Dark, Msg.AskLost(d.label.clone()))
-                    }
-                }
-            }
-            if d.state == "verified" && a.confirm_lost == d.label {
-                v.col("lost-${d.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
-                    v.text("t", "Mark ${d.label} lost or damaged?", lk.big)
-                    v.text("b", "Do this only when the disc is gone or no longer reads. Files that are on no other verified disc will show as not archived, and Spoon will ask you to connect their drives and archive them again for a new disc. This cannot be undone.", lk.body)
-                    v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                        ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.CancelLost)
-                    }
-                    // A separate row keeps a double-click on the first button from confirming.
-                    ui.kit.button(mut v, "lose", "Mark ${d.label} lost", ui.kit.ButtonStyle { kind: .Danger, disabled: a.busy() || a.burn.active }, .Dark, Msg.LoseDisc(d.label.clone()))
-                }
-            }
-            if d.state == "coaster" && !d.note.is_empty() { v.text("n-${d.label}", d.note, lk.mono) }
-        }
-    }
-}
-
 priv fn restore_button(a: App, mut v: ui.View<Msg>, title: str, drive: str, path: str) {
-    let style = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.busy() || a.burn.active }
-    ui.kit.button(mut v, "restore", title, style, .Dark, Msg.Restore(drive.clone(), path.clone()))
+    let style = small(a.busy() || a.burn.active)
+    spoon.kit.button(mut v, "restore", title, style, Msg.Restore(drive.clone(), path.clone()))
 }
 
 priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    v.row("searchbar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        v.field("search", "Search all drives by path or filter, e.g. type:image drive:HDD-001", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
-        ui.kit.button(mut v, "advanced", if a.advanced { "Hide advanced" } else { "Advanced search" }, secondary(false), .Dark, Msg.Advanced)
-    }
+    let k = lk.k
     if a.advanced { draw_advanced(a, mut v, lk) }
     let typed = (try parse_query(a.query)) is .Ok(q) && q.uses_types()
     if a.fill >= 0.0 && (typed || a.advanced) {
@@ -953,86 +992,26 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.text("query-error", a.query_error, lk.bad)
             return
         }
-        v.col("hits", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
-            if a.hits.is_empty() { v.text("none", "No matches. Words match the starts of words in paths; filters must all match.", lk.muted) }
-            else { v.text("head", "Search results", lk.heading) }
-            for i in 0..a.hits.len() {
-                let h = a.hits[i]
-                v.row("h$i", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                    v.col("p", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                        v.text("path", std.path.file_name(h.path) ?? h.path.clone(), lk.body)
-                        let when = if h.mtime_ns == 0 { "" } else { " · modified ${day_text(h.mtime_ns)}" }
-                        v.text("w", "${h.drive}/${parent_prefix(h.path)}  ·  ${fmt_bytes(h.size.to_u64())}$when", lk.muted)
-                    }
-                    v.text("location", where_text(h.state, h.discs), if h.state == "verified" { lk.good } else { lk.muted })
-                    if h.state == "verified" { restore_button(a, mut v, "Restore…", h.drive, h.path) }
-                }
-                v.on_click(Msg.OpenHit(i))
-            }
-            if a.hits.len().to_i64() >= SEARCH_MAX {
-                v.text("more", "Showing the first $SEARCH_MAX matches. Add words or filters to narrow the search.", lk.muted)
-            }
-        }
+        draw_hits(a, mut v, lk)
         return
     }
     if a.drive_id == 0 {
-        v.col("drives", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
-            if a.disc.is_empty() {
-                v.text("h", "Drives", lk.heading)
-            } else {
-                v.row("h", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                    v.text("t", "Drives with files on ${a.disc}", lk.heading)
-                    v.space()
-                    v.text("files", "Search its files", lk.link)
-                    v.on_click(Msg.SearchDisc(a.disc.clone()))
-                    v.text("all", "Show all drives", lk.link)
-                    v.on_click(Msg.AllDrives)
-                }
-            }
-            if a.ov.drives.is_empty() { v.text("none", "No drives yet. Archive one from the Archive tab.", lk.muted) }
-            for d in a.ov.drives {
-                if !a.disc.is_empty() && !a.disc_drives.contains(d.id) { continue }
-                v.row("d${d.id}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                    v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                        v.text("l", d.label, lk.heading)
-                        v.text("s", d.source, lk.muted)
-                        for u in a.ov.unread {
-                            if u.drive_id == d.id { v.text("u", "${count(u.n, "copy problem")}", lk.bad) }
-                        }
-                        for p in a.ov.picked {
-                            if p.drive_id == d.id { v.text("p", "${count(p.n, "item")} you left out", lk.skip) }
-                        }
-                    }
-                    v.col("size", ui.Box { w: .Fixed(120.0), gap: 3.0, align: .End }) { mut v =>
-                        v.text("bytes", fmt_bytes(d.bytes.to_u64()), lk.body)
-                        v.text("files", count(d.files, "file"), lk.muted)
-                    }
-                    v.text_box("state", drive_state_text(d.state), .Fixed(180.0), .Hug, if d.state == "backed_up" { lk.good } else { lk.muted })
-                    v.text("open", "›", lk.link)
-                }
-                v.on_click(Msg.OpenDrive(d.id))
-            }
-        }
+        draw_drive_table(a, mut v, lk)
         return
     }
-    v.row("crumbs", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        v.text("all", "Drives", lk.link)
-        v.on_click(Msg.Crumb(-1))
-        v.text("s0", "›", lk.muted)
-        v.text("root", a.drive_label, lk.link)
-        v.on_click(Msg.Crumb(0))
-        let depth: i64 = 0
-        for part in a.folder.split("/") {
-            if part.is_empty() { continue }
-            depth += 1
-            v.text("s$depth", "›", lk.muted)
-            v.text("c$depth", part, lk.link)
-            v.on_click(Msg.Crumb(depth))
+    if !a.folder.is_empty() {
+        v.row("crumbs", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.text("root", a.drive_label, lk.link)
+            v.on_click(Msg.Crumb(0))
+            let depth: i64 = 0
+            for part in a.folder.split("/") {
+                if part.is_empty() { continue }
+                depth += 1
+                v.text("s$depth", "›", lk.muted)
+                v.text("c$depth", part, lk.link)
+                v.on_click(Msg.Crumb(depth))
+            }
         }
-        v.space()
-        restore_button(a, mut v, if a.folder.is_empty() { "Restore drive…" } else { "Restore folder…" }, a.drive_label, a.folder)
-        print_button(a, mut v, "print", Msg.PrintLabel(a.drive_label.clone()))
-        ui.kit.button(mut v, "rename", "Rename…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.rename_from == a.drive_label }, .Dark, Msg.RenameOpen(a.drive_label.clone()))
     }
     if a.rename_from == a.drive_label { draw_rename(a, mut v, lk) }
     let l = a.listing
@@ -1070,47 +1049,150 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             }
         }
     }
-    if l.ignored > 0 {
-        let what = "${count(l.ignored, "ignored item")} (skip rules, links, empty folders)"
-        v.text("ignored", if a.show_ignored { "Showing $what. View › Show Ignored Items hides them." } else { "$what hidden. View › Show Ignored Items lists them." }, lk.muted)
-    }
-    v.col("list", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
-        if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() { v.text("none", "This folder is empty.", lk.muted) }
+    let cols = [spoon.kit.Col { title: "Name" }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 110.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 240.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 84.0 }, end: true }]
+    spoon.kit.table(mut v, k, "list", cols) { mut v =>
+        if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() {
+            spoon.kit.row(mut v, k, "none", true, false) { mut v => v.text("t", "This folder is empty.", lk.muted) }
+        }
         for f in l.folders {
-            v.row("f-${f.name}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                v.text("n", "${f.name}  ›", lk.link)
-                v.space()
-                v.text("s", "${count(f.files, "file")} · ${fmt_bytes(f.bytes.to_u64())}", lk.muted)
+            spoon.kit.list_row(mut v, k, "f-${f.name}", true, true) { mut v =>
+                v.row("n", ui.Box { w: cols[0].w, gap: 10.0, align: .Center }) { mut v =>
+                    v.system_symbol("icon", "folder.fill", 18.0, 15.0, 1u8, .Color { color: rgb(BLUE) })
+                    v.text("t", f.name, k.body)
+                }
+                spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(f.bytes.to_u64()), k.body)
+                spoon.kit.cell_text(mut v, "state", cols[2], count(f.files, "file"), k.muted)
+                v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => v.system_symbol("go", "chevron.right", 14.0, 12.0, 1u8, .Color { color: rgb(spoon.kit.TERTIARY) }) }
             }
             v.on_click(Msg.Into(f.name.clone()))
         }
         for f in l.files {
-            v.row("x-${f.name}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                v.text("n", f.name, lk.body)
-                v.space()
-                v.text("s", "${fmt_bytes(f.size.to_u64())} · ${where_text(f.state, f.discs)}", lk.muted)
-                if f.state == "verified" { restore_button(a, mut v, "Restore…", a.drive_label, "${a.folder}${f.name}") }
+            spoon.kit.list_row(mut v, k, "x-${f.name}", true, false) { mut v =>
+                v.row("n", ui.Box { w: cols[0].w, gap: 10.0, align: .Center }) { mut v =>
+                    v.system_symbol("icon", "doc", 18.0, 15.0, 1u8, .Color { color: rgb(spoon.kit.SECONDARY) })
+                    v.text("t", f.name, k.body)
+                }
+                spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(f.size.to_u64()), k.body)
+                spoon.kit.cell_text(mut v, "state", cols[2], sentence(where_text(f.state, f.discs)), if f.state == "verified" { k.body } else { k.muted })
+                v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v =>
+                    if f.state == "verified" { restore_button(a, mut v, "Restore…", a.drive_label, "${a.folder}${f.name}") }
+                }
             }
         }
         for s in l.skipped {
             let bad = unread_kind(s.kind)
-            v.row("k-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+            spoon.kit.list_row(mut v, k, "k-${s.path}", true, false) { mut v =>
                 // HFS+ hides its bookkeeping behind NUL characters, which macOS shows as ␀.
-                v.text("n", s.path.replace("\u{0}", "").replace("\u{2400}", ""), if bad { lk.body } else { lk.muted })
-                v.space()
-                if bad {
-                    v.text("s", s.reason, lk.bad)
-                } else if s.kind == "picked" {
-                    v.text("s", "${s.reason} · ${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.skip)
-                } else {
-                    v.text("s", "left out: ${s.reason} · ${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.muted)
+                v.row("n", ui.Box { w: cols[0].w, gap: 10.0, align: .Center }) { mut v =>
+                    v.system_symbol("icon", if bad { "exclamationmark.triangle" } else { "minus.circle" }, 18.0, 15.0, 1u8, .Color { color: if bad { rgb(RED) } else { rgb(spoon.kit.TERTIARY) } })
+                    v.text("t", s.path.replace("\u{0}", "").replace("\u{2400}", ""), if bad { k.body } else { k.muted })
                 }
+                spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(s.bytes.to_u64()), k.muted)
+                if bad {
+                    spoon.kit.cell_text(mut v, "state", cols[2], s.reason, lk.bad)
+                } else if s.kind == "picked" {
+                    spoon.kit.cell_text(mut v, "state", cols[2], "${s.reason} · ${count(s.files, "file")}", lk.skip)
+                } else {
+                    spoon.kit.cell_text(mut v, "state", cols[2], "left out: ${s.reason} · ${count(s.files, "file")}", k.muted)
+                }
+                v.spacer("act", cols[3].w, .Fixed { pt: 1.0 })
             }
         }
         if l.folders.len().to_i64() >= LIST_MAX || l.files.len().to_i64() >= LIST_MAX {
-            v.text("more", "Showing the first $LIST_MAX; search to find the rest.", lk.muted)
+            spoon.kit.row(mut v, k, "more", true, false) { mut v => v.text("t", "Showing the first $LIST_MAX; search to find the rest.", lk.muted) }
         }
     }
+    if l.ignored > 0 {
+        let what = "${count(l.ignored, "ignored item")} (skip rules, links, empty folders)"
+        spoon.kit.note(mut v, k, "ignored", if a.show_ignored { "Showing $what. View › Show Ignored Items hides them." } else { "$what hidden. View › Show Ignored Items lists them." })
+    }
+}
+
+/// Every drive in the catalog, or the drives with files on the disc opened from its label.
+priv fn draw_drive_table(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    if !a.disc.is_empty() {
+        v.row("disc", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.text("t", "Drives with files on ${a.disc}", lk.heading)
+            v.space()
+            spoon.kit.button(mut v, "files", "Search Its Files", spoon.kit.Button { kind: .Plain, small: true }, Msg.SearchDisc(a.disc.clone()))
+            spoon.kit.button(mut v, "all", "Show All Drives", spoon.kit.Button { kind: .Plain, small: true }, Msg.AllDrives)
+        }
+    }
+    let cols = [
+        spoon.kit.Col { title: "Drive" },
+        spoon.kit.Col { title: "Size", w: .Fixed { pt: 80.0 }, end: true },
+        spoon.kit.Col { title: "Files", w: .Fixed { pt: 76.0 }, end: true },
+        spoon.kit.Col { title: "Status", w: .Fixed { pt: 196.0 } },
+        spoon.kit.Col { title: "Copy Problems", w: .Fixed { pt: 92.0 }, end: true },
+        spoon.kit.Col { title: "Left Out", w: .Fixed { pt: 60.0 }, end: true },
+        spoon.kit.Col { title: "", w: .Fixed { pt: 12.0 } },
+    ]
+    spoon.kit.table(mut v, k, "drives", cols) { mut v =>
+        if a.ov.drives.is_empty() {
+            spoon.kit.row(mut v, k, "none", true, false) { mut v => v.text("t", "No drives yet. Archive one from the Archive tab.", lk.muted) }
+        }
+        for d in a.ov.drives {
+            if !a.disc.is_empty() && !a.disc_drives.contains(d.id) { continue }
+            let problems: i64 = 0
+            for u in a.ov.unread { if u.drive_id == d.id { problems = u.n } }
+            let left: i64 = 0
+            for p in a.ov.picked { if p.drive_id == d.id { left = p.n } }
+            spoon.kit.row(mut v, k, "d${d.id}", true, true) { mut v =>
+                spoon.kit.cell_two(mut v, k, "drive", cols[0], d.label, d.source, k.strong)
+                spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(d.bytes.to_u64()), k.body)
+                spoon.kit.cell_text(mut v, "files", cols[2], count_number(d.files), k.body)
+                spoon.kit.cell(mut v, "state", cols[3]) { mut v =>
+                    spoon.kit.status(mut v, k, "s", sentence(drive_state_text(d.state)), if d.state == "backed_up" { .Good } else { .Plain })
+                }
+                spoon.kit.cell_text(mut v, "problems", cols[4], if problems == 0 { "–" } else { count_number(problems) }, if problems == 0 { k.muted } else { k.bad })
+                spoon.kit.cell_text(mut v, "left", cols[5], if left == 0 { "–" } else { count_number(left) }, if left == 0 { k.muted } else { k.warn })
+                v.system_symbol("go", "chevron.right", 12.0, 12.0, 1u8, .Color { color: rgb(spoon.kit.TERTIARY) })
+            }
+            v.on_click(Msg.OpenDrive(d.id))
+        }
+    }
+}
+
+/// Search results: each file's name and where it is, its size, and which discs hold it.
+priv fn draw_hits(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let cols = [spoon.kit.Col { title: "Name" }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 90.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 220.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 84.0 }, end: true }]
+    if a.hits.is_empty() {
+        spoon.kit.table(mut v, k, "hits", []) { mut v =>
+            spoon.kit.row(mut v, k, "none", false, false) { mut v => v.text("t", "No matches. Words match the starts of words in paths; filters must all match.", lk.muted) }
+        }
+        return
+    }
+    spoon.kit.section(mut v, k, "hits", "Search Results") { mut v =>
+        spoon.kit.table(mut v, k, "table", cols) { mut v =>
+            for i in 0..a.hits.len() {
+                let h = a.hits[i]
+                spoon.kit.row(mut v, k, "h$i", true, true) { mut v =>
+                    let when = if h.mtime_ns == 0 { "" } else { " · modified ${day_text(h.mtime_ns)}" }
+                    spoon.kit.cell_two(mut v, k, "path", cols[0], std.path.file_name(h.path) ?? h.path.clone(), "${h.drive}/${parent_prefix(h.path)}$when", k.body)
+                    spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(h.size.to_u64()), k.body)
+                    spoon.kit.cell(mut v, "location", cols[2]) { mut v =>
+                        spoon.kit.status(mut v, k, "s", sentence(where_text(h.state, h.discs)), if h.state == "verified" { .Good } else { .Plain })
+                    }
+                    v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v =>
+                        if h.state == "verified" { restore_button(a, mut v, "Restore…", h.drive, h.path) }
+                    }
+                }
+                v.on_click(Msg.OpenHit(i))
+            }
+            if a.hits.len().to_i64() >= SEARCH_MAX {
+                spoon.kit.row(mut v, k, "more", true, false) { mut v => v.text("t", "Showing the first $SEARCH_MAX matches. Add words or filters to narrow the search.", lk.muted) }
+            }
+        }
+    }
+}
+
+/// `n` with thousands separators, as the drives table shows file counts.
+priv fn count_number(n: i64) -> str {
+    let c = count(n, "x")
+    if n == 1 { return "1" }
+    c[..c.len() - 3].clone()
 }
 
 /// Renaming the open drive: its new name, and what a rename keeps and what it cannot change.
@@ -1119,8 +1201,8 @@ priv fn draw_rename(a: App, mut v: ui.View<Msg>, lk: Looks) {
         v.text("h", "Rename ${a.rename_from}", lk.heading)
         v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.field("to", "New label", a.rename_to, ui.FieldSpec { w: .Fixed { pt: 220.0 }, style: lk.field }, { move s => Msg.RenameText(s) })
-            ui.kit.button(mut v, "go", "Rename", primary(a.rename_to.trim() == a.rename_from), .Dark, Msg.RenameGo)
-            ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.RenameCancel)
+            spoon.kit.button(mut v, "go", "Rename", primary(a.rename_to.trim() == a.rename_from), Msg.RenameGo)
+            spoon.kit.button(mut v, "cancel", "Cancel", secondary(false), Msg.RenameCancel)
         }
         if !a.rename_note.is_empty() { v.text("note", a.rename_note, lk.bad) }
         v.text("b", "Its files, staged copies, skip choices and history move to the new name, also after it is copied or burned. A partition's label is its drive's name and its number, such as Photos.2. Discs already made keep the old name in their own inventory and catalog copy; Spoon's catalog finds their files under the new one.", lk.muted)
@@ -1139,7 +1221,7 @@ priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let small = ui.FieldSpec { w: .Fixed { pt: 150.0 }, style: lk.field }
     v.col("advanced", ui.Box { gap: 12.0, style: lk.card }) { mut v =>
         v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text("h", "Advanced search", lk.heading)
+            v.text("h", "Advanced Search", lk.heading)
             v.space()
             v.text("clear", "Clear", lk.link)
             v.on_click(Msg.Adv(.Clear))
@@ -1225,6 +1307,202 @@ priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.col("l", label_w) { mut v => v.text("t", "Typed search", lk.muted) }
             v.text("q", if a.query.trim().is_empty() { "(pick something above)" } else { a.query }, lk.mono)
         }
+    }
+}
+
+// ---- Settings -----------------------------------------------------------------------------
+
+/// The Settings window's tabs, in order.
+pub const SETTINGS_TABS: [str; 4] = ["General", "Companion", "Phone", "Labels"]
+
+priv fn draw_settings(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let root = v.style(ui.Style { bg: .Some(rgb(spoon.kit.WINDOW)) })
+    let line = v.style(ui.Style { bg: .Some(rgb(spoon.kit.SEPARATOR)) })
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root, pad: ui.Insets { left: 0.0, top: 30.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, Msg.CloseSettings)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseSettings)
+        spoon.kit.settings_tabs(mut v, "tabs", ["gearshape", "externaldrive.connected.to.line.below", "iphone", "tag"], SETTINGS_TABS, a.settings_tab, { i => Msg.SettingsTab(i) })
+        v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: line, pad: ui.Insets.xy(0.0, 0.0) })
+        v.scroll("page-${a.settings_tab}", ui.Box { h: .Fill }) { mut v =>
+            v.col("inner", ui.Box { gap: 10.0, pad: ui.Insets { left: 28.0, top: 20.0, right: 28.0, bottom: 24.0 } }) { mut v =>
+                match a.settings_tab {
+                    1 => draw_companion(a, mut v, lk),
+                    2 => draw_phone(a, mut v, lk),
+                    3 => draw_labels(a, mut v, lk),
+                    _ => draw_general(a, mut v, lk),
+                }
+            }
+        }
+    }
+}
+
+/// Practice mode and the storage budget. Neither changes while a job runs against them.
+priv fn draw_general(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let locked = a.busy() || a.burn.active
+    spoon.kit.form(mut v, k, "practice") { mut v =>
+        spoon.kit.form_row(mut v, k, "row", false, "Practice Mode", "") { mut v =>
+            spoon.kit.switch(mut v, "switch", "Practice mode", a.practice, locked, Msg.Practice)
+        }
+    }
+    spoon.kit.note(mut v, k, "practice-note", "Separate catalog. Spoon creates and checks images on this Mac. Nothing goes on a real disc.")
+    // A job runs against one catalog and burner, so the mode cannot change under it.
+    if locked { spoon.kit.note(mut v, k, "practice-locked", "Practice ${if a.practice { "on" } else { "off" }} · locked while Spoon is working.") }
+    v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
+    spoon.kit.form(mut v, k, "budget") { mut v =>
+        spoon.kit.form_row(mut v, k, "row", false, "1 TB Storage Budget", "") { mut v =>
+            spoon.kit.switch(mut v, "switch", "1 TB storage budget", a.limited, locked, Msg.LimitStorage)
+        }
+    }
+    spoon.kit.note(mut v, k, "budget-note", "Spoon reserves 250 GB for disc images and the catalog. Copying waits for space and resumes after verification.")
+}
+
+/// The phone page: on or off, and while on its address and a QR code of it.
+priv fn draw_phone(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    spoon.kit.form(mut v, k, "share") { mut v =>
+        spoon.kit.form_row(mut v, k, "row", false, "Share Progress", "") { mut v =>
+            spoon.kit.switch(mut v, "switch", "Share progress", a.web_on, false, Msg.PhonePage)
+        }
+    }
+    spoon.kit.note(mut v, k, "off", "View progress on the same network. Keep the read-only link private: it shows drive and file names.")
+    if !a.web_on { return }
+    if !a.web_note.is_empty() { v.text("note", a.web_note, lk.skip) }
+    if a.web_url.is_empty() {
+        if a.web_note.is_empty() { v.text("wait", "Starting…", lk.muted) }
+        return
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
+    v.row("link", ui.Box { gap: 20.0, align: .Center, style: lk.card }) { mut v =>
+        if a.web_qr_n > 0 {
+            let n = a.web_qr_n
+            // A light square with four modules of margin, as phone cameras expect, drawn
+            // as boxes a whole number of points wide so no seams show between modules.
+            let unit = std.num.max(148 / (n + 8), 2).to_f32()
+            let white = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), radius: 6.0, pad: ui.Insets.all(unit * 4.0) })
+            let dark = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+            v.col("qr", ui.Box { w: .Fixed(unit * (n + 8).to_f32()), gap: 0.0, style: white }) { mut v =>
+                for r in 0..n {
+                    v.row("r$r", ui.Box { w: .Fixed(unit * n.to_f32()), h: .Fixed(unit), gap: 0.0 }) { mut v =>
+                        let col: u64 = 0
+                        while col < n {
+                            let start = col
+                            let on = a.web_qr[r * n + col] != 0
+                            while col < n && (a.web_qr[r * n + col] != 0) == on { col += 1 }
+                            let w = ui.Box { w: .Fixed(unit * (col - start).to_f32()), h: .Fixed(unit), style: if on { dark } else { ui.StyleId.none() } }
+                            v.rect("c$start", w)
+                        }
+                    }
+                }
+            }
+        }
+        v.col("text", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("scan", "Scan with your phone's camera, or open:", lk.body)
+            v.text("url", a.web_url, lk.mono)
+            v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+                spoon.kit.button(mut v, "copy", "Copy Link", small(false), Msg.PhoneCopy)
+                spoon.kit.button(mut v, "new", "New Link", small(false), Msg.PhoneNewLink)
+            }
+            v.text("who", "Bookmark it: the link stays the same until you press New link. Anyone on your network with it can see progress and file names, and New link stops the old one working. The phone must be on the same Wi-Fi as this Mac.", lk.muted)
+        }
+    }
+}
+
+/// The label printer's one setting: the length of the labels on its roll.
+priv fn draw_labels(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    spoon.kit.form(mut v, k, "printer") { mut v =>
+        spoon.kit.form_row(mut v, k, "row", false, "Printer", "") { mut v => v.text("name", "NIIMBOT D11", lk.muted) }
+        spoon.kit.form_row(mut v, k, "len", true, "Label Length", "Use the length on the roll (12 × 40 mm means 40 mm).") { mut v =>
+            let names: Vec<str> = []
+            let at: u64 = 0
+            for i in 0..LABEL_LENGTHS.len() {
+                names.push("${LABEL_LENGTHS[i]} mm")
+                if LABEL_LENGTHS[i] == a.label_mm { at = i }
+            }
+            v.col("mm", ui.Box { w: .Fixed { pt: 280.0 } }) { mut v =>
+                ui.kit.segments(mut v, "seg", names, at, 280.0, .Dark, { i => Msg.LabelLength(LABEL_LENGTHS[i]) })
+            }
+        }
+    }
+    spoon.kit.note(mut v, k, "first", "Turn on the printer and disconnect the NIIMBOT phone app first.")
+    spoon.kit.note(mut v, k, "where", "Label drives when you name them and discs after verification. Stick labels on the case or sleeve, never on the disc.")
+}
+
+/// Setting up the Linux companion, and how it is doing.
+priv fn draw_companion(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let cv = a.companion
+    if cv.host.is_empty() {
+        spoon.kit.note(mut v, k, "what", "Mac can’t read a drive? Connect it to a Linux computer on your network. Spoon reads it over SSH without writing to it.")
+        spoon.kit.form(mut v, k, "set") { mut v =>
+            spoon.kit.form_row(mut v, k, "row", false, "Host Name", "") { mut v =>
+                v.field("host", "mini.local", a.companion_input, ui.FieldSpec { w: .Fixed { pt: 240.0 }, style: lk.field }, { move s => Msg.CompanionHost(s) })
+                spoon.kit.button(mut v, "setup", "Set Up", secondary(a.companion_input.trim().is_empty()), Msg.CompanionSetup)
+            }
+        }
+        return
+    }
+    let n = cv.devices.len().to_i64()
+    let (text, tone) = if cv.status == "connected" {
+        ("Connected", spoon.kit.Tone.Good)
+    } else if cv.status == "confirm" {
+        ("Check ${cv.host}'s host key before Spoon connects", spoon.kit.Tone.Plain)
+    } else if cv.status == "failed" && cv.reached {
+        ("Cannot reach ${cv.host}: ${cv.note}", spoon.kit.Tone.Bad)
+    } else if cv.status == "failed" {
+        ("Waiting for ${cv.host} to be set up (${cv.note})", spoon.kit.Tone.Plain)
+    } else {
+        ("Connecting to ${cv.host}…", spoon.kit.Tone.Plain)
+    }
+    spoon.kit.note(mut v, k, "what", "Mac can’t read a drive? Connect it to a Linux computer on your network. Spoon reads it over SSH without writing to it.")
+    spoon.kit.form(mut v, k, "host") { mut v =>
+        spoon.kit.form_row(mut v, k, "row", false, cv.host, "") { mut v => spoon.kit.status(mut v, k, "status", text, tone) }
+        if cv.status == "connected" {
+            spoon.kit.form_row(mut v, k, "version", true, "Companion Version", "") { mut v => v.text("t", "spoon-agent ${cv.version}", lk.muted) }
+            spoon.kit.form_row(mut v, k, "drives", true, "Drives Plugged In", "") { mut v => v.text("t", "$n", lk.muted) }
+        }
+    }
+    let by_hand = cv.outdated() && !cv.self_update && cv.doing.is_empty()
+    if !cv.doing.is_empty() {
+        spoon.kit.note(mut v, k, "doing", cv.doing)
+    } else if cv.outdated() {
+        let older = "spoon-agent ${cv.version} on ${cv.host} is older than this Spoon (${AGENT_VERSION})."
+        spoon.kit.panel(mut v, k, "old", .Warn) { mut v =>
+            if a.copying_from(cv.host) {
+                v.text("old", "$older Update it once the copy from ${cv.host} finishes.", lk.body)
+            } else if by_hand {
+                v.text("old", "$older It is too old to update itself, so run the command below on ${cv.host} once more, in a terminal there. After that, Spoon updates it for you.", lk.body)
+            } else {
+                v.text("old", "$older Spoon can download the new one from its GitHub release, check it against the release's checksum, and replace it. Your drives and the trusted key stay as they are.", lk.body)
+                spoon.kit.button(mut v, "update", "Update Companion", primary(false), Msg.CompanionUpdate)
+            }
+        }
+    }
+    // An unmount's result shows beside its drive (see `draw_drives`).
+    if !cv.said.is_empty() && cv.said_uuid.is_empty() { v.text("said", cv.said, if cv.said_ok { lk.good } else { lk.bad }) }
+    if (!cv.reached || by_hand) && !cv.public_key.is_empty() {
+        spoon.kit.panel(mut v, k, "install", .Plain) { mut v =>
+            if !by_hand { v.text("i1", "Run this once on ${cv.host}, in a terminal there. It installs Spoon's agent and the tools to read Linux file systems, and lets this Mac's own key, and no other, start the agent:", lk.body) }
+            v.col("cmd", ui.Box { style: lk.inset }) { mut v => v.text("t", install_command(cv.public_key), lk.mono) }
+            spoon.kit.button(mut v, "copy", "Copy Command", secondary(false), Msg.CompanionCopy)
+        }
+    }
+    if cv.status == "confirm" && !cv.offered.is_empty() {
+        spoon.kit.panel(mut v, k, "confirm", .Info) { mut v =>
+            v.text("ask", "When the command finishes, it prints this machine's host key. Trust it only if it shows the same fingerprint as this one. If they differ, something else answered as ${cv.host}.", lk.body)
+            v.text("offered", cv.fingerprint, lk.mono)
+            spoon.kit.button(mut v, "trust", "Trust This Key", primary(false), Msg.CompanionTrust)
+        }
+    } else if !cv.fingerprint.is_empty() {
+        v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
+        spoon.kit.form(mut v, k, "key") { mut v =>
+            spoon.kit.form_row(mut v, k, "row", false, "Host Key", "") { mut v => v.text("fp", cv.fingerprint, lk.mono) }
+        }
+        spoon.kit.note(mut v, k, "fp", "Spoon refuses to connect if it changes.")
+    }
+    v.row("forget", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        spoon.kit.button(mut v, "forget", "Forget ${cv.host}", secondary(false), Msg.CompanionForget)
     }
 }
 

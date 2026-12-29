@@ -19,7 +19,7 @@ pub fn main() -> u8 {
             let s = fork { spoon.web_server(web) }
             let m = fork { spoon.web_measure(web) }
             let app = spoon.App {}
-            let r = ui.app.Runner.open<ui.app.Main, spoon.Msg>()
+            let r = ui.app.Runner.open<spoon.Win, spoon.Msg>()
             while spoon.window_turns(spoon.home_for(app.practice), mut app, mut r, copies.view_of(), burner, web) {}
             r.close()
             std.sync.Shared.with_mutex<spoon.Web, ()>(web, |mut x: spoon.Web| { x.quit = true })
