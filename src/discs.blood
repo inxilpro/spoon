@@ -527,7 +527,7 @@ pub fn mark_coaster(label: str, note: str) -> bool needs { sql.Db, std.sys.Fs, s
     let d = find_disc(label)?
     if d.state == "coaster" { fail Stop { reason: "$label is already a coaster" } }
     if d.state == "planned" || d.state == "built" { fail Stop { reason: "$label is not burned yet" } }
-    if d.state == "verified" { fail Stop { reason: "$label was verified; mark it lost instead (see `lose_disc`)" } }
+    if d.state == "verified" { fail Stop { reason: "$label was verified. If it is lost or damaged, mark it lost instead: spoon lost $label" } }
     spoil_blank(d, note)?
 }
 
@@ -537,6 +537,9 @@ pub fn find_disc(label: str) -> DiscRow needs { sql.Db } fails { sql.Error, Stop
     }
     d
 }
+
+/// The note on a disc the person marked lost.
+pub const LOST_BY_HAND: str = "marked lost or damaged by hand"
 
 /// What marking a verified disc lost did.
 @derive(Eq, Show)
@@ -633,7 +636,7 @@ pub fn lost_text(l: LostDisc) -> str {
         s.push(" No file depended on it alone.")
     } else {
         let from = if l.drives.len() == 1 { l.drives[0].clone() } else { "${l.drives.len()} drives (${std.text.join(l.drives, ", ")})" }
-        s.push(" ${count(l.files, "file")} from $from ${if l.files == 1 { "is" } else { "are" }} no longer archived: that disc held the only copy, and Spoon deleted its own after verifying it. Connect ${if l.drives.len() == 1 { "that drive" } else { "each of those drives" }} and archive it again to copy ${if l.files == 1 { "it" } else { "them" }} for a new disc. For a drive you no longer have, archive it without them.")
+        s.push(" ${count(l.files, "file")} from $from ${if l.files == 1 { "is" } else { "are" }} no longer archived: that disc held the only copy, and Spoon deleted its own after verifying it. Connect ${if l.drives.len() == 1 { "that drive" } else { "each of those drives" }} and archive it again to copy ${if l.files == 1 { "it" } else { "them" }} for a new disc. For a drive you no longer have, archive it without ${if l.files == 1 { "that file" } else { "those files" }}.")
     }
     if l.kept > 0 { s.push(" ${count(l.kept, "stored file")} on it ${if l.kept == 1 { "is" } else { "are" }} on other verified discs too and ${if l.kept == 1 { "stays" } else { "stay" }} archived.") }
     if l.waiting > 0 { s.push(" ${count(l.waiting, "part")} of files still being burned ${if l.waiting == 1 { "goes" } else { "go" }} on a later disc.") }

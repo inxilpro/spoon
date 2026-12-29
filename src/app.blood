@@ -107,6 +107,8 @@ pub struct App {
     pub confirm_quit: bool = false
     /// Only the drive and problem count shown in the current warning may be accepted.
     pub confirm_omit: Option<Unread> = .None
+    /// The verified disc the window is asking about marking lost, or empty.
+    pub confirm_lost: str = ""
     /// Practice mode changed: the window opens the other catalog.
     pub reopen: bool = false
     // Catalog: search, or browse one drive's folders.
@@ -210,6 +212,10 @@ pub enum Msg {
     Accept(Unread),
     /// Put a disc that is not burned yet back in the queue.
     Requeue(str),
+    /// Mark a verified disc lost or damaged: ask, take the question back, do it.
+    AskLost(str),
+    CancelLost,
+    LoseDisc(str),
     /// The copy slot's prompt or pick step: go on, or stop the run; pause it; hide its result.
     Continue(u64),
     StopRun(u64),
@@ -335,10 +341,11 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.sync_web(web)
         },
         .Volumes => a.scan_volumes(),
-        .Tab(t) => { a.confirm_omit = .None; a.tab = t },
+        .Tab(t) => { a.confirm_omit = .None; a.confirm_lost = ""; a.tab = t },
         .Practice => {
             if a.busy() || a.burn.active { return }
             a.confirm_omit = .None
+            a.confirm_lost = ""
             a.burn = BurnView { done: a.burn.done }
             std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.outcome = ""; b.failed = false })
             a.practice = !a.practice
@@ -506,6 +513,14 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             if confirmed && a.ov.waiting.contains(u) { a.start_other(copies, Job.Accept { label: u.label.clone() }) }
         },
         .Requeue(label) => a.start_other(copies, Job.Requeue { label }),
+        .AskLost(label) => if !a.busy() && !a.burn.active { a.confirm_lost = label },
+        .CancelLost => a.confirm_lost = "",
+        .LoseDisc(label) => {
+            // Only the disc named in the question on screen.
+            let confirmed = !label.is_empty() && a.confirm_lost == label
+            a.confirm_lost = ""
+            if confirmed && !a.burn.active { a.start_other(copies, Job.LoseDisc { label }) }
+        },
         .Continue(i) => if i < copies.len() { answer(copies[i], .Continue) },
         .StopRun(i) => if i < copies.len() { answer(copies[i], .Stop) },
         .Pause(i) => {
@@ -873,6 +888,7 @@ priv fn App.start_other(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Boar
 priv fn App.start(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>], slot: u64, move job: Job) needs { std.sys.Env } {
     if slot >= copies.len() || slot >= a.copies.len() || !a.copies[slot].running.is_empty() { return }
     a.confirm_omit = .None
+    a.confirm_lost = ""
     let w = Work { job, home: home_for(a.practice), practice: a.practice, companion: companion_settings() }
     let c = CopyView { running: w.title(), keep_log: w.job is .Doctor, jobs_seen: a.copies[slot].jobs_seen, pick_rev: a.copies[slot].pick_rev }
     if w.job is .Ingest { source, .. } { c.source = source.clone() }

@@ -877,6 +877,20 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     v.space()
                     ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.busy() || a.burn.active }, .Dark, Msg.CheckDisc(d.label.clone()))
                     print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
+                    if a.confirm_lost != d.label {
+                        ui.kit.button(mut v, "lost", "Lost or damaged…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.busy() || a.burn.active }, .Dark, Msg.AskLost(d.label.clone()))
+                    }
+                }
+            }
+            if d.state == "verified" && a.confirm_lost == d.label {
+                v.col("lost-${d.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
+                    v.text("t", "Mark ${d.label} lost or damaged?", lk.big)
+                    v.text("b", "Do this only when the disc is gone or no longer reads. Files that are on no other verified disc will show as not archived, and Spoon will ask you to connect their drives and archive them again for a new disc. This cannot be undone.", lk.body)
+                    v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.CancelLost)
+                    }
+                    // A separate row keeps a double-click on the first button from confirming.
+                    ui.kit.button(mut v, "lose", "Mark ${d.label} lost", ui.kit.ButtonStyle { kind: .Danger, disabled: a.busy() || a.burn.active }, .Dark, Msg.LoseDisc(d.label.clone()))
                 }
             }
             if d.state == "coaster" && !d.note.is_empty() { v.text("n-${d.label}", d.note, lk.mono) }

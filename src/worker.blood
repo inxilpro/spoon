@@ -70,6 +70,8 @@ pub enum Job {
     Accept { label: str },
     /// Put a disc that is not burned yet back in the queue.
     Requeue { label: str },
+    /// Mark a verified disc lost or damaged (see `lose_disc`).
+    LoseDisc { label: str },
     /// Give a drive a new label (see `rename_drive`).
     Rename { from: str, to: str },
 }
@@ -93,6 +95,7 @@ pub fn Work.title(w: Work) -> str {
         .Restore { drive, path, .. } => "Restoring $drive/$path",
         .Accept { label } => "Archiving $label without the files it could not read",
         .Requeue { label } => "Putting $label back in the queue",
+        .LoseDisc { label } => "Marking $label lost",
         .Rename { from, to } => "Renaming $from to $to",
     }
     if w.practice { "$t (practice)" } else { t }
@@ -332,6 +335,11 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
                         requeue_disc(label)?
                     }
                     "$label is undone and its image deleted. Its ${fmt_bytes(bytes)} of files are back in the queue and wait for a full disc."
+                },
+                .LoseDisc { label } => {
+                    let lock = take_lock(h, "burn")?
+                    defer std.sys.Fs.Lock.release(move lock)
+                    lost_text(lose_disc(label, LOST_BY_HAND)?)
                 },
                 .Rename { from, to } => renamed_text(rename_drive(h, from, to)?),
             }
@@ -666,6 +674,54 @@ test "a progress redraw shows on the board while the step runs" {
         let parts = progress_parts(line)
         assert parts.label == "copy HDD-001"
         assert parts.fraction > 0.249 && parts.fraction < 0.251
+    }
+}
+
+test "marking a disc lost from the window says which drive to connect again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FileMeta.None } {
+        let t = std.r#test.TempDir.with_prefix("spoon-lost")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let h = Home { root: std.path.join(root, "home") }
+        std.sys.Fs.make_dir_all(h.root)?
+        provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            migrate()?
+            let first = begin_drive("HDD-001", "/gone", no_volume_id(), "")?
+            let _ = record_file(first.id, "p.jpg", 5, 0, plain_file(), hash_bytes(b"photo"), "", "HDD-001/p.jpg")?
+            let _ = sql"UPDATE contents SET state = 'verified', stage_path = NULL".exec()?
+            let _ = sql"UPDATE drives SET state = 'backed_up'".exec()?
+            let _ = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES('DISC-0001', 'verified', 1000, 5, '2026-01-01 00:00:00')".exec()?
+            let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path, verified) VALUES(1, 1, 0, 1, 0, 5, 'HDD-001/p.jpg', 1)".exec()?
+        }
+        let boards: Vec<std.sync.Shared<std.sync.Mutex<Board>>> = []
+        for _ in 0..COPY_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
+        let burner = std.sync.Shared.new_mutex<Board>(Board {})
+        let ledger = new_ledger()
+        std.sync.Shared.with_mutex<Board, ()>(boards[0], |mut b: Board| {
+            b.job = .Some(Work { job: .LoseDisc { label: "DISC-0001" }, home: h.clone(), practice: false })
+        })
+        provide { Keychain.File(std.path.join(root, "keys")) } {
+            scope {
+                let w = fork { copy_workers(boards.view_of(), burner, ledger) }
+                let waited: u64 = 0
+                while waited < 200 {
+                    if std.sync.Shared.with_mutex<Board, bool>(boards[0], |mut b: Board| -> bool { b.jobs_done == 1 }) { break }
+                    let _ = try std.tasks.sleep(std.time.millis(100))
+                    waited += 1
+                }
+                for board in boards { std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.quit = true }) }
+                std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.quit = true })
+                w.join_ok()
+            }
+        }
+        let (outcome, failed) = std.sync.Shared.with_mutex<Board, (str, bool)>(boards[0], |mut b: Board| -> (str, bool) { (b.outcome.clone(), b.failed) })
+        for board in move boards { std.sync.Shared.release_mutex(move board) }
+        std.sync.Shared.release_mutex(move burner)
+        release_ledger(move ledger)
+        assert !failed
+        assert outcome == "DISC-0001 is marked lost. 1 file from HDD-001 is no longer archived: that disc held the only copy, and Spoon deleted its own after verifying it. Connect that drive and archive it again to copy it for a new disc. For a drive you no longer have, archive it without that file."
+        let (disc, drive) = provide { sql.sqlite.Open(h.catalog(), .{}) } { (find_disc("DISC-0001")?.state.clone(), find_drive("HDD-001")?.get()?.state.clone()) }
+        assert disc == "coaster" && drive == "ingesting"
     }
 }
 

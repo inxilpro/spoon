@@ -29,7 +29,9 @@ Layout (all `namespace spoon` except `src/gui/`):
   takes the burn, ingest and drive locks; `finish_renames` moves a staging folder a stopped
   rename left behind before a copy or burn uses staging.
 - `pack.blood`: placing contents on discs and splitting files bigger than a disc. Pure; tested directly.
-- `discs.blood`: disc and piece records: planning, settling a verified disc, coasters. A split
+- `discs.blood`: disc and piece records: planning, settling a verified disc, coasters, and
+  marking a verified disc lost (`lose_disc`: files with no other verified copy become `lost`
+  and reopen their drives; ingest copies them again through `restage_lost`). A split
   file keeps its first cut: parts waiting for a disc sit in `requeued`, and a file is verified
   only when verified pieces cover every byte.
 - `image.blood`: laying out a disc folder (hard links, parts, INVENTORY.tsv, README.txt, catalog copy).

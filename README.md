@@ -44,6 +44,11 @@ drag Spoon to Applications. It is signed and notarized.
   (see [Search](#search)); click a result to open its folder.
 - **Verify existing disc** on Archive checks a mounted disc without burning anything. You can
   also click Verify next to a disc in Disc history to request it by label.
+- **Lost or damaged…** next to a verified disc in Disc history takes back what that disc
+  proved. Files that are on no other verified disc show as not archived, and their drives ask
+  to be archived again: connect each one and Spoon copies those files for a new disc. For a
+  drive you no longer have, archive it without them. Files on other verified discs stay
+  archived.
 - **Restore** in Catalog copies a search result, file, folder or drive into a new folder at
   the location you choose. Insert the requested discs as prompted.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
@@ -165,6 +170,7 @@ spoon restore HDD-001 Photos/ --to "$HOME/Documents"
 spoon search tax 2019                     # find files across every drive (see Search below)
 spoon accept-failures HDD-001             # archive a drive without files it could not read
 spoon coaster DISC-0007                   # give up on a burned disc that will not mount
+spoon lost DISC-0003                      # a verified disc is gone or unreadable; copy its files again
 spoon requeue DISC-0008                   # undo a disc not burned yet; its files wait again
 spoon rename Super_Duper_2008 Super_Duper_2008.1  # give a drive a new label
 ```
@@ -221,8 +227,10 @@ still there. Symbolic links, empty folders, and names that differ only by case a
 the catalog; a classic Mac file's resource fork is copied beside it as `NAME.rsrcfork`.
 
 `burn` checks each disc image against the catalog before it asks for a blank disc, so a
-damaged staged file stops the run instead of costing a disc. It waits for you only to insert
-a blank disc, and posts a macOS notification when it does. It shows progress for every step,
+damaged staged file stops the run instead of costing a disc. When more than a few staged
+files are missing altogether and their drive is not connected, it asks before it burns a disc
+without them, since that usually means the staging folder moved. Otherwise it waits for you
+only to insert a blank disc, and posts a macOS notification when it does. It shows progress for every step,
 with time left, and says when a step has made no progress for a minute. Stop it by typing `q`
 at a prompt, or with Ctrl-C; run it again to continue. Ctrl-C during a burn stops spoon but
 not the burn: the next run waits for the drive and checks that disc. Only one `burn` and one
