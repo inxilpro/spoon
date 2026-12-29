@@ -524,22 +524,127 @@ pub fn lose_piece(disc_id: i64, p: PieceRow, why: str) needs { sql.Db, std.sys.C
 /// Marks a disc the person says is unusable (it will not mount, or it was lost) as a coaster.
 /// Returns whether its image is kept for a new blank (see `spoil_blank`).
 pub fn mark_coaster(label: str, note: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Stop } {
+    let d = find_disc(label)?
+    if d.state == "coaster" { fail Stop { reason: "$label is already a coaster" } }
+    if d.state == "planned" || d.state == "built" { fail Stop { reason: "$label is not burned yet" } }
+    if d.state == "verified" { fail Stop { reason: "$label was verified; mark it lost instead (see `lose_disc`)" } }
+    spoil_blank(d, note)?
+}
+
+pub fn find_disc(label: str) -> DiscRow needs { sql.Db } fails { sql.Error, Stop } {
     let .Some(d) = sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE label = $label".query_opt<DiscRow>()? else {
         fail Stop { reason: "no disc is labelled $label" }
     }
-    if d.state == "coaster" { fail Stop { reason: "$label is already a coaster" } }
-    if d.state == "planned" || d.state == "built" { fail Stop { reason: "$label is not burned yet" } }
-    if d.state == "verified" { fail Stop { reason: "$label was verified and its staged files are deleted; it cannot be burned again" } }
-    spoil_blank(d, note)?
+    d
+}
+
+/// What marking a verified disc lost did.
+@derive(Eq, Show)
+pub struct LostDisc {
+    pub label: str,
+    /// Files, counted once per place they appeared, that are on no verified disc any more.
+    pub files: i64,
+    /// The drives those files came from, which have to be copied again to archive them.
+    pub drives: Vec<str>,
+    /// Stored files that other verified discs still hold in full.
+    pub kept: i64,
+    /// Parts of split files that go on a later disc from their staged copy.
+    pub waiting: i64,
+}
+
+/// Marks a verified disc the person no longer has, or that no longer reads, as a coaster, and
+/// takes back what the catalog said because of it.
+///
+/// A file stays verified only while verified pieces on other verified discs still cover every
+/// byte of it. Each other file that was on the disc becomes `lost`: its staged copy was deleted
+/// when the disc was verified, so only a drive can give its bytes again. It is recorded as not
+/// archived for every drive that had it, none of its pieces count any more (a split file is
+/// burned whole again), and those drives are open again: archiving one again copies the lost
+/// files (see `restage_lost`), and accepting it archives it without them. The part of a split
+/// file that is not on verified discs in full yet still has its staged copy, and waits for
+/// another disc as after a coaster.
+pub fn lose_disc(label: str, note: str) -> LostDisc needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
+    let d = find_disc(label)?
+    if d.state != "verified" { fail Stop { reason: "$label is ${d.state}, not verified: only a verified disc can be marked lost" } }
+    let did = d.id
+    let why = "not archived: $label was lost or damaged after it was verified"
+    let out = LostDisc { label: label.clone(), files: 0, drives: [], kept: 0, waiting: 0 }
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try {
+        provide { sql.InTx(tx) } {
+            let _ = sql"UPDATE discs SET state = 'coaster', note = $note WHERE id = $did".exec()?
+            let _ = sql"UPDATE pieces SET verified = 0 WHERE disc_id = $did".exec()?
+            out.waiting = sql"SELECT count(*) FROM pieces p JOIN contents c ON c.id = p.content_id WHERE p.disc_id = $did AND p.part > 0 AND c.state = 'packed'".scalar<i64>()?
+            let _ = sql"""
+INSERT INTO requeued(content_id, part, parts, offset, length, disc_path)
+SELECT p.content_id, p.part, p.parts, p.offset, p.length, p.disc_path FROM pieces p JOIN contents c ON c.id = p.content_id
+WHERE p.disc_id = $did AND p.part > 0 AND c.state = 'packed'
+""".exec()?
+            let drives: Set<i64> = Set.new()
+            let after: i64 = 0
+            loop {
+                let page = sql"""
+SELECT c.id AS id, c.size AS size FROM contents c
+WHERE c.state = 'verified' AND c.id > $after AND c.id IN (SELECT content_id FROM pieces WHERE disc_id = $did)
+ORDER BY c.id LIMIT $PAGE_ROWS
+""".query_as<SizeRow>()?
+                if page.is_empty() { break }
+                after = page[page.len() - 1].id
+                for c in page {
+                    let cid = c.id
+                    let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified' ORDER BY p.offset".query_as<Range>()?
+                    if covers(ranges, c.size) {
+                        out.kept += 1
+                        continue
+                    }
+                    let _ = sql"UPDATE contents SET state = 'lost' WHERE id = $cid".exec()?
+                    let _ = sql"UPDATE pieces SET verified = 0 WHERE content_id = $cid".exec()?
+                    for f in sql"SELECT drive_id, path, size FROM files WHERE content_id = $cid".query_as<FileOf>()? {
+                        record_skip(f.drive_id, f.path, .Failed, why, 1, f.size.to_u64())?
+                        out.files += 1
+                        let _ = drives.insert(f.drive_id)
+                    }
+                }
+            }
+            for id in drives.items_view() {
+                // A drive being copied right now finds the loss at the end of its pass.
+                let _ = sql"UPDATE drives SET state = 'ingesting', done_at = NULL, pass_done = 1 WHERE id = $id AND state IN ('staged', 'backed_up')".exec()?
+                out.drives.push(sql"SELECT label FROM drives WHERE id = $id".scalar<str>()?)
+            }
+        }
+    }
+    if done is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    out.drives.sort()
+    log_event("disc", "$label lost: $note; ${out.files} files not archived, ${out.kept} still on other discs")?
+    out
+}
+
+@derive(sql.Row)
+priv struct SizeRow { id: i64, size: i64 }
+
+/// What marking a disc lost did, for the person: which drives to connect again.
+pub fn lost_text(l: LostDisc) -> str {
+    let s = "${l.label} is marked lost."
+    if l.files == 0 {
+        s.push(" No file depended on it alone.")
+    } else {
+        let from = if l.drives.len() == 1 { l.drives[0].clone() } else { "${l.drives.len()} drives (${std.text.join(l.drives, ", ")})" }
+        s.push(" ${count(l.files, "file")} from $from ${if l.files == 1 { "is" } else { "are" }} no longer archived: that disc held the only copy, and Spoon deleted its own after verifying it. Connect ${if l.drives.len() == 1 { "that drive" } else { "each of those drives" }} and archive it again to copy ${if l.files == 1 { "it" } else { "them" }} for a new disc. For a drive you no longer have, archive it without them.")
+    }
+    if l.kept > 0 { s.push(" ${count(l.kept, "stored file")} on it ${if l.kept == 1 { "is" } else { "are" }} on other verified discs too and ${if l.kept == 1 { "stays" } else { "stay" }} archived.") }
+    if l.waiting > 0 { s.push(" ${count(l.waiting, "part")} of files still being burned ${if l.waiting == 1 { "goes" } else { "go" }} on a later disc.") }
+    s
 }
 
 /// Puts a disc that is planned or built, but not burned, back in the queue: the disc is
 /// dropped, its image deleted, and its files wait in staging for a later disc, as if it had
 /// never been planned. Returns the bytes of files that went back.
 pub fn requeue_disc(label: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Stop } {
-    let .Some(d) = sql"SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs WHERE label = $label".query_opt<DiscRow>()? else {
-        fail Stop { reason: "no disc is labelled $label" }
-    }
+    let d = find_disc(label)?
     if d.state != "planned" && d.state != "built" {
         fail Stop { reason: "$label is ${d.state}: only a disc that is not burned yet can go back in the queue" }
     }

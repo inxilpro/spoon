@@ -1003,3 +1003,154 @@ test "continuing at that question burns the disc without the missing files, and 
         assert problem_count(2)? == 1
     }
 }
+
+/// Verified, whole pieces of verified discs joined in order: the bytes a restore would give.
+priv fn archived_bytes(path: str) -> Vec<u8> needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let like = "$path%"
+    let out: Vec<u8> = []
+    for p in sql"SELECT p.part AS part, d.label AS label, p.disc_path AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.verified = 1 AND d.state = 'verified' AND p.disc_path LIKE $like ORDER BY p.offset".query_as<PartRow>()? {
+        for b in std.sys.Fs.read("/sim-drive/${p.label}/${p.disc_path}")? { out.push(b) }
+    }
+    out
+}
+
+test "a verified disc marked lost reopens its drives, and archiving them again burns its files anew" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.write("/src2/same.jpg", b"photo b!")?
+        std.sys.Fs.write("/src2/c.jpg", b"photo c")?
+        let h = sim_home()
+        let o = BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 }
+        let _ = ingest(h, "/src", "HDD-001")?
+        let _ = ingest(h, "/src2", "HDD-002")?
+        assert burn_loop(h, o)?.verified == ["DISC-0001"]
+        assert find_drive("HDD-001")?.get()?.state == "backed_up"
+        // Only an unburned or burned disc is a coaster; a verified one is lost.
+        let l = lose_disc("DISC-0001", "scratched")?
+        // a.jpg under two names and b.jpg on HDD-001; b's twin and c.jpg on HDD-002.
+        assert l.files == 5 && l.kept == 0 && l.waiting == 0
+        assert l.drives == ["HDD-001", "HDD-002"]
+        assert lost_text(l).contains("5 files from 2 drives (HDD-001, HDD-002) are no longer archived")
+        assert disc_states()? == "DISC-0001=coaster"
+        assert totals()?.verified == 0
+        assert find_drive("HDD-001")?.get()?.state == "ingesting"
+        assert find_drive("HDD-002")?.get()?.state == "ingesting"
+        assert problem_count(1)? == 3 && problem_count(2)? == 2
+        assert search("photos a", 5)?[0].state == "lost"
+        assert search("photos a", 5)?[0].discs == ""
+        // Nothing is queued for a disc that could not be built: no staged copy exists.
+        assert totals()?.queued == 0
+        assert burn_loop(h, o)?.verified.is_empty()
+        // HDD-001 is connected and archived again: its files are copied once more, and the
+        // photo HDD-002 shares comes back with them.
+        let again = ingest(h, "/src", "HDD-001")?
+        assert again.failed == 0 && again.already == 3
+        assert find_drive("HDD-001")?.get()?.state == "staged"
+        assert problem_count(1)? == 0 && problem_count(2)? == 1
+        assert totals()?.queued == 2
+        // HDD-002 is gone for good: it is archived without the one file only it had.
+        assert find_drive("HDD-002")?.get()?.state == "ingesting"
+        assert accept_failures("HDD-002")? == 1
+        let r = burn_loop(h, o)?
+        assert r.verified == ["DISC-0002"]
+        assert r.drives_done.contains("HDD-001") && r.drives_done.contains("HDD-002")
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0002/HDD-001/Photos/a.jpg")? == "photo a"
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0002/HDD-001/Photos/b.jpg")? == "photo b!"
+        assert search("same", 5)?[0].discs == "DISC-0002"
+        assert search("drive:HDD-002 c", 5)?[0].state == "lost"
+        assert std.sys.Fs.list("/home/staging/.lost")?.is_empty()
+        // A disc is lost once.
+        let twice = try { let _ = lose_disc("DISC-0001", "again")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert twice == "DISC-0001 is coaster, not verified: only a verified disc can be marked lost"
+    }
+}
+
+test "losing one disc of a split file burns the file whole again, and it rejoins byte for byte" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(20_000, 0)
+        for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        // 8 KiB parts: three parts, one per disc.
+        let o = BurnOptions { capacity: FIXED_RESERVE + 8192 + PER_FILE_COST + PER_FILE_INVENTORY + BLOCK, finish: true, max_discs: 0 }
+        let _ = ingest(h, "/src", "HDD-002")?
+        assert burn_loop(h, o)?.verified == ["DISC-0001", "DISC-0002", "DISC-0003"]
+        assert archived_bytes("HDD-002/Video/tape.dv")? == big
+        let l = lose_disc("DISC-0002", "lost in a move")?
+        assert l.files == 1 && l.drives == ["HDD-002"]
+        // The parts on the other two discs no longer make a whole file.
+        assert totals()?.verified == 0
+        assert archived_bytes("HDD-002/Video/tape.dv")?.is_empty()
+        let again = ingest(h, "/src", "HDD-002")?
+        assert again.failed == 0
+        let r = burn_loop(h, o)?
+        assert r.verified == ["DISC-0004", "DISC-0005", "DISC-0006"]
+        assert r.drives_done == ["HDD-002"]
+        assert totals()?.verified == 1
+        assert archived_bytes("HDD-002/Video/tape.dv")? == big
+        // Now that newer discs hold every byte, losing an old one changes nothing.
+        let old = lose_disc("DISC-0001", "lost too")?
+        assert old.files == 0 && old.kept == 1
+        assert totals()?.verified == 1
+        assert find_drive("HDD-002")?.get()?.state == "backed_up"
+        assert lost_text(old) == "DISC-0001 is marked lost. No file depended on it alone. 1 stored file on it is on other verified discs too and stays archived."
+    }
+}
+
+test "a split file still being burned keeps its staged copy when a disc with one part is lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        let big: Vec<u8> = Vec.filled(20_000, 0)
+        for i in 0..big.len() { big[i] = (i * 11 % 256).to_u8() }
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-002")?
+        std.sys.Fs.remove_tree("/src")?
+        // Only the first of three discs is burned before it is lost.
+        let one = BurnOptions { capacity: FIXED_RESERVE + 8192 + PER_FILE_COST + PER_FILE_INVENTORY + BLOCK, finish: true, max_discs: 1 }
+        assert burn_loop(h, one)?.verified == ["DISC-0001"]
+        let l = lose_disc("DISC-0001", "cracked")?
+        assert l.files == 0 && l.waiting == 1 && l.drives.is_empty()
+        assert find_drive("HDD-002")?.get()?.state == "staged"
+        let all = BurnOptions { capacity: one.capacity, finish: true, max_discs: 0 }
+        let r = burn_loop(h, all)?
+        assert r.verified.len() == 3 && r.coasters.is_empty()
+        assert r.drives_done == ["HDD-002"]
+        assert archived_bytes("HDD-002/Video/tape.dv")? == big
+    }
+}
+
+test "a file archived with holes comes back from a lost disc as it was, while a burn runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let o = BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 }
+        let _ = ingest(h, "/src", "HDD-001")?
+        assert burn_loop(h, o)?.verified == ["DISC-0001"]
+        // As if b.jpg had been copied with parts that could not be read.
+        record_skip(1, "Photos/b.jpg", .Damaged, "partly unreadable", 1, 8)?
+        let _ = lose_disc("DISC-0001", "lost")?
+        // The burner is busy, so the retry for a clean read is put off; the same bytes
+        // still come back.
+        let during = {
+            let burning = take_lock(h, "burn")?
+            defer std.sys.Fs.Lock.release(move burning)
+            ingest(h, "/src", "HDD-001")?
+        }
+        assert during.failed == 1
+        assert sql"SELECT count(*) FROM contents WHERE state = 'lost'".scalar<i64>()? == 0
+        assert totals()?.queued == 2
+        assert sql"SELECT kind FROM skipped WHERE drive_id = 1 AND kind IN ('failed', 'unreadable', 'damaged')".scalar<str>()? == "damaged"
+        // The next pass reads it cleanly and finishes the drive.
+        assert ingest(h, "/src", "HDD-001")?.failed == 0
+        let r = burn_loop(h, o)?
+        assert r.verified == ["DISC-0002"] && r.drives_done == ["HDD-001"]
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0002/HDD-001/Photos/b.jpg")? == "photo b!"
+    }
+}

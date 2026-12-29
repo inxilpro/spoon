@@ -198,7 +198,7 @@ WHERE drive_id = $drive_id AND kind = 'picked' ORDER BY bytes DESC, path LIMIT $
 
 /// Where a file's bytes are, in words.
 pub fn where_text(state: str, discs: str) -> str {
-    if state == "lost" { return "not archived: its staged copy changed" }
+    if state == "lost" { return "not archived: its staged copy changed, or its disc was lost" }
     if state == "verified" && !discs.is_empty() { return "on ${discs.replace(",", ", ")}" }
     if state == "queued" { return "waiting for a disc" }
     // `packed` lasts until every part of the file (a split file has several) is verified.

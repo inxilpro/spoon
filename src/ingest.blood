@@ -386,8 +386,9 @@ priv fn retry_damaged(label: str, h: Home, drive_id: i64, e: Entry, k: Known, m:
     meter.done += e.size
     let cid = k.content_id
     let state = sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()?
-    // Lost bytes are on no disc, whatever discs their pieces were planned for.
-    let built = if state == "lost" { 0 } else { sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state <> 'planned'".scalar<i64>()? }
+    // Lost bytes are on no disc, whatever discs their pieces were planned for, and a coaster
+    // (a failed burn, or a disc since lost) holds no copy either.
+    let built = if state == "lost" { 0 } else { sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state NOT IN ('planned', 'coaster')".scalar<i64>()? }
     let waiting = sql"SELECT count(*) FROM requeued WHERE content_id = $cid".scalar<i64>()?
     if k.stage_path.is_empty() || (state != "queued" && state != "packed" && state != "lost") {
         return meter
@@ -438,7 +439,7 @@ priv fn retry_damaged(label: str, h: Home, drive_id: i64, e: Entry, k: Known, m:
             let shared = sha != k.sha256 && sql"SELECT EXISTS(SELECT 1 FROM files WHERE content_id = $cid AND id <> $fid)".scalar<i64>()? != 0
             let existing = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
             let planned = state == "packed" && sha != k.sha256 && (shared || existing.is_some())
-            if current == 0 || planned || (state == "packed" && sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state <> 'planned'".scalar<i64>()? > 0) {
+            if current == 0 || planned || (state == "packed" && sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state NOT IN ('planned', 'coaster')".scalar<i64>()? > 0) {
                 fail Stop { reason: "$label: $path read cleanly, but its earlier copy changed or was planned for a disc; it stays noted" }
             }
             let disc_path = sql"SELECT disc_path FROM contents WHERE id = $cid".scalar<str>()?
@@ -657,7 +658,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     for e in sc.files {
         meter.files_done = seen
         seen += 1
-        let prior = known.lookup(e.rel)
+        let prior = restage_lost(h, known.lookup(e.rel))?
         if prior is .Some(k) {
             report.already += 1
             if !needs_recopy(k, damaged_before.contains(e.rel)) {
@@ -686,7 +687,12 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
             }
         }
         if prior is .Some(k) {
-            meter = if damaged_before.contains(e.rel) { retry_damaged(label, h, did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
+            let before = meter
+            let damaged = damaged_before.contains(e.rel)
+            meter = if damaged { retry_damaged(label, h, did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
+            // A file with holes whose only copy was lost, and which still reads with the same
+            // holes, comes back as it was archived.
+            if damaged && k.state == "lost" { meter = rescue_from_drive(label, e, k, before)? }
             continue
         }
         let store = e.store.clone()
@@ -835,6 +841,20 @@ priv fn known_left_out(rules: [Rule], rel: str) -> bool {
     false
 }
 
+/// A file whose bytes were on a disc since marked lost (see `lose_disc`) has no staged copy:
+/// verifying the disc deleted it. It gets a place in staging again, in a folder no drive's
+/// label can name, so this pass copies the bytes from the drive once more.
+priv fn restage_lost(h: Home, prior: Option<Known>) -> Option<Known> needs { sql.Db, std.sys.Fs } fails { sql.Error, Stop } {
+    let .Some(k) = prior else { return .None }
+    if k.state != "lost" || !k.stage_path.is_empty() { return .Some(k.clone()) }
+    let dir = std.path.join(h.staging(), ".lost")
+    try { std.sys.Fs.make_dir_all(dir)? } catch { err => fail staging_error(dir, err) }
+    let stage = std.path.join(dir, "${k.content_id}")
+    let cid = k.content_id
+    let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid AND state = 'lost' AND COALESCE(stage_path, '') = ''".exec()?
+    .Some(Known { path: k.path.clone(), size: k.size, mtime_ns: k.mtime_ns, content_id: cid, sha256: k.sha256.clone(), stage_path: stage, state: k.state.clone() })
+}
+
 /// Don't wait for space for files already archived or still intact in staging.
 priv fn needs_recopy(k: Known, damaged: bool) -> bool needs { std.sys.Fs } {
     if k.stage_path.is_empty() { return false }
@@ -854,7 +874,8 @@ priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMete
     let cid = k.content_id
     let state = sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()?
     if state == "lost" { return rescue_from_drive(label, e, k, m)? }
-    if state != "queued" && state != "packed" { return meter }
+    // Another name of the same bytes brought them back earlier in this pass.
+    if k.state == "lost" || (state != "queued" && state != "packed") { return meter }
     say_err("\n$label: the staged copy of ${e.rel} is missing or damaged; copying it again")
     let dir = std.path.parent(k.stage_path) ?? ""
     if !dir.is_empty() {
@@ -895,12 +916,12 @@ priv fn rescue_from_drive(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyM
                 fail err
             }
             sql.Db.commit(tx)?
-            say_err("\n$label: copied ${e.rel} again; the archive had lost its staged copy")
+            say_err("\n$label: copied ${e.rel} again; the archive had lost its copy")
             return g.1
         }
     }
     let _ = try std.sys.Fs.remove(k.stage_path)
-    say_err("\n$label: ${e.rel} is still not archived: its staged copy went bad, and the drive no longer gives the bytes the catalog recorded")
+    say_err("\n$label: ${e.rel} is still not archived: its copy was lost, and the drive no longer gives the bytes the catalog recorded")
     meter
 }
 

@@ -338,6 +338,12 @@ pub fn rescue_lost(content_id: i64, stage_path: str, disc_path: str) needs { sql
         let p = f.path.clone()
         let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND reason LIKE 'not archived:%'".exec()?
         let _ = sql"UPDATE drives SET state = 'staged', done_at = NULL WHERE id = $did AND state = 'backed_up'".exec()?
+        // A drive reopened because its disc was lost (see `lose_disc`) and not being copied
+        // now has nothing left to retry once its last lost file is back.
+        let _ = sql"""
+UPDATE drives SET state = 'staged' WHERE id = $did AND state = 'ingesting' AND pass_done = 1
+  AND NOT EXISTS (SELECT 1 FROM skipped s WHERE s.drive_id = $did AND s.kind IN ('failed', 'unreadable', 'damaged'))
+""".exec()?
     }
 }
 
