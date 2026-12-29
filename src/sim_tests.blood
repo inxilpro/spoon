@@ -853,3 +853,83 @@ test "a disc left with no files is dropped, not burned" {
         assert r.drives_done == ["HDD-001"]
     }
 }
+
+test "a Spoon folder that was moved keeps its staged files and images, and the next burn finds them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.write("/src2/c.jpg", b"photo c")?
+        let was = sim_home()
+        let _ = ingest(was, "/src", "HDD-001")?
+        // The first disc is built and waits for a blank; another drive's file waits for a disc.
+        assert plan_discs(small_disc(10), 0, true)? == 1
+        let _ = build_disc(was, next_disc()?.get()?)?
+        let _ = ingest(was, "/src2", "HDD-002")?
+        // The person moves the Spoon folder to a bigger volume, and the drives are unplugged.
+        std.sys.Fs.rename("/home", "/big")?
+        std.sys.Fs.remove_tree("/src")?
+        std.sys.Fs.remove_tree("/src2")?
+        let h = Home { root: "/big" }
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert sql"SELECT count(*) FROM contents WHERE state = 'lost'".scalar<i64>()? == 0
+        assert r.coasters.is_empty()
+        assert r.verified == ["DISC-0001", "DISC-0002"]
+        assert totals()?.verified == 3
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/b.jpg")? == "photo b!"
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0002/HDD-002/c.jpg")? == "photo c"
+        assert problem_count(1)? == 0 && problem_count(2)? == 0
+        assert !std.sys.Fs.exists("/home")?
+    }
+}
+
+test "a staged file still at its recorded path stays there, whatever folder Spoon runs in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto } {
+        migrate()?
+        two_photos("/src")?
+        let _ = ingest(sim_home(), "/src", "HDD-001")?
+        // A copy of the Spoon folder elsewhere does not take over while the first is there.
+        std.sys.Fs.make_dir_all("/big/staging/HDD-001/Photos")?
+        std.sys.Fs.write("/big/staging/HDD-001/Photos/a.jpg", b"photo a")?
+        assert adopt_moved_home(Home { root: "/big" })? == 0
+        // A file that is in neither place is not pointed anywhere new.
+        std.sys.Fs.remove("/home/staging/HDD-001/Photos/b.jpg")?
+        assert adopt_moved_home(Home { root: "/big" })? == 0
+        std.sys.Fs.remove("/home/staging/HDD-001/Photos/a.jpg")?
+        assert adopt_moved_home(Home { root: "/big" })? == 1
+        assert sql"SELECT stage_path FROM contents WHERE disc_path = 'HDD-001/Photos/a.jpg'".scalar<str>()? == "/big/staging/HDD-001/Photos/a.jpg"
+        assert sql"SELECT stage_path FROM contents WHERE disc_path = 'HDD-001/Photos/b.jpg'".scalar<str>()? == "/home/staging/HDD-001/Photos/b.jpg"
+    }
+}
+
+test "a copy resumed after the Spoon folder moved uses its staged files where they are" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto } {
+        migrate()?
+        two_photos("/src")?
+        let _ = ingest(sim_home(), "/src", "HDD-001")?
+        std.sys.Fs.rename("/home", "/big")?
+        // The copy is picked up again, as after a pause: nothing is copied to the old place.
+        let _ = sql"UPDATE drives SET state = 'ingesting'".exec()?
+        let again = ingest(Home { root: "/big" }, "/src", "HDD-001")?
+        assert again.copied == 0 && again.already == 3
+        assert !std.sys.Fs.exists("/home")?
+        assert sql"SELECT stage_path FROM contents WHERE disc_path = 'HDD-001/Photos/a.jpg'".scalar<str>()? == "/big/staging/HDD-001/Photos/a.jpg"
+    }
+}
+
+test "a drive renamed after the Spoon folder moved takes its staged files along" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let _ = ingest(sim_home(), "/src", "HDD-001")?
+        std.sys.Fs.rename("/home", "/big")?
+        std.sys.Fs.remove_tree("/src")?
+        let h = Home { root: "/big" }
+        let _ = rename_drive(h, "HDD-001", "HDD-009")?
+        assert sql"SELECT stage_path FROM contents WHERE disc_path = 'HDD-009/Photos/a.jpg'".scalar<str>()? == "/big/staging/HDD-009/Photos/a.jpg"
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert sql"SELECT count(*) FROM contents WHERE state = 'lost'".scalar<i64>()? == 0
+        assert r.verified == ["DISC-0001"]
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-009/Photos/b.jpg")? == "photo b!"
+    }
+}

@@ -41,6 +41,8 @@ pub fn rename_drive(h: Home, from: str, to: str) -> Renamed needs { sql.Db, std.
     let theirs = rename_lock(h, drive_lock(to), "Spoon is working on a drive called $to.")?
     defer std.sys.Fs.Lock.release(move theirs)
     finish_renames(h)?
+    // The staged paths changed below are found by the folder they are in now.
+    let _ = adopt_moved_home(h)?
     let .Some(d) = sql"SELECT id, label, source, state, files, bytes, volume_uuid FROM drives WHERE lower(label) = lower($from) ORDER BY label = $from DESC LIMIT 1".query_opt<DriveRow>()? else {
         fail Stop { reason: "No drive is labelled $from." }
     }

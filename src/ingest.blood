@@ -549,6 +549,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     let rules_text = load_rules(h)?
     let rules = parse_rules(rules_text)
     finish_renames(h)?
+    let _ = adopt_moved_home(h)?
     // Staging folders are named after labels, and a Mac's disk ignores case.
     let clash = sql"SELECT COALESCE((SELECT label FROM drives WHERE lower(label) = lower($label) AND label <> $label LIMIT 1), '')".scalar<str>()?
     if !clash.is_empty() { fail Stop { reason: "label '$label' differs from $clash only in case, and they would share a staging folder; pick another label" } }

@@ -180,6 +180,8 @@ pub fn take_lock(h: Home, role: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fai
 priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let report = BurnReport { verified: [], coasters: [], drives_done: [] }
     finish_renames(h)?
+    let moved = adopt_moved_home(h)?
+    if moved > 0 { say_err("found $moved staged files and images in ${h.root}: the Spoon folder was moved since they were copied") }
     for label in close_done_drives()? { drive_done(h, label, mut report)? }
     for image in coaster_images()? { remove_image(image) }
     let renamed = make_disc_paths_safe()?

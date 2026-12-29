@@ -13,7 +13,9 @@ Layout (all `namespace spoon` except `src/gui/`):
   bsqlite caps one query's result at 128 MiB, so read big tables in pages (`PAGE_ROWS`). It also
   fails (`Error.Internal`) to join or count an FTS5 word matching about a million paths, so
   search falls back to a scan for such words (`search_by_scan`). Older catalogs get file types
-  from `TypeFill`, which the worker runs while idle.
+  from `TypeFill`, which the worker runs while idle. Staged copies and images are recorded by
+  full path; `adopt_moved_home` re-points them after the Spoon folder moves, before a copy,
+  burn or rename uses them.
 - `query.blood`: the typed search syntax (`parse_query`, `Query.text`), file types by extension,
   size and date ranges, and the advanced search's form (`SearchForm`, `form_of`). Pure; tested
   directly.

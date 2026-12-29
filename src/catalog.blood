@@ -341,6 +341,71 @@ pub fn rescue_lost(content_id: i64, stage_path: str, disc_path: str) needs { sql
     }
 }
 
+/// Staged copies and disc images are recorded by their full paths. After the Spoon folder is
+/// moved or renamed, those paths name the old place, where a burn would find every staged file
+/// gone and leave it off its disc. Each recorded path whose file is gone, while the same file
+/// sits under `h`, is pointed at `h`. Returns how many paths changed.
+pub fn adopt_moved_home(h: Home) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let staging = "${h.staging()}/"
+    let images = "${h.images()}/"
+    let changed: u64 = 0
+    let after: i64 = 0
+    loop {
+        let page = sql"""
+SELECT id, stage_path FROM contents
+WHERE state IN ('queued', 'packed') AND stage_path IS NOT NULL AND id > $after
+  AND substr(stage_path, 1, length($staging)) <> $staging
+ORDER BY id LIMIT $PAGE_ROWS
+""".query_as<StageRow>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        let found: Vec<(i64, str)> = []
+        for r in page {
+            if moved_to(r.stage_path, "/staging/", staging) is .Some(there) { found.push((r.id, there)) }
+        }
+        if found.is_empty() { continue }
+        let tx = sql.Db.begin(sql.TxMode.Immediate)?
+        let done = try {
+            provide { sql.InTx(tx) } {
+                for f in found {
+                    let (id, there) = f
+                    let _ = sql"UPDATE contents SET stage_path = $there WHERE id = $id".exec()?
+                }
+            }
+        }
+        if done is .Err(e) {
+            let _ = try sql.Db.rollback(tx)
+            fail e
+        }
+        sql.Db.commit(tx)?
+        changed += found.len()
+    }
+    for d in sql"SELECT id, image_path AS stage_path FROM discs WHERE state IN ('built', 'burning', 'burned') AND image_path <> ''".query_as<StageRow>()? {
+        if d.stage_path.starts_with(images) { continue }
+        let .Some(there) = moved_to(d.stage_path, "/images/", images) else { continue }
+        let id = d.id
+        let _ = sql"UPDATE discs SET image_path = $there WHERE id = $id".exec()?
+        changed += 1
+    }
+    if changed > 0 { log_event("home", "$changed staged files and images found under ${h.root} after the Spoon folder moved")? }
+    changed
+}
+
+/// Where the file recorded at `old` is now, if it is gone from there: the part of `old` after
+/// a `marker` folder, under `root` (which ends in `/`).
+priv fn moved_to(old: str, marker: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    // A path that cannot be checked is left as it is.
+    if std.sys.Fs.exists(old) ?? true { return .None }
+    let at: u64 = 0
+    loop {
+        let i = old.find_from(marker, at) ?? std.u64.MAX
+        if i == std.u64.MAX { return .None }
+        let there = "$root${old[i + marker.len()..]}"
+        if std.sys.Fs.exists(there) ?? false { return .Some(there) }
+        at = i + 1
+    }
+}
+
 /// What a `skipped` row records. `Failed`, `Unreadable` and `Damaged` are data spoon could not copy; the
 /// rest were left out on purpose or are recorded so the catalog knows they existed.
 @derive(Eq, Show, Copy)

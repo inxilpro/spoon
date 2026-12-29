@@ -138,7 +138,8 @@ Blood needs Clang 16 or later; the Xcode command-line tools provide it.
 ## Use
 
 Spoon keeps everything in `~/Spoon` (set `SPOON_HOME` to use another folder): the catalog,
-the staging copies, the disc images, and `skip-rules.txt`. For a drive larger than the Mac's
+the staging copies, the disc images, and `skip-rules.txt`. To move the folder, quit Spoon and
+move all of it; the next copy or burn finds the staged files and images where they are now. For a drive larger than the Mac's
 available storage, turn on **1 TB storage budget** under Discs before starting in the app.
 Spoon measures its folder and available space, leaving 250 GB for image preparation and
 catalog growth. This is a working budget, not a filesystem quota. Practice images also use
