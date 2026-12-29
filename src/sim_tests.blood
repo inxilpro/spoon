@@ -263,7 +263,7 @@ test "deleting a verified file's staged copy leaves it archived" {
         assert search("photos", 5)?[0].state == "verified"
         // Whatever is left in staging, a verified file is never skipped.
         let _ = try std.sys.Fs.remove_tree("/home/staging/HDD-001")
-        let r = skip_unstaged(h, "HDD-001", true)?
+        let r = skip_unstaged(h, "HDD-001", true, [])?
         assert r.skipped.is_empty() && r.kept.is_empty()
         let hits = search("photos skipped:yes", 5)?
         assert hits.len() == 2

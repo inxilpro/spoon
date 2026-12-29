@@ -226,7 +226,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
             let h = home_from_env()
             provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
-                let r = skip_unstaged(h, label, accept)?
+                let r = skip_unstaged(h, label, accept, [])?
                 for f in r.skipped { say("${if accept { "SKIPPED" } else { "DELETED" }}  ${r.label}/${f.path}  ${fmt_bytes(f.size.to_u64())}")? }
                 for f in r.kept { say("KEPT     ${r.label}/${f.path}  ${f.why}")? }
                 say(unstaged_text(r, accept))?

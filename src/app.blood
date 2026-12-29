@@ -74,6 +74,8 @@ pub struct CopyView {
     /// Show the finished job's log, not just how it ended: a check's report is its log.
     pub keep_log: bool = false
     pub jobs_seen: u64 = 0
+    /// What the last look for files deleted from staging found (see `Job.FindDeleted`).
+    pub unstaged: Option<UnstagedReport> = .None
     /// The pick step is waiting for the person: the folder open in it, and what it shows.
     pub picking: bool = false
     pub pick_rev: u64 = 0
@@ -227,6 +229,7 @@ pub enum Msg {
     UnstageOpen(str),
     UnstageCancel,
     UnstageShow(str),
+    UnstageFind(str),
     UnstageGo(str),
     /// Turn the pick step on or off for the next archive.
     Choose,
@@ -440,7 +443,11 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.tab = 0
             a.start_other(copies, Job.Rename { from, to })
         },
-        .UnstageOpen(label) => a.unstage = label,
+        .UnstageOpen(label) => {
+            a.unstage = label.clone()
+            if !a.burn.active { a.start_other(copies, Job.FindDeleted { label }) }
+        },
+        .UnstageFind(label) => if a.unstage == label && !a.burn.active { a.start_other(copies, Job.FindDeleted { label }) },
         .UnstageCancel => a.unstage = "",
         .UnstageShow(label) => {
             let folder = std.path.join(home_for(a.practice).staging(), label)
@@ -449,8 +456,13 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         .UnstageGo(label) => {
             // Only the drive named on the card on screen.
             let confirmed = !label.is_empty() && a.unstage == label
+            let paths: Vec<str> = []
+            if a.copies.len() > 0 && a.copies[0].unstaged is .Some(r) && r.label == label {
+                for u in r.skipped { paths.push(u.path.clone()) }
+            }
+            if !confirmed || paths.is_empty() || a.burn.active { return }
             a.unstage = ""
-            if confirmed && !a.burn.active { a.start_other(copies, Job.SkipDeleted { label }) }
+            a.start_other(copies, Job.SkipDeleted { label, paths })
         },
         .RenameTo(from, to) => {
             a.label_note = a.rename_check(from, to)
@@ -1007,6 +1019,7 @@ priv fn CopyView.poll(mut c: CopyView, board: std.sync.Shared<std.sync.Mutex<Boa
     c.outcome = outcome
     c.failed = failed
     c.jobs_seen = done
+    c.unstaged = std.sync.Shared.with_mutex<Board, Option<UnstagedReport>>(board, |mut b: Board| -> Option<UnstagedReport> { b.unstaged.clone() })
     // A new tree to choose from opens at the drive's root. The rows change only on the
     // person's clicks, so polls do not read them again.
     let rev = c.pick_rev

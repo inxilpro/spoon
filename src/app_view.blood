@@ -1215,9 +1215,36 @@ priv fn draw_rename(a: App, mut v: ui.View<Msg>, lk: Looks) {
 priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.col("unstage", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
         v.text("h", "Skip Files Deleted from Staging", lk.heading)
-        v.text("b", "Delete what you do not want archived from ${a.unstage}'s staging folder, then skip it here. Spoon finds the files that are gone and records them as skipped, as if you had left them out before the copy: they are not burned, a search for skipped files finds them, and archiving ${a.unstage} again keeps them out. Files already on a disc stay as they are.", lk.muted)
+        v.text("b", "Delete what you do not want archived from ${a.unstage}'s staging folder, then look again here. Spoon lists the files that are gone, and skipping them records them as if you had left them out before the copy: they are not burned, a search for skipped files finds them, and archiving ${a.unstage} again keeps them out. Files with bytes on a disc stay as they are.", lk.muted)
+        let looking = a.busy()
+        let found: Option<UnstagedReport> = if looking || a.copies.is_empty() { .None } else { a.copies[0].unstaged.clone() }
+        let n: u64 = 0
+        if found is .Some(r) && r.label == a.unstage {
+            n = r.skipped.len()
+            v.text("found", unstaged_text(r, false), lk.body)
+            let shown: u64 = 0
+            for u in r.skipped {
+                if shown == 12 { v.text("more", "… and ${r.skipped.len() - 12} more", lk.muted); break }
+                shown += 1
+                v.row("s-${u.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                    v.text("p", u.path, lk.body)
+                    v.space()
+                    v.text("z", fmt_bytes(u.size.to_u64()), lk.muted)
+                }
+            }
+            for u in r.kept {
+                v.row("k-${u.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                    v.text("p", u.path, lk.body)
+                    v.space()
+                    v.text("w", "stays: ${u.why}", lk.muted)
+                }
+            }
+        } else if looking {
+            v.text("found", "Looking in ${a.unstage}'s staging folder…", lk.muted)
+        }
         v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            spoon.kit.button(mut v, "go", "Skip Deleted Files", primary(a.busy() || a.burn.active), Msg.UnstageGo(a.unstage.clone()))
+            spoon.kit.button(mut v, "go", if n == 0 { "Skip Deleted Files" } else { "Skip ${count(n.to_i64(), "File")}" }, primary(n == 0 || looking || a.burn.active), Msg.UnstageGo(a.unstage.clone()))
+            spoon.kit.button(mut v, "again", "Look Again", secondary(looking || a.burn.active), Msg.UnstageFind(a.unstage.clone()))
             spoon.kit.button(mut v, "show", "Show Staging in Finder", secondary(false), Msg.UnstageShow(a.unstage.clone()))
             spoon.kit.button(mut v, "cancel", "Cancel", secondary(false), Msg.UnstageCancel)
         }

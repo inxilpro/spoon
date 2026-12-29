@@ -30,8 +30,9 @@ priv struct UnstagedRow { id: i64, path: str, size: i64, mtime_ns: i64, content_
 /// bytes' place in the queue go, a search for skipped files finds it, and archiving the drive
 /// again keeps it out. Nothing with bytes on a disc, planned or burned, changes: verified
 /// files have no staged copy left, and files on a disc not yet burned or partly on discs are
-/// reported instead. Runs only while nothing copies or burns.
-pub fn skip_unstaged(h: Home, label: str, accept: bool) -> UnstagedReport needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, Stop } {
+/// reported instead. Runs only while nothing copies or burns. With `only` (the paths the
+/// person saw listed), files deleted since are listed but not skipped.
+pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> UnstagedReport needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, Stop } {
     let burn = rename_lock(h, "burn", "Spoon is burning, checking or restoring a disc. Check $label's staging once that finishes.")?
     defer std.sys.Fs.Lock.release(move burn)
     let copies = rename_lock(h, "ingest", "Spoon is copying a drive. Check $label's staging once the copy finishes or is paused.")?
@@ -86,12 +87,27 @@ ORDER BY f.id LIMIT $PAGE_ROWS
     out.skipped.sort_by { a, b => a.path.cmp(b.path) }
     out.kept.sort_by { a, b => a.path.cmp(b.path) }
     if !accept || out.skipped.is_empty() { return out }
+    if !only.is_empty() {
+        let shown: Set<str> = Set.new()
+        for p in only { shown.insert(p.clone()) }
+        let all = std.mem.replace(mut out.skipped, [])
+        out.skipped_bytes = 0
+        for u in move all {
+            if shown.contains(u.path) {
+                out.skipped_bytes += u.size
+                out.skipped.push(u)
+            }
+        }
+        if out.skipped.is_empty() { return out }
+    }
+    let accepted: Set<str> = Set.new()
+    for u in out.skipped { accepted.insert(u.path.clone()) }
     let marks = unstaged_marks(did, out.skipped)?
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     let done = try {
         provide { sql.InTx(tx) } {
             for r in gone {
-                if r.state != "queued" || r.pieces != 0 || r.waiting != 0 || r.uses != 1 { continue }
+                if !accepted.contains(r.path) { continue }
                 let fid = r.id
                 let cid = r.content_id
                 let p = r.path.clone()
@@ -219,7 +235,15 @@ test "files deleted from staging become files the person skipped, and the rest s
         // One staged copy holds the bytes of both a.jpg and its backup, so they are still needed.
         let _ = try std.sys.Fs.remove("$stage/Photos/a.jpg")
         let _ = try std.sys.Fs.remove("$stage/Backup/a copy.jpg")
-        let look = skip_unstaged(h, "HDD-001", false)?
+        // Never while a copy or burn holds its lock.
+        for role in ["burn", "ingest"] {
+            let held = take_lock(h, role)?
+            let refused: Option<UnstagedReport> = try skip_unstaged(h, "HDD-001", true, [])
+            std.sys.Fs.Lock.release(move held)
+            assert refused.is_none()
+        }
+        assert find_drive("HDD-001")?.get()?.files == 6
+        let look = skip_unstaged(h, "HDD-001", false, [])?
         assert look.skipped.len() == 3
         assert look.skipped[0].path == "Video/Old/y.dv" && look.skipped[2].path == "notes.txt"
         assert look.skipped_bytes == 6 + 7 + 5
@@ -227,8 +251,12 @@ test "files deleted from staging become files the person skipped, and the rest s
         // Looking changes nothing.
         assert find_drive("HDD-001")?.get()?.files == 6
         assert search("x skipped:only", 5)?.is_empty()
-        let r = skip_unstaged(h, "HDD-001", true)?
+        // Only what the person saw listed is skipped: a file deleted after the list stays.
+        std.sys.Fs.remove("$stage/Photos/b.jpg")?
+        let r = skip_unstaged(h, "HDD-001", true, ["Video/Old/y.dv", "Video/x.dv", "notes.txt"])?
         assert r.skipped.len() == 3
+        assert search("b.jpg", 5)?[0].state == "queued"
+        std.sys.write_text("$stage/Photos/b.jpg", "photo b")?
         let d = find_drive("HDD-001")?.get()?
         assert d.files == 3 && d.state == "staged"
         let hits = search("x skipped:yes", 5)?
@@ -252,6 +280,6 @@ test "files deleted from staging become files the person skipped, and the rest s
         assert search("y skipped:only", 5)?.len() == 1
         assert find_drive("HDD-001")?.get()?.files == 3
         // Nothing more is missing that can be skipped.
-        assert skip_unstaged(h, "HDD-001", true)?.skipped.is_empty()
+        assert skip_unstaged(h, "HDD-001", true, [])?.skipped.is_empty()
     }
 }
