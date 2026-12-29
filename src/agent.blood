@@ -45,23 +45,39 @@ priv fn answer_raw(req: Request, raw: Vec<u8>, mut data: std.bytes.Bytes) -> Rep
     }
     // Creation time and xattrs are read by name, which these files do not have in UTF-8.
     if req.op == "meta" { return Reply { ok: true } }
-    fail std.sys.io(std.sys.IoKind.Invalid, "${req.path}: its name on the drive is not UTF-8, so the companion cannot open it as a folder yet")
+    fail std.sys.io(std.sys.IoKind.Invalid, "${req.path}: cannot ${req.op} a path that is not UTF-8")
 }
 
 priv fn answer_or_fail(req: Request, mut data: std.bytes.Bytes, mut names: Names) -> Reply needs { std.sys.Fs, std.sys.Process, FileMeta } fails { std.sys.IoError } {
     let p = req.path.clone()
     if req.op == "hello" { return Reply { ok: true, i: WIRE_VERSION, text: AGENT_VERSION } }
-    if names.raw.lookup(p) is .Some(raw) { return answer_raw(req, raw, mut data)? }
+    let parent = names.raw.lookup(p)
+    if req.op != "list" && parent is .Some(raw) { return answer_raw(req, raw, mut data)? }
     if req.op == "exists" { return Reply { ok: std.sys.Fs.exists(p)? } }
     if req.op == "stat" { return Reply { ok: true, stat: wire_stat(std.sys.Fs.stat(p)?) } }
     if req.op == "read_link" { return Reply { ok: true, text: std.sys.Fs.read_link(p)? } }
     if req.op == "list" {
-        let listing = std.sys.Fs.list_lossless(p)?
+        // list_lossless takes text. Linux exposes the open directory under an ASCII
+        // name for the duration of the listing. Keep only the real bytes for later reads.
+        let listing = if parent is .Some(bytes) {
+            let fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(bytes.view_of()), std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.list_lossless("/proc/self/fd/${fd.borrow().raw_fd()}")?
+        } else { std.sys.Fs.list_lossless(p)? }
         let entries: Vec<WireEntry> = []
         let taken: Set<str> = Set.new()
         for e in listing.entries {
             taken.insert(e.name.clone())
-            let st = if e.kind == std.sys.FileKind.Symlink { WireStat {} } else {
+            let st = if parent is .Some(bytes) {
+                let raw = std.bytes.Bytes.new()
+                raw.push_bytes(bytes.view_of())
+                raw.push_byte(47)
+                raw.push_str(e.name)
+                let path = std.path.OsPath.from_bytes(raw.view_of())
+                let info = match try std.sys.Fs.stat_os(path) { .Ok(s) => wire_stat(s), .Err(_) => WireStat {} }
+                names.raw.insert(std.path.join(p, e.name), raw.into_vec())
+                info
+            } else if e.kind == std.sys.FileKind.Symlink { WireStat {} } else {
                 match try std.sys.Fs.stat(std.path.join(p, e.name)) { .Ok(s) => wire_stat(s), .Err(_) => WireStat {} }
             }
             entries.push(WireEntry { name: e.name.clone(), kind: kind_name(e.kind), hidden: e.hidden, stat: st })
@@ -71,7 +87,7 @@ priv fn answer_or_fail(req: Request, mut data: std.bytes.Bytes, mut names: Names
             // Never the name of a file that is really called that.
             while !taken.insert(name.clone()) { name = "$name~latin1" }
             let raw = std.bytes.Bytes.new()
-            raw.push_str(p)
+            if parent is .Some(bytes) { raw.push_bytes(bytes.view_of()) } else { raw.push_str(p) }
             raw.push_byte(47)
             raw.push_bytes(bad.view_of())
             let path = std.path.OsPath.from_bytes(raw.view_of())
@@ -567,5 +583,46 @@ test "a file whose name is not UTF-8 is listed and read under its Latin-1 readin
         assert data.to_str()? == "latin-1"
         let _ = agent_answer(Request { op: "read", path: std.path.join(dir, "café.txt"), len: 100 }, mut data, mut names)
         assert data.to_str()? == "utf-8"
+    }
+}
+
+test "a Latin-1 folder keeps the raw path through nested folders and colliding files" {
+    provide { std.sys.Host, FileMeta.None } {
+        let t = std.r#test.TempDir.with_prefix("spoon-folders")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.make_dir_all("$dir/café/sub")?
+        std.sys.Fs.write("$dir/café/sub/é", b"other")?
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("$dir/caf")
+        raw.push_byte(233)
+        // APFS cannot create this fixture.
+        if (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_bytes(raw.view_of()), 448)).is_err() { return }
+        raw.push_str("/sub")
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_bytes(raw.view_of()), 448)?
+        raw.push_str("/")
+        let child = std.bytes.Bytes.new()
+        child.push_bytes(raw.view_of())
+        child.push_str("é")
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(child.view_of()), b"plain")?
+        raw.push_byte(233)
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw.view_of()), b"legacy")?
+        let data = std.bytes.Bytes.new()
+        let names = Names {}
+        let alias = "$dir/café~latin1"
+        let root = agent_answer(Request { op: "list", path: dir.clone() }, mut data, mut names)
+        assert root.entries[1].kind == "dir"
+        let sub = agent_answer(Request { op: "list", path: alias.clone() }, mut data, mut names)
+        assert sub.ok
+        assert sub.entries[0].name == "sub"
+        let files = agent_answer(Request { op: "list", path: "$alias/sub" }, mut data, mut names)
+        assert files.entries[0].stat.len == 5
+        assert files.entries[1].stat.len == 6
+        let _ = agent_answer(Request { op: "read", path: "$alias/sub/é~latin1", len: 20 }, mut data, mut names)
+        assert data.to_str()? == "legacy"
+        let _ = agent_answer(Request { op: "read", path: "$alias/sub/é", len: 20 }, mut data, mut names)
+        assert data.to_str()? == "plain"
+        let _ = agent_answer(Request { op: "read", path: "$dir/café/sub/é", len: 20 }, mut data, mut names)
+        assert data.to_str()? == "other"
     }
 }
