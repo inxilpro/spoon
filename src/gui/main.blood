@@ -13,10 +13,9 @@ pub fn main() -> u8 {
         let web = std.sync.Shared.new_mutex<spoon.Web>(spoon.load_web())
         let ledger = spoon.new_ledger()
         scope {
-            let w = fork { spoon.copy_workers(copies.view_of(), ledger) }
+            let w = fork { spoon.copy_workers(copies.view_of(), burner, ledger) }
             let settings = spoon.companion_settings()
             let c = fork { spoon.companion_poller(copies[0], settings) }
-            let b = fork { spoon.worker(burner, ledger) }
             let s = fork { spoon.web_server(web) }
             let m = fork { spoon.web_measure(web) }
             let app = spoon.App {}
@@ -31,7 +30,6 @@ pub fn main() -> u8 {
             if running { std.sys.Process.exit(0) }
             w.join_ok()
             c.join_ok()
-            b.join_ok()
             s.join_ok()
             m.join_ok()
         }

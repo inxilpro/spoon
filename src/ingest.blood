@@ -853,7 +853,11 @@ priv fn rescue_from_drive(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyM
     meter
 }
 
-priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, Stop } {
+/// How many times a batch the catalog was too busy for is tried, `BUSY_PAUSE` apart.
+const BUSY_TRIES: u64 = 12
+const BUSY_PAUSE_MS: i64 = 5_000
+
+priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Stop } {
     if pending.is_empty() { return 0 }
     // One full flush of the staging disk's cache before the catalog says the files are there.
     let last = ""
@@ -864,7 +868,22 @@ priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     } }
     if synced is .Err(e) { fail staging_error(last, e) }
-    let dups = write_batch(drive_id, label, pending)?
+    // A batch is all or nothing, so one the catalog was too busy for is written again.
+    let tries: u64 = 0
+    let dups: Vec<str> = []
+    loop {
+        match try write_batch(drive_id, label, pending) {
+            .Ok(d) => {
+                dups = d
+                break
+            },
+            .Err(e) => {
+                tries += 1
+                if !(e is .Busy) || tries >= BUSY_TRIES { fail e }
+                std.sys.Clock.sleep(std.time.millis(BUSY_PAUSE_MS))
+            },
+        }
+    }
     for d in dups { let _ = try std.sys.Fs.remove(d) }
     pending.clear()
     dups.len()

@@ -99,31 +99,18 @@ pub fn Work.title(w: Work) -> str {
 /// The most lines a job keeps in its log; the log file has all of them.
 const LOG_KEEP: u64 = 400
 
-/// Runs the burner's jobs from `board` until the window closes, each on a catalog connection
-/// of its own.
-pub fn worker(board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    loop {
-        let quit = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit })
-        if quit { break }
-        let .Some(w) = take_job(board) else {
-            let _ = try std.tasks.sleep(std.time.millis(150))
-            continue
-        }
-        let (outcome, failed) = run_work(w.clone(), board, ledger)
-        end_job(board, w, outcome, failed)
-    }
-}
-
-/// Runs the jobs from the copy boards until the window closes: one job per board at a time,
-/// and as many boards at once as have jobs. While jobs for one home run, they share one
-/// catalog connection. bsqlite reads the whole write-ahead log another connection wrote
-/// before each write, and the log only shrinks when no connection is busy, so copies on
-/// connections of their own each slowed to a crawl; sharing one serializes only their
-/// short catalog writes. Between groups of jobs, board 0 fills in older files' types.
-pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+/// Runs the jobs from the copy boards and the burner's board until the window closes: one job
+/// per board at a time, and as many boards at once as have jobs. While jobs for one home run,
+/// they share one catalog connection. bsqlite reads the whole write-ahead log another
+/// connection wrote before each write, and the log only shrinks when no connection is busy, so
+/// copies on connections of their own each slowed to a crawl; sharing one serializes only
+/// their short catalog writes. A burn on a connection of its own also made a copy writing at
+/// the same moment fail with Busy, so the burner joins the group too. Between groups of jobs,
+/// board 0 fills in older files' types.
+pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
         if std.sync.Shared.with_mutex<Board, bool>(boards[0], |mut b: Board| -> bool { b.quit }) { break }
-        let .Some(h) = pending_home(boards) else {
+        let .Some(h) = pending_home(boards, burner) else {
             fill_types_idle(boards[0])
             let _ = try std.tasks.sleep(std.time.millis(150))
             continue
@@ -133,14 +120,16 @@ pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], ledger: st
             provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
                 scope {
-                    let t0 = fork { slot_loop(boards, 0, ledger, h) }
-                    let t1 = fork { slot_loop(boards, 1, ledger, h) }
-                    let t2 = fork { slot_loop(boards, 2, ledger, h) }
-                    let t3 = fork { slot_loop(boards, 3, ledger, h) }
+                    let t0 = fork { slot_loop(boards, burner, boards[0], ledger, h) }
+                    let t1 = fork { slot_loop(boards, burner, boards[1], ledger, h) }
+                    let t2 = fork { slot_loop(boards, burner, boards[2], ledger, h) }
+                    let t3 = fork { slot_loop(boards, burner, boards[3], ledger, h) }
+                    let tb = fork { slot_loop(boards, burner, burner, ledger, h) }
                     t0.join_ok()
                     t1.join_ok()
                     t2.join_ok()
                     t3.join_ok()
+                    tb.join_ok()
                 }
             }
             ""
@@ -150,36 +139,43 @@ pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], ledger: st
         }
         // The catalog would not open: every job waiting for it ends saying why.
         if why.is_empty() { continue }
-        for board in boards {
-            let mine = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
-                match b.job { .Some(w) => w.home == h, .None => false }
-            })
-            if !mine { continue }
-            let .Some(w) = take_job(board) else { continue }
-            end_job(board, w, why.clone(), true)
-        }
+        for board in boards { end_unopened(board, h, why) }
+        end_unopened(burner, h, why)
     }
 }
 
+/// Ends the board's waiting job for `h`, if it has one, saying why the catalog would not open.
+priv fn end_unopened(board: std.sync.Shared<std.sync.Mutex<Board>>, h: Home, why: str) {
+    let mine = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+        match b.job { .Some(w) => w.home == h, .None => false }
+    })
+    if !mine { return }
+    let .Some(w) = take_job(board) else { return }
+    end_job(board, w, why.clone(), true)
+}
+
 /// The home of the first job waiting on any board.
-priv fn pending_home(boards: [std.sync.Shared<std.sync.Mutex<Board>>]) -> Option<Home> {
+priv fn pending_home(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>) -> Option<Home> {
     for board in boards {
-        let h = std.sync.Shared.with_mutex<Board, Option<Home>>(board, |mut b: Board| -> Option<Home> {
-            match b.job { .Some(w) => .Some(w.home.clone()), .None => .None }
-        })
+        let h = waiting_home(board)
         if h is .Some(_) { return h }
     }
-    .None
+    waiting_home(burner)
+}
+
+priv fn waiting_home(board: std.sync.Shared<std.sync.Mutex<Board>>) -> Option<Home> {
+    std.sync.Shared.with_mutex<Board, Option<Home>>(board, |mut b: Board| -> Option<Home> {
+        match b.job { .Some(w) => .Some(w.home.clone()), .None => .None }
+    })
 }
 
 /// How long a group of jobs stays open with nothing running, so the next drive started soon
 /// after joins it.
 const GROUP_LINGER_NS: u64 = 2_000_000_000
 
-/// Runs board `i`'s jobs for home `h` on the group's catalog connection, until no board has a
+/// Runs `board`'s jobs for home `h` on the group's catalog connection, until no board has a
 /// job running for a moment, or a job waits for another home, or the window closes.
-priv fn slot_loop(boards: [std.sync.Shared<std.sync.Mutex<Board>>], i: u64, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home) needs { FileMeta, Keychain, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let board = boards[i]
+priv fn slot_loop(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home) needs { FileMeta, Keychain, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let idle_ns = std.sys.Clock.now()
     loop {
         if std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit }) { break }
@@ -193,7 +189,7 @@ priv fn slot_loop(boards: [std.sync.Shared<std.sync.Mutex<Board>>], i: u64, ledg
             idle_ns = std.sys.Clock.now()
             continue
         }
-        let (busy, other) = group_state(boards, h)
+        let (busy, other) = group_state(boards, burner, h)
         if busy { idle_ns = std.sys.Clock.now() }
         if !busy && (other || std.sys.Clock.now() - idle_ns >= GROUP_LINGER_NS) { break }
         let _ = try std.tasks.sleep(std.time.millis(150))
@@ -201,17 +197,20 @@ priv fn slot_loop(boards: [std.sync.Shared<std.sync.Mutex<Board>>], i: u64, ledg
 }
 
 /// Whether any board runs a job, and whether a job waits for a home other than `h`.
-priv fn group_state(boards: [std.sync.Shared<std.sync.Mutex<Board>>], h: Home) -> (bool, bool) {
-    let busy = false
-    let other = false
+priv fn group_state(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, h: Home) -> (bool, bool) {
+    let (busy, other) = board_state(burner, h)
     for board in boards {
-        let (r, o) = std.sync.Shared.with_mutex<Board, (bool, bool)>(board, |mut b: Board| -> (bool, bool) {
-            (b.running is .Some(_), match b.job { .Some(w) => w.home != h, .None => false })
-        })
+        let (r, o) = board_state(board, h)
         if r { busy = true }
         if o { other = true }
     }
     (busy, other)
+}
+
+priv fn board_state(board: std.sync.Shared<std.sync.Mutex<Board>>, h: Home) -> (bool, bool) {
+    std.sync.Shared.with_mutex<Board, (bool, bool)>(board, |mut b: Board| -> (bool, bool) {
+        (b.running is .Some(_), match b.job { .Some(w) => w.home != h, .None => false })
+    })
 }
 
 /// Takes the board's next job, if it has one, and clears what the last job left.
@@ -284,19 +283,6 @@ priv fn fill_types_idle(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { s
             b.fill_fraction = -1.0
         }
     })
-}
-
-/// Runs one job on a catalog connection of its own and says how it ended.
-priv fn run_work(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) -> (str, bool) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let h = w.home.clone()
-    let why = try {
-        std.sys.Fs.make_dir_all(h.root)?
-        return provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } { run_job(w, board, ledger) }
-    } catch {
-        std.sys.IoError { kind, path } => "Cannot open the catalog: ${kind.message()}: $path",
-        e => "Cannot open the catalog: $e",
-    }
-    (why, true)
 }
 
 /// Runs one job on the catalog connection it is given and says how it ended.
@@ -606,6 +592,54 @@ test "a job's progress line and finished lines reach the board and the log file"
         assert log[1].starts_with("copy HDD-001: 4 files copied")
         let file = std.sys.Fs.read_text("/spoon.log")?
         assert file.starts_with("HDD-001: could not copy a.txt\ncopy HDD-001: 4 files copied")
+    }
+}
+
+test "the burner's jobs run beside a copy, in the copies' group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FileMeta.None } {
+        let t = std.r#test.TempDir.with_prefix("spoon-group")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let h = Home { root: std.path.join(root, "home") }
+        let drive = std.path.join(root, "drive")
+        std.sys.Fs.make_dir_all("$drive/Photos")?
+        for i in 0..40 { std.sys.write_text("$drive/Photos/p$i.jpg", "photo $i")? }
+        let boards: Vec<std.sync.Shared<std.sync.Mutex<Board>>> = []
+        for _ in 0..COPY_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
+        let burner = std.sync.Shared.new_mutex<Board>(Board {})
+        let ledger = new_ledger()
+        std.sync.Shared.with_mutex<Board, ()>(boards[1], |mut b: Board| {
+            b.job = .Some(Work { job: .Ingest { source: drive.clone(), label: "HDD-001", choose: false }, home: h.clone(), practice: false })
+        })
+        std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| {
+            b.job = .Some(Work { job: .Requeue { label: "DISC-0009" }, home: h.clone(), practice: false })
+        })
+        provide { Keychain.File(std.path.join(root, "keys")) } {
+            scope {
+                let w = fork { copy_workers(boards.view_of(), burner, ledger) }
+                let waited: u64 = 0
+                while waited < 200 {
+                    let copied = std.sync.Shared.with_mutex<Board, bool>(boards[1], |mut b: Board| -> bool { b.jobs_done == 1 })
+                    let burned = std.sync.Shared.with_mutex<Board, bool>(burner, |mut b: Board| -> bool { b.jobs_done == 1 })
+                    if copied && burned { break }
+                    let _ = try std.tasks.sleep(std.time.millis(100))
+                    waited += 1
+                }
+                for board in boards { std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.quit = true }) }
+                std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.quit = true })
+                w.join_ok()
+            }
+        }
+        let (copy_out, copy_failed) = std.sync.Shared.with_mutex<Board, (str, bool)>(boards[1], |mut b: Board| -> (str, bool) { (b.outcome.clone(), b.failed) })
+        let (burn_out, burn_failed) = std.sync.Shared.with_mutex<Board, (str, bool)>(burner, |mut b: Board| -> (str, bool) { (b.outcome.clone(), b.failed) })
+        for board in move boards { std.sync.Shared.release_mutex(move board) }
+        std.sync.Shared.release_mutex(move burner)
+        release_ledger(move ledger)
+        assert !copy_failed
+        assert copy_out.starts_with("HDD-001: 40 files copied")
+        // The burner's job ran and ended on its own terms, not on the catalog.
+        assert burn_failed
+        assert burn_out == "no disc is labelled DISC-0009"
     }
 }
 
