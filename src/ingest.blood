@@ -520,6 +520,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     if !Source.exists(source)? { fail Stop { reason: "source $source does not exist" } }
     let rules_text = load_rules(h)?
     let rules = parse_rules(rules_text)
+    finish_renames(h)?
     // Staging folders are named after labels, and a Mac's disk ignores case.
     let clash = sql"SELECT COALESCE((SELECT label FROM drives WHERE lower(label) = lower($label) AND label <> $label LIMIT 1), '')".scalar<str>()?
     if !clash.is_empty() { fail Stop { reason: "label '$label' differs from $clash only in case, and they would share a staging folder; pick another label" } }
@@ -528,6 +529,9 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
         for r in sql"SELECT id, label FROM drives".query_as<LabelRow>()? { taken.push(r.label.clone()) }
         let why = label_clash(label, taken)
         if !why.is_empty() { fail Stop { reason: why } }
+        if waits_for_disc(label)? {
+            fail Stop { reason: "files from a drive called $label before it was renamed are still waiting for a disc in a folder called $label; pick another label until they are on discs" }
+        }
     }
     let vol = Source.volume(source)
     let drive = begin_drive(label, source, vol, rules_text)?
@@ -1337,6 +1341,31 @@ test "what the person leaves out is not copied, is recorded with its size, and s
         assert left.len() == 1
         assert left[0].path == "Video/Old"
         assert find_drive(d.label)?.get()?.state == "staged"
+    }
+}
+
+test "a renamed drive's next pass keeps its skip choices and staged files, under the new name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, PickFrom, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        video_drive()?
+        std.sys.write_text("/picks", "Video\n")?
+        let _ = ingest(h, "/src", "HDD-001")?
+        let _ = rename_drive(h, "HDD-001", "HDD-009")?
+        // The pass starts with Video still chosen, and finds Photos already staged.
+        std.sys.write_text("/picks", "")?
+        let again = ingest(h, "/src", "HDD-009")?
+        assert std.sys.Fs.read_text("/picks-before")? == "1"
+        assert again.copied == 0 && again.already == 1
+        // Bringing Video back copies it beside them.
+        std.sys.write_text("/picks", "-Video\n")?
+        let back = ingest(h, "/src", "HDD-009")?
+        assert back.copied == 2 && back.already == 1
+        assert std.sys.Fs.read_text("/home/staging/HDD-009/Photos/a.jpg")? == "photo a"
+        assert std.sys.Fs.read_text("/home/staging/HDD-009/Video/tape1.dv")? == "a long home video"
+        assert !std.sys.Fs.exists("/home/staging/HDD-001")?
+        assert sql"SELECT count(*) FROM drives".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM files".scalar<i64>()? == 3
     }
 }
 

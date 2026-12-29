@@ -305,7 +305,7 @@ priv fn draw_copy(a: App, c: CopyView, i: u64, mut v: ui.View<Msg>, lk: Looks) {
             // Pausing is safe while archiving and until the burn starts; a burn has to run to
             // the end.
             let archiving = c.phase < PHASE_PLAN && !c.running.starts_with("Checking")
-            if c.phase < PHASE_BURN && !c.running.starts_with("Checking") && c.prompt.is_empty() && !c.picking {
+            if c.phase < PHASE_BURN && !c.running.starts_with("Checking") && !c.running.starts_with("Renaming") && c.prompt.is_empty() && !c.picking {
                 if c.pausing {
                     v.text("pause", "Pausing at the next safe point…", lk.muted)
                 } else {
@@ -662,30 +662,79 @@ priv fn draw_drives(a: App, mut v: ui.View<Msg>, lk: Looks, full: bool) {
                     }
                     let st = if a.choose || again { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }
                     if !again { ui.kit.checkbox(mut v, "choose", "After the scan, let me choose files and folders to skip", st, Msg.Choose, .Dark) }
+                    // A new partition's label is the drive's name and its number, shown apart.
+                    let (vols, taken) = a.naming()
+                    let parts = if again || !vol.label.is_empty() { Vec.new<Partition>() } else { disk_labels(vols, taken, a.picked, a.label) }
+                    let fixed = named_drive(parts, vols, a.picked)
                     v.row("pr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                        v.field("label", "Label", a.label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: lk.field }, { move s => Msg.Label(s) })
-                        ui.kit.button(mut v, "go", if again { "Scan again" } else if a.choose { "Start scanning" } else { "Start copying" }, primary(full), .Dark, Msg.Start)
+                        if parts.is_empty() {
+                            v.field("label", "Label", a.label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: lk.field }, { move s => Msg.Label(s) })
+                        } else {
+                            v.col("name", ui.Box { gap: 2.0 }) { mut v =>
+                                v.text("nh", "Drive name", lk.muted)
+                                v.row("nr", ui.Box { align: .Center, gap: if fixed.is_empty() { 4.0 } else { 0.0 } }) { mut v =>
+                                    if fixed.is_empty() {
+                                        v.field("prefix", "Drive name", a.prefix, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: lk.field }, { move s => Msg.Prefix(s) })
+                                    } else {
+                                        v.text("prefix", fixed, lk.big)
+                                    }
+                                    if partition_of(a.prefix.trim()) is .None { v.text("n", ".${partition_number(a.label)}", lk.big) }
+                                }
+                            }
+                        }
+                        // A partition named without a number has to be renamed first (see `draw_partitions`).
+                        let rename_first = parts.any(|p| !p.rename.is_empty() && p.path != a.picked)
+                        ui.kit.button(mut v, "go", if again { "Scan again" } else if a.choose { "Start scanning" } else { "Start copying" }, primary(full || rename_first), .Dark, Msg.Start)
                         ui.kit.button(mut v, "print", "Print label", secondary(a.print_state == LABEL_WORKING), .Dark, Msg.PrintNewLabel)
                         ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.Unpick)
                     }
                     if !a.label_note.is_empty() { v.text("pn", a.label_note, lk.bad) }
-                    if !again { draw_partitions(a, mut v, lk) }
+                    if !parts.is_empty() { draw_partitions(a, parts, vols, fixed, mut v, lk) }
                 }
             }
         }
     }
 }
 
-/// For a volume that shares its physical disk with others: how to name them, so one label on
-/// the drive covers them all.
-priv fn draw_partitions(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    let (vols, taken) = a.naming()
-    let parts = disk_labels(vols, taken, a.picked, a.label)
-    if parts.is_empty() { return }
-    let base = match partition_of(parts[0].label) { .Some((b, _)) => b, .None => parts[0].label.clone() }
+/// The drive name the picked partition must have, because another partition on its disk was
+/// already named with it and a number; empty while the name is the person's to choose.
+priv fn named_drive(parts: [Partition], vols: [Volume], picked: str) -> str {
+    for p in parts {
+        if p.path == picked { continue }
+        for v in vols {
+            if v.path == p.path && partition_of(v.label) is .Some((b, _)) { return b }
+        }
+    }
+    ""
+}
+
+/// For a volume that shares its physical disk with others: how they are named, so one label
+/// on the drive covers them all, and a partition named without a number to rename first.
+priv fn draw_partitions(a: App, parts: [Partition], vols: [Volume], fixed: str, mut v: ui.View<Msg>, lk: Looks) {
+    let base = match partition_of(a.label) { .Some((b, _)) => b, .None => a.label.clone() }
+    for p in parts {
+        if p.rename.is_empty() || p.path == a.picked { continue }
+        let state = ""
+        for x in vols { if x.path == p.path { state = x.state.clone() } }
+        let copying = a.copies.any(|c| !c.running.is_empty() && c.source == p.path)
+        let now = if copying { "being copied now" } else if state.is_empty() { "named" } else { drive_state_text(state) }
+        v.col("plain-${p.path}", ui.Box { gap: 8.0, style: lk.warn }) { mut v =>
+            v.text("t", "Rename ${p.label} to ${p.rename} first", lk.big)
+            v.text("b", "${p.label} is another partition on this disk (${p.name}, $now). A name without a number is a drive of its own, so the other partitions cannot be ${p.label}.2 and so on beside it. As ${p.rename}, it shares the drive name ${p.label} with them.", lk.body)
+            v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "rename", "Rename to ${p.rename}", primary(a.busy() || a.burn.active), .Dark, Msg.RenameTo(p.label.clone(), p.rename.clone()))
+                let note = if copying { "Spoon renames it once its copy finishes, or after you pause it." } else if a.busy() || a.burn.active { "Spoon renames it once nothing is copying or burning." } else { "Its files, staged copies and skip choices move with it. Discs already made keep the old name in their own inventory." }
+                v.text("n", note, lk.muted)
+            }
+        }
+    }
     let names: Vec<str> = []
-    for p in parts { names.push(if p.path == a.picked { "${p.label} (this one)" } else { "${p.label} ${p.name}" }) }
-    v.text("parts", "This drive has ${parts.len()} partitions: ${std.text.join(names, ", ")}. They share the name $base, and Print label makes one label for the drive that lists them all.", lk.muted)
+    for p in parts {
+        let label = if p.rename.is_empty() { p.label.clone() } else { p.rename.clone() }
+        names.push(if p.path == a.picked { "$label (this one)" } else { "$label ${p.name}" })
+    }
+    let why = if fixed.is_empty() { "Type the drive's name once; each partition gets its number after it." } else { "Its partitions copied before set the name. To change it, rename them in the Catalog." }
+    v.text("parts", "This disk has ${parts.len()} partitions, all under the drive name $base: ${std.text.join(names, ", ")}. $why Print label makes one label for the drive that lists them all.", lk.muted)
 }
 
 /// Setting up the Linux companion, and how it is doing.
@@ -890,7 +939,9 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         v.space()
         restore_button(a, mut v, if a.folder.is_empty() { "Restore drive…" } else { "Restore folder…" }, a.drive_label, a.folder)
         print_button(a, mut v, "print", Msg.PrintLabel(a.drive_label.clone()))
+        ui.kit.button(mut v, "rename", "Rename…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: a.rename_from == a.drive_label }, .Dark, Msg.RenameOpen(a.drive_label.clone()))
     }
+    if a.rename_from == a.drive_label { draw_rename(a, mut v, lk) }
     let l = a.listing
     if !l.unread.is_empty() {
         // Everything the drive could not read, wherever it is, so it is never hunted for.
@@ -965,6 +1016,20 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         if l.folders.len().to_i64() >= LIST_MAX || l.files.len().to_i64() >= LIST_MAX {
             v.text("more", "Showing the first $LIST_MAX; search to find the rest.", lk.muted)
         }
+    }
+}
+
+/// Renaming the open drive: its new name, and what a rename keeps and what it cannot change.
+priv fn draw_rename(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    v.col("rename", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
+        v.text("h", "Rename ${a.rename_from}", lk.heading)
+        v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.field("to", "New label", a.rename_to, ui.FieldSpec { w: .Fixed { pt: 220.0 }, style: lk.field }, { move s => Msg.RenameText(s) })
+            ui.kit.button(mut v, "go", "Rename", primary(a.rename_to.trim() == a.rename_from), .Dark, Msg.RenameGo)
+            ui.kit.button(mut v, "cancel", "Cancel", secondary(false), .Dark, Msg.RenameCancel)
+        }
+        if !a.rename_note.is_empty() { v.text("note", a.rename_note, lk.bad) }
+        v.text("b", "Its files, staged copies, skip choices and history move to the new name, also after it is copied or burned. A partition's label is its drive's name and its number, such as Photos.2. Discs already made keep the old name in their own inventory and catalog copy; Spoon's catalog finds their files under the new one.", lk.muted)
     }
 }
 

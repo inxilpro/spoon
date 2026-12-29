@@ -675,3 +675,140 @@ test "two drives copied at once share a duplicate, which is stored, burned and v
         assert on_a != on_b && on_a == a
     }
 }
+
+/// Why renaming a drive was refused, or empty when it went through.
+priv fn rename_refusal(h: Home, from: str, to: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = rename_drive(h, from, to)?
+        ""
+    } catch {
+        Stop { reason } => reason,
+        e => "other failure",
+    }
+}
+
+test "a copied partition renamed to NAME.1 lets the next partition join it, and its disc uses the new name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.write("/src2/notes.txt", b"second partition")?
+        std.sys.Fs.write("/src2/a again.jpg", b"photo a")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "Super_Duper_2008")?
+        // A plain name is a drive of its own, so the next partition cannot use it as a prefix.
+        let blocked = try { let _ = ingest(h, "/src2", "Super_Duper_2008.2")?; "" } catch { Stop { reason } => reason, e => "other failure" }
+        assert blocked.contains("already a drive's label")
+        let r = rename_drive(h, "super_duper_2008", "Super_Duper_2008.1")?
+        assert r == Renamed { from: "Super_Duper_2008", to: "Super_Duper_2008.1", files: 3, discs: [] }
+        assert find_drive("Super_Duper_2008")? is .None
+        assert find_drive("Super_Duper_2008.1")? is .Some(d) && d.id == 1 && d.state == "staged"
+        assert !std.sys.Fs.exists("/home/staging/Super_Duper_2008")?
+        assert std.sys.Fs.read_text("/home/staging/Super_Duper_2008.1/Photos/a.jpg")? == "photo a"
+        let second = ingest(h, "/src2", "Super_Duper_2008.2")?
+        assert second.copied == 2 && second.duplicates == 1
+        // The drive's name finds both partitions; the old name finds nothing.
+        assert search("drive:Super_Duper_2008", 10)?.len() == 5
+        let old: Option<Vec<Hit>> = try search("drive:Super_Duper_2008.3", 10)
+        assert old.is_none()
+        let b = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert b.verified == ["DISC-0001"]
+        assert b.drives_done.len() == 2
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/Super_Duper_2008.1/Photos/a.jpg")? == "photo a"
+        let inv = std.sys.Fs.read_text("/sim-drive/DISC-0001/INVENTORY.tsv")?
+        assert inv.contains("\tSuper_Duper_2008.1\tBackup/a copy.jpg\t")
+        assert inv.contains("\tSuper_Duper_2008.2\ta again.jpg\t")
+        assert !inv.contains("Super_Duper_2008\t") && !inv.contains("Super_Duper_2008/")
+        assert totals()?.verified == 3
+        assert !std.sys.Fs.exists("/home/staging/Super_Duper_2008.1")?
+    }
+}
+
+test "a drive renamed after its disc was burned keeps its files there, and the disc keeps the old name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.write("/src2/notes.txt", b"another drive")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        let _ = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        let _ = ingest(h, "/src2", "HDD-002")?
+        // Nothing renames while a copy or a burn holds its lock, and names stay unique.
+        let busy = take_lock(h, "ingest")?
+        let copying = rename_refusal(h, "HDD-001", "Photos-2009")
+        std.sys.Fs.Lock.release(move busy)
+        assert copying.contains("copying a drive")
+        let burning = take_lock(h, "burn")?
+        let burns = rename_refusal(h, "HDD-001", "Photos-2009")
+        std.sys.Fs.Lock.release(move burning)
+        assert burns.contains("burning")
+        assert rename_refusal(h, "HDD-001", "hdd-002").contains("already used")
+        assert rename_refusal(h, "HDD-001", "hdd-001").contains("only in case")
+        assert rename_refusal(h, "HDD-001", "HDD-002.1").contains("already a drive's label")
+        assert rename_refusal(h, "HDD-404", "X").contains("No drive")
+        assert find_drive("HDD-001")? is .Some(_)
+        let r = rename_drive(h, "HDD-001", "Photos-2009")?
+        assert r.discs == ["DISC-0001"]
+        assert renamed_text(r).contains("DISC-0001 was made before the rename: the inventory and catalog copy on it still say HDD-001.")
+        let hits = search("drive:Photos-2009", 10)?
+        assert hits.len() == 3 && hits[0].drive == "Photos-2009" && hits[0].discs == "DISC-0001"
+        // The burned disc keeps its folder, and the catalog still finds every piece on it.
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/a.jpg")? == "photo a"
+        for p in pieces_of(1)? { assert p.disc_path.starts_with("HDD-001/") }
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/INVENTORY.tsv")?.contains("\tHDD-001\tBackup/a copy.jpg\t")
+        // Its files are all on discs, so HDD-001 can name another drive.
+        let r2 = rename_drive(h, "HDD-002", "HDD-001")?
+        assert r2.discs.is_empty()
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/notes.txt")? == "another drive"
+    }
+}
+
+test "a drive renamed while its files are on a disc being made keeps them in their folder, and the old name waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.write("/src2/notes.txt", b"another drive")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        assert plan_discs(small_disc(10), 0, true)? == 1
+        let _ = rename_drive(h, "HDD-001", "A1")?
+        // Another drive called HDD-001 would put its files in the same folder of that disc.
+        let why = try { let _ = ingest(h, "/src2", "HDD-001")?; "" } catch { Stop { reason } => reason, e => "other failure" }
+        assert why.contains("still waiting for a disc")
+        let _ = ingest(h, "/src2", "B")?
+        assert rename_refusal(h, "B", "hdd-001").contains("still waiting for a disc")
+        let b = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert b.verified.len() == 2
+        // The disc planned before the rename keeps the old folder; its inventory says A1.
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-001/Photos/a.jpg")? == "photo a"
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/INVENTORY.tsv")?.contains("\tA1\tPhotos/a.jpg\t")
+        assert totals()?.verified == 3
+        let _ = rename_drive(h, "B", "HDD-001")?
+    }
+}
+
+test "a rename Spoon stopped before its staging folder moved is finished before the next burn" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.write("/src2/same.jpg", b"photo b!")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        // HDD-002's photo is the same as one staged under HDD-001.
+        let r = ingest(h, "/src2", "HDD-002")?
+        assert r.duplicates == 1
+        let _ = rename_drive(h, "HDD-001", "HDD-009")?
+        // As if Spoon quit between the catalog change and the move.
+        std.sys.Fs.rename("/home/staging/HDD-009", "/home/staging/HDD-001")?
+        let b = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert b.verified == ["DISC-0001"]
+        assert b.drives_done.len() == 2
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-009/Photos/b.jpg")? == "photo b!"
+        assert totals()?.verified == 2
+        assert sql"SELECT count(*) FROM skipped".scalar<i64>()? == 0
+        assert !std.sys.Fs.exists("/home/staging/HDD-001")?
+    }
+}

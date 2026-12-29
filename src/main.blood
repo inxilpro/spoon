@@ -46,6 +46,13 @@ pub enum Cmd {
         @cli.Command(positional: true, help: "The drive's label, such as HDD-017")
         label: str,
     },
+    @cli.Command(help: "Give a drive a new label, also after it is copied or burned. Discs already made keep the old label in their own inventory.")
+    Rename {
+        @cli.Command(positional: true, help: "The drive's label now, such as Super_Duper_2008")
+        label: str,
+        @cli.Command(positional: true, help: "Its new label, such as Super_Duper_2008.1 for the first partition of a drive")
+        new_label: str,
+    },
     @cli.Command(help: "Mark a burned disc as unusable (it will not mount, or it is lost); its files are burned again.")
     Coaster {
         @cli.Command(positional: true, help: "The disc's label, such as DISC-0007")
@@ -196,6 +203,13 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 prepare_catalog()?
                 let n = accept_failures(label)?
                 say("$label will be archived without the $n files or folders spoon could not read.")?
+            }
+        },
+        .Rename { label, new_label } => {
+            let h = home_from_env()
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
+                prepare_catalog()?
+                say(renamed_text(rename_drive(h, label, new_label)?))?
             }
         },
         .Coaster { label } => {

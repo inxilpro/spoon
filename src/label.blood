@@ -89,7 +89,7 @@ pub fn label_clash(label: str, taken: [str]) -> str {
     for t in taken {
         if t.lower() == l { return "$label is already used for another drive." }
         if partition_of(label) is .Some((b, _)) && t.lower() == b.lower() {
-            return "$t is already a drive's label, so it cannot also name a drive with partitions. Choose another name, such as ${next_base(taken)}.${partition_number(label)}."
+            return "$t is already a drive's label, so it cannot also name a drive with partitions. If $t is another partition of this drive, first rename it to a numbered name such as $t.1. Otherwise choose another name, such as ${next_base(taken)}.${partition_number(label)}."
         }
         if partition_of(t) is .Some((b, _)) && b.lower() == l {
             return "$label already names a drive with partitions ($t). Choose another label."

@@ -19,7 +19,10 @@ drag Spoon to Applications. It is signed and notarized.
   suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start scanning. A drive
   with several partitions shows each one as a volume; Spoon names them after one drive
   (`HDD-007.1`, `HDD-007.2`, …), and Print label makes one label for the drive that lists them
-  all. Each partition is archived and listed on its own. After the
+  all. The form shows the drive's name and the partition's number apart: type the name once,
+  such as `Super_Duper_2008`, and each partition gets `.1`, `.2`, … after it. Each partition is
+  archived and listed on its own. To rename a drive later, also after it is copied or burned,
+  open it in the Catalog and press Rename, or run `spoon rename`. After the
   scan, Spoon shows the drive's folders and files biggest first, the way DaisyDisk does: open
   folders, tick anything you don't need (old video, render files), see how much that saves, and
   press Start copying, or Copy everything to skip nothing. Nothing is skipped unless you tick it.
@@ -158,7 +161,13 @@ spoon search tax 2019                     # find files across every drive (see S
 spoon accept-failures HDD-001             # archive a drive without files it could not read
 spoon coaster DISC-0007                   # give up on a burned disc that will not mount
 spoon requeue DISC-0008                   # undo a disc not burned yet; its files wait again
+spoon rename Super_Duper_2008 Super_Duper_2008.1  # give a drive a new label
 ```
+
+Renaming a drive moves its catalog entry, its staging folder, and the folder its files get on
+discs not made yet. Discs already made keep the old name in their own `INVENTORY.tsv` and
+catalog copy, which cannot change; Spoon's catalog finds their files under the new name, and
+checking and restoring them work as before. A rename waits until nothing is copying or burning.
 
 ### Search
 

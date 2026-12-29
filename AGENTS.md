@@ -22,6 +22,10 @@ Layout (all `namespace spoon` except `src/gui/`):
   follows its nearest mark. Picks are `skipped` rows of kind `picked` (sized by what they leave
   out) and keeps inside them rows of kind `kept`; the next pass (including Archive again on a
   staged drive) starts with them chosen. Pure; tested directly.
+- `rename.blood`: renaming a drive: its catalog row, staged copies (`staging/<label>`) and the
+  folder of its files not yet placed on a disc. Discs already made keep the old name. A rename
+  takes the burn, ingest and drive locks; `finish_renames` moves a staging folder a stopped
+  rename left behind before a copy or burn uses staging.
 - `pack.blood`: placing contents on discs and splitting files bigger than a disc. Pure; tested directly.
 - `discs.blood`: disc and piece records: planning, settling a verified disc, coasters. A split
   file keeps its first cut: parts waiting for a disc sit in `requeued`, and a file is verified

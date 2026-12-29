@@ -87,6 +87,14 @@ pub struct App {
     pub picked: str = ""
     pub label: str = ""
     pub label_note: str = ""
+    /// For a partition: the drive name as typed, and the partition's number, which `label`
+    /// joins as NAME.N.
+    pub prefix: str = ""
+    pub part_n: u64 = 0
+    /// The drive being renamed in the Catalog, the name being typed, and why it cannot be used.
+    pub rename_from: str = ""
+    pub rename_to: str = ""
+    pub rename_note: str = ""
     /// Choose what to skip between the scan and the copy (the pick step).
     pub choose: bool = true
     /// One view per copy worker (see `COPY_SLOTS`), copied from its board a few times a second.
@@ -176,6 +184,15 @@ pub enum Msg {
     Pick(str),
     Unpick,
     Label(str),
+    /// The drive name typed for a partition (see `App.prefix`).
+    Prefix(str),
+    /// Rename a drive: open the Catalog's rename field for it, type, rename, or close it.
+    RenameOpen(str),
+    RenameText(str),
+    RenameGo,
+    RenameCancel,
+    /// Rename one drive to another label straight away, as the Archive form suggests.
+    RenameTo(str, str),
     /// Turn the pick step on or off for the next archive.
     Choose,
     Start,
@@ -333,6 +350,42 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.label = a.label_for(path)
             a.picked = path
             a.label_note = ""
+            a.prefix = ""
+            a.part_n = 0
+            if partition_of(a.label) is .Some((b, n)) {
+                a.prefix = b
+                a.part_n = n
+            }
+        },
+        .Prefix(s) => {
+            // A whole label typed into the name, such as HDD-007.3, sets the number too.
+            let typed = s.trim()
+            a.prefix = s
+            a.label = if partition_of(typed) is .Some(_) { typed.clone() } else { "$typed.${a.part_n}" }
+            a.label_note = ""
+        },
+        .RenameOpen(label) => {
+            a.rename_from = label.clone()
+            a.rename_to = label
+            a.rename_note = ""
+        },
+        .RenameText(s) => {
+            a.rename_to = s
+            a.rename_note = ""
+        },
+        .RenameCancel => a.rename_from = "",
+        .RenameGo => {
+            let from = a.rename_from.clone()
+            let to = a.rename_to.trim().clone()
+            a.rename_note = a.rename_check(from, to)
+            if !a.rename_note.is_empty() { return }
+            a.rename_from = ""
+            a.tab = 0
+            a.start_other(copies, Job.Rename { from, to })
+        },
+        .RenameTo(from, to) => {
+            a.label_note = a.rename_check(from, to)
+            if a.label_note.is_empty() { a.start_other(copies, Job.Rename { from, to }) }
         },
         .Unpick => a.picked = "",
         .CompanionHost(s) => a.companion_input = s,
@@ -787,6 +840,15 @@ pub fn App.free_slot(a: App) -> Option<u64> {
     free
 }
 
+/// Why the drive labelled `from` cannot be renamed `to` now, or empty. The rename itself
+/// checks again, against the catalog as it is then.
+priv fn App.rename_check(a: App, from: str, to: str) -> str {
+    if a.busy() || a.burn.active { return "Spoon renames a drive while nothing is copying or burning. Try again when it finishes." }
+    let taken: Vec<str> = []
+    for d in a.ov.drives { taken.push(d.label.clone()) }
+    rename_problem(from, to, taken)
+}
+
 /// Jobs that are not copies (checks, restores, accepting, requeueing) run in slot 0 while
 /// no copy runs, as they did before Spoon copied several drives at once.
 priv fn App.start_other(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>], move job: Job) needs { std.sys.Env } {
@@ -1124,12 +1186,16 @@ pub struct Partition {
     pub path: str,
     pub name: str,
     pub label: str,
+    /// For a partition already named after the drive without a number (`Photos` beside
+    /// `Photos.2`), the label to rename it to, with the number it would have got; else empty.
+    pub rename: str = "",
 }
 
 /// The volumes mounted from the same physical disk as the one at `path`, in partition order,
 /// each with its label: the catalog's, `typed` for `path` when it names a partition, else the
 /// next free number after the drive's name. The name comes from `typed`, a partition already
-/// named, or the next free HDD-NNN. Empty when the disk shows only one volume, or is unknown.
+/// named with a number, one named without a number (which should then be renamed to have
+/// one), or the next free HDD-NNN. Empty when the disk shows only one volume, or is unknown.
 pub fn disk_labels(vols: [Volume], taken: [str], path: str, typed: str) -> Vec<Partition> {
     let key = ""
     for v in vols { if v.path == path && !v.disk.is_empty() { key = "${v.host}|${v.disk}" } }
@@ -1147,6 +1213,8 @@ pub fn disk_labels(vols: [Volume], taken: [str], path: str, typed: str) -> Vec<P
     let base = ""
     if mine is .Some((b, _)) { base = b.clone() }
     if base.is_empty() { for v in on { if base.is_empty() && partition_of(v.label) is .Some((b, _)) { base = b.clone() } } }
+    // A partition named without a number, as if its name were the drive's.
+    if base.is_empty() { for v in on { if base.is_empty() && !v.label.is_empty() && v.path != path { base = v.label.clone() } } }
     if base.is_empty() { base = next_base(taken) }
     let used: Vec<str> = []
     for t in taken { used.push(t.lower()) }
@@ -1158,10 +1226,11 @@ pub fn disk_labels(vols: [Volume], taken: [str], path: str, typed: str) -> Vec<P
     }
     let n: u64 = 1
     for i in 0..out.len() {
-        if !out[i].label.is_empty() { continue }
+        let plain = out[i].label.lower() == base.lower()
+        if !out[i].label.is_empty() && !plain { continue }
         while used.contains("$base.$n".lower()) { n += 1 }
-        out[i].label = "$base.$n"
-        used.push(out[i].label.lower())
+        if plain { out[i].rename = "$base.$n" } else { out[i].label = "$base.$n" }
+        used.push("$base.$n".lower())
     }
     out
 }
@@ -1263,4 +1332,29 @@ test "a partition being copied keeps its number before the catalog lists it" {
     assert taken == ["HDD-005.1"]
     let p = disk_labels(vols, taken, "/Volumes/B", "")
     assert p[0].label == "HDD-005.1" && p[1].label == "HDD-005.2"
+}
+
+test "a partition named without a number becomes the drive's name, with the number to rename it to" {
+    let vols: Vec<Volume> = [
+        test_volume("/Volumes/SD1", "SD1", "/dev/disk4s2", "disk4"),
+        test_volume("/Volumes/SD2", "SD2", "/dev/disk4s3", "disk4"),
+        test_volume("/Volumes/SD3", "SD3", "/dev/disk4s4", "disk4"),
+        test_volume("/Volumes/SD4", "SD4", "/dev/disk4s5", "disk4"),
+    ]
+    vols[0].label = "Super_Duper_2008"
+    let taken = ["HDD-001", "Super_Duper_2008"]
+    let p = disk_labels(vols, taken, "/Volumes/SD2", "")
+    assert p[0] == Partition { path: "/Volumes/SD1", name: "SD1", label: "Super_Duper_2008", rename: "Super_Duper_2008.1" }
+    assert p[1].label == "Super_Duper_2008.2" && p[2].label == "Super_Duper_2008.3" && p[3].label == "Super_Duper_2008.4"
+    // Typing a number keeps the rest in order around it.
+    let t = disk_labels(vols, taken, "/Volumes/SD2", "Super_Duper_2008.4")
+    assert t[0].rename == "Super_Duper_2008.1" && t[1].label == "Super_Duper_2008.4" && t[2].label == "Super_Duper_2008.2"
+    // Once renamed, it is a numbered partition like the others.
+    vols[0].label = "Super_Duper_2008.1"
+    let r = disk_labels(vols, ["HDD-001", "Super_Duper_2008.1"], "/Volumes/SD3", "")
+    assert r[0].rename.is_empty() && r[1].label == "Super_Duper_2008.2" && r[2].label == "Super_Duper_2008.3"
+    // A plain name typed for another drive's partitions is not suggested for a rename.
+    vols[0].label = "Photos"
+    let o = disk_labels(vols, ["Photos"], "/Volumes/SD2", "HDD-002.2")
+    assert o[0].rename.is_empty() && o[0].label == "Photos" && o[1].label == "HDD-002.2"
 }

@@ -70,6 +70,8 @@ pub enum Job {
     Accept { label: str },
     /// Put a disc that is not burned yet back in the queue.
     Requeue { label: str },
+    /// Give a drive a new label (see `rename_drive`).
+    Rename { from: str, to: str },
 }
 
 /// Practice mode keeps its own catalog, staging and images beside the real ones and burns
@@ -91,6 +93,7 @@ pub fn Work.title(w: Work) -> str {
         .Restore { drive, path, .. } => "Restoring $drive/$path",
         .Accept { label } => "Archiving $label without the files it could not read",
         .Requeue { label } => "Putting $label back in the queue",
+        .Rename { from, to } => "Renaming $from to $to",
     }
     if w.practice { "$t (practice)" } else { t }
 }
@@ -330,6 +333,7 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
                     }
                     "$label is undone and its image deleted. Its ${fmt_bytes(bytes)} of files are back in the queue and wait for a full disc."
                 },
+                .Rename { from, to } => renamed_text(rename_drive(h, from, to)?),
             }
             say_err(summary)
             (summary, false)
