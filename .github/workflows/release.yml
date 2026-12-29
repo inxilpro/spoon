@@ -319,7 +319,8 @@ jobs:
           mkdir -p out
           blood build spoon.agent.main --release -o out/spoon-agent-linux-x86_64
           out/spoon-agent-linux-x86_64 --version 2>&1 | grep -q "$VERSION"
-          cp scripts/install-companion.sh out/
+          cp scripts/install-companion.sh scripts/spoon-rescue out/
+          (cd out && sha256sum spoon-rescue > spoon-rescue.sha256)
           (cd out && sha256sum spoon-agent-linux-x86_64 > spoon-agent-linux-x86_64.sha256)
           cat out/spoon-agent-linux-x86_64.sha256
 
@@ -343,4 +344,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-            out/spoon-agent-linux-x86_64 out/spoon-agent-linux-x86_64.sha256 out/install-companion.sh
+            out/spoon-agent-linux-x86_64 out/spoon-agent-linux-x86_64.sha256 out/install-companion.sh \
+            out/spoon-rescue out/spoon-rescue.sha256

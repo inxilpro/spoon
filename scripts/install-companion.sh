@@ -17,7 +17,7 @@ set -eu
 
 VERSION="0.0.21"
 REPO="https://github.com/inxilpro/spoon/releases/download/v$VERSION"
-PACKAGES="mdadm lvm2 xfsprogs btrfs-progs jfsutils reiserfsprogs ntfs-3g exfatprogs cryptsetup ldmtool smartmontools gddrescue"
+PACKAGES="mdadm lvm2 xfsprogs btrfs-progs jfsutils reiserfsprogs ntfs-3g exfatprogs cryptsetup ldmtool smartmontools gddrescue python3"
 
 AGENT=""
 INSTALL_PACKAGES=1
@@ -55,14 +55,19 @@ if [ -n "$AGENT" ]; then
   cp "$AGENT" "$TMP/spoon-agent"
 else
   echo "Downloading spoon-agent $VERSION"
-  curl -fsSL -o "$TMP/spoon-agent" "$REPO/spoon-agent-linux-x86_64"
-  curl -fsSL -o "$TMP/spoon-agent.sha256" "$REPO/spoon-agent-linux-x86_64.sha256"
-  WANT=$(cut -d' ' -f1 "$TMP/spoon-agent.sha256")
-  GOT=$(sha256sum "$TMP/spoon-agent" | cut -d' ' -f1)
-  if [ "$WANT" != "$GOT" ]; then
-    echo "install-companion: the download does not match its checksum" >&2
-    exit 1
-  fi
+  for FILE in spoon-agent-linux-x86_64 spoon-rescue; do
+    curl -fsSL -o "$TMP/$FILE" "$REPO/$FILE"
+    curl -fsSL -o "$TMP/$FILE.sha256" "$REPO/$FILE.sha256"
+    WANT=$(cut -d' ' -f1 "$TMP/$FILE.sha256")
+    GOT=$(sha256sum "$TMP/$FILE" | cut -d' ' -f1)
+    if [ "$WANT" != "$GOT" ]; then
+      echo "install-companion: $FILE does not match its checksum" >&2
+      exit 1
+    fi
+  done
+  mv "$TMP/spoon-agent-linux-x86_64" "$TMP/spoon-agent"
+  # Only a local admin may image a drive. Do not grant the SSH account this command.
+  install -m 755 -o root -g root "$TMP/spoon-rescue" /usr/local/bin/spoon-rescue
 fi
 chmod 755 "$TMP/spoon-agent"
 "$TMP/spoon-agent" --version

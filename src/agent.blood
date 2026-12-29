@@ -205,7 +205,9 @@ pub fn parse_devices(json: str) -> Vec<Device> fails { std.json.Bad } {
 }
 
 priv fn devices() -> Vec<Device> needs { std.sys.Process } fails { std.sys.IoError } {
-    let json = try { run_ok("lsblk", ["-J", "-b", "-o", "PATH,TYPE,FSTYPE,LABEL,UUID,SIZE,MODEL,MOUNTPOINTS"])? } catch {
+    // PATH without NAME defaults to a flat list. Keep partitions with their parent so
+    // in_use excludes the whole disk and an image isn't offered alongside its volumes.
+    let json = try { run_ok("lsblk", ["--tree", "-J", "-b", "-o", "PATH,TYPE,FSTYPE,LABEL,UUID,SIZE,MODEL,MOUNTPOINTS"])? } catch {
         ToolError { tool, detail } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "$tool: $detail"),
     }
     let ds = try { parse_devices(json)? } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "lsblk printed something unexpected") }
