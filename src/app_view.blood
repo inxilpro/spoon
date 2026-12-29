@@ -241,6 +241,7 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked, Msg.Restore(a.drive_label.clone(), a.folder.clone()))
                 spoon.kit.toolbar_item(mut v, "print", "Print Label", false, a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
                 spoon.kit.toolbar_item(mut v, "rename", "Rename…", false, a.rename_from == a.drive_label, Msg.RenameOpen(a.drive_label.clone()))
+                spoon.kit.toolbar_item(mut v, "unstage", "Skip Deleted…", false, a.unstage == a.drive_label, Msg.UnstageOpen(a.drive_label.clone()))
             }
         }
         return
@@ -1014,6 +1015,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
     }
     if a.rename_from == a.drive_label { draw_rename(a, mut v, lk) }
+    if a.unstage == a.drive_label { draw_unstage(a, mut v, lk) }
     let l = a.listing
     if !l.unread.is_empty() {
         // Everything the drive could not read, wherever it is, so it is never hunted for.
@@ -1173,7 +1175,7 @@ priv fn draw_hits(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     spoon.kit.cell_two(mut v, k, "path", cols[0], std.path.file_name(h.path) ?? h.path.clone(), "${h.drive}/${parent_prefix(h.path)}$when", k.body)
                     spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(h.size.to_u64()), k.body)
                     spoon.kit.cell(mut v, "location", cols[2]) { mut v =>
-                        spoon.kit.status(mut v, k, "s", sentence(where_text(h.state, h.discs)), if h.state == "verified" { .Good } else { .Plain })
+                        spoon.kit.status(mut v, k, "s", sentence(where_text(h.state, h.discs)), if h.state == "verified" { .Good } else if h.state.starts_with("skip:") { .Warn } else { .Plain })
                     }
                     v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v =>
                         if h.state == "verified" { restore_button(a, mut v, "Restore…", h.drive, h.path) }
@@ -1206,6 +1208,19 @@ priv fn draw_rename(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
         if !a.rename_note.is_empty() { v.text("note", a.rename_note, lk.bad) }
         v.text("b", "Its files, staged copies, skip choices and history move to the new name, also after it is copied or burned. A partition's label is its drive's name and its number, such as Photos.2. Discs already made keep the old name in their own inventory and catalog copy; Spoon's catalog finds their files under the new one.", lk.muted)
+    }
+}
+
+/// Skipping the files deleted from the open drive's staging folder after its copy.
+priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    v.col("unstage", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
+        v.text("h", "Skip Files Deleted from Staging", lk.heading)
+        v.text("b", "Delete what you do not want archived from ${a.unstage}'s staging folder, then skip it here. Spoon finds the files that are gone and records them as skipped, as if you had left them out before the copy: they are not burned, a search for skipped files finds them, and archiving ${a.unstage} again keeps them out. Files already on a disc stay as they are.", lk.muted)
+        v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            spoon.kit.button(mut v, "go", "Skip Deleted Files", primary(a.busy() || a.burn.active), Msg.UnstageGo(a.unstage.clone()))
+            spoon.kit.button(mut v, "show", "Show Staging in Finder", secondary(false), Msg.UnstageShow(a.unstage.clone()))
+            spoon.kit.button(mut v, "cancel", "Cancel", secondary(false), Msg.UnstageCancel)
+        }
     }
 }
 
@@ -1293,6 +1308,11 @@ priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.field("until", "until", f.created_until, small, { move s => Msg.Adv(.CreatedUntil(s)) })
             let ok = valid_date(f.created_from) && valid_date(f.created_until)
             v.text("hint", if ok { "both ends included" } else { "Write a year (2010), month (2010-06) or day (2010-06-30)" }, if ok { lk.muted } else { lk.bad })
+        }
+        v.row("skipped", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("l", label_w) { mut v => v.text("t", "Skipped files", lk.body) }
+            spoon.kit.checkbox(mut v, "c", "Also search files left out of the archive", if f.skipped { spoon.kit.Check.Checked } else { spoon.kit.Check.Unchecked }, Msg.Adv(.Skipped))
+            v.text("hint", "shows the drive each one was on", lk.muted)
         }
         if !f.other.is_empty() {
             v.row("other", ui.Box { gap: 10.0, align: .Center }) { mut v =>

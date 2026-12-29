@@ -3,12 +3,13 @@ namespace spoon
 /// What a search term looks at. `Name` is a word of the path; the rest are typed as
 /// `field:value`, such as `type:image` or `size:>1GB`.
 @derive(Copy, Eq, Show)
-pub enum Field { Name, Drive, Disc, Kind, Ext, Mime, Size, Modified, Created }
+pub enum Field { Name, Drive, Disc, Kind, Ext, Mime, Size, Modified, Created, Skipped }
 
 pub fn Field.key(f: Field) -> str {
     match f {
         .Name => "name", .Drive => "drive", .Disc => "disc", .Kind => "type", .Ext => "ext",
         .Mime => "mime", .Size => "size", .Modified => "modified", .Created => "created",
+        .Skipped => "skipped",
     }
 }
 
@@ -24,6 +25,7 @@ pub fn field_named(key: str) -> Option<Field> {
         "size" => .Some(Field.Size),
         "modified" | "mtime" => .Some(Field.Modified),
         "created" | "born" => .Some(Field.Created),
+        "skipped" => .Some(Field.Skipped),
         _ => .None,
     }
 }
@@ -248,6 +250,9 @@ pub fn parse_query(text: str) -> Query fails { BadQuery } {
     }
     if join { fail BadQuery { reason: "OR needs a search term on each side, as in type:image OR type:video." } }
     if !cur.is_empty() { groups.push(move cur) }
+    for g in groups {
+        if g.len() > 1 { for t in g { if t.field == Field.Skipped { fail BadQuery { reason: "skipped: says which files to search, so it cannot be joined with OR." } } } }
+    }
     Query { groups }
 }
 
@@ -285,14 +290,14 @@ priv fn example(f: Field) -> str {
     match f {
         .Name => "name:tax", .Drive => "drive:HDD-001", .Disc => "disc:DISC-0003", .Kind => "type:image",
         .Ext => "ext:jpg", .Mime => "mime:text/markdown", .Size => "size:>1GB",
-        .Modified => "modified:<2010", .Created => "created:2005..2008",
+        .Modified => "modified:<2010", .Created => "created:2005..2008", .Skipped => "skipped:yes",
     }
 }
 
 priv fn field_terms(f: Field, raw: str) -> Vec<Term> fails { BadQuery } {
     let out: Vec<Term> = []
     // Sizes and dates take ranges, not lists.
-    let parts = if f == Field.Size || f == Field.Modified || f == Field.Created { let one: Vec<str> = [raw.clone()]; one } else { raw.split(",") }
+    let parts = if f == Field.Size || f == Field.Modified || f == Field.Created || f == Field.Skipped { let one: Vec<str> = [raw.clone()]; one } else { raw.split(",") }
     for p in parts {
         let v = p.trim()
         if v.is_empty() { continue }
@@ -338,6 +343,11 @@ priv fn check_term(f: Field, v: str) -> Term fails { BadQuery } {
             Term { field: f, value: v.clone() }
         },
         .Name => Term { field: .Name, value: v.clone() },
+        .Skipped => {
+            let w = v.lower()
+            if w != "yes" && w != "only" && w != "no" { fail BadQuery { reason: "skipped:$v is not yes, only or no. skipped:yes also finds files left out of the archive, and skipped:only finds only them." } }
+            Term { field: .Skipped, value: w }
+        },
     }
 }
 
@@ -540,6 +550,22 @@ pub fn Query.text(q: Query) -> str {
 
 pub fn Query.is_empty(q: Query) -> bool { q.groups.is_empty() }
 
+/// Which files a search looks at: `no` (the default) for the files the archive holds, `yes`
+/// for those and the files left out of it, `only` for the files left out. The last
+/// `skipped:` term counts.
+pub fn Query.skipped(q: Query) -> str {
+    let mode = "no"
+    for g in q.groups { if g.len() == 1 && g[0].field == Field.Skipped { mode = g[0].value.clone() } }
+    mode
+}
+
+/// The search without its `skipped:` terms: the conditions files must meet.
+pub fn Query.conditions(q: Query) -> Query {
+    let groups: Vec<Vec<Term>> = []
+    for g in q.groups { if !(g.len() == 1 && g[0].field == Field.Skipped) { groups.push(g.clone()) } }
+    Query { groups }
+}
+
 /// Whether the search filters by file type, which needs the types of older catalogs' files
 /// filled in (see `fill_types`).
 pub fn Query.uses_types(q: Query) -> bool {
@@ -565,6 +591,8 @@ pub struct SearchForm {
     pub modified_until: str = ""
     pub created_from: str = ""
     pub created_until: str = ""
+    /// Also search the files left out of the archive (`skipped:yes`).
+    pub skipped: bool = false
     pub other: str = ""
 }
 
@@ -594,6 +622,7 @@ pub fn form_of(q: Query) -> SearchForm {
             let v = t.value.clone()
             if t.field == Field.Drive && f.drive.is_empty() { f.drive = v; continue }
             if t.field == Field.Disc && f.disc.is_empty() { f.disc = v; continue }
+            if t.field == Field.Skipped && v == "yes" && !f.skipped { f.skipped = true; continue }
             if t.field == Field.Size && f.size_min.is_empty() && f.size_max.is_empty() {
                 let (lo, hi) = bounds_text(v, false)
                 f.size_min = lo
@@ -694,6 +723,7 @@ pub fn SearchForm.text(f: SearchForm) -> str {
     ] {
         if !r.is_empty() { parts.push(r.clone()) }
     }
+    if f.skipped { parts.push("skipped:yes") }
     if !f.other.trim().is_empty() { parts.push(f.other.trim().clone()) }
     std.text.join(parts, " ")
 }
@@ -794,4 +824,15 @@ test "the advanced search shows a typed search and writes it back" {
     assert !valid_size("12q")
     assert valid_date("2010-06")
     assert SearchForm { modified_from: "2010", modified_until: "2010" }.text() == "modified:2010"
+    // The toggle for skipped files is skipped:yes; only and no stay typed.
+    let sk = form_of(parse_query("tax skipped:YES")?)
+    assert sk.skipped && sk.words == "tax" && sk.other == ""
+    assert sk.text() == "tax skipped:yes"
+    assert parse_query("skipped:yes tax")?.skipped() == "yes"
+    assert parse_query("tax")?.skipped() == "no"
+    let only = parse_query("skipped:only drive:HDD-001")?
+    assert only.skipped() == "only" && only.conditions().text() == "drive:HDD-001"
+    assert !form_of(only).skipped && form_of(only).other == "skipped:only"
+    assert (try parse_query("skipped:maybe")).is_err()
+    assert (try parse_query("skipped:yes OR type:image")).is_err()
 }

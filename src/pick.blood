@@ -500,7 +500,10 @@ pub fn without_picks(move sc: Scan, t: PickTree) -> Scan {
     for e in move files {
         let drop = i < gone.len() && gone[i]
         i += 1
-        if drop { continue }
+        if drop {
+            out.left_out.push(LeftOut { rel: e.rel, size: e.size, mtime_ns: e.mtime_ns, kind: .Picked })
+            continue
+        }
         out.bytes += e.size
         out.files.push(e)
     }

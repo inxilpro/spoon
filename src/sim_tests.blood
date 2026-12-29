@@ -242,8 +242,33 @@ test "a drive with files that could not be read is never called archived until a
         let burned = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
         assert burned.verified == ["DISC-0001"]
         assert burned.drives_done.is_empty()
+        assert search("c.jpg skipped:yes", 5)?.is_empty()
         assert accept_failures("HDD-001")? == 1
         assert find_drive("HDD-001")?.get()?.state == "staged"
+        // An accepted failure is left out of the archive, and a search for skipped files finds it.
+        let lost = search("c.jpg skipped:only", 5)?
+        assert lost.len() == 1
+        assert lost[0].path == "Photos/c.jpg" && lost[0].state == "skip:failed" && lost[0].size == 4
+        assert search("photos skipped:only", 5)?.len() == 1
+    }
+}
+
+test "deleting a verified file's staged copy leaves it archived" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-001")?
+        let _ = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert search("photos", 5)?[0].state == "verified"
+        // Whatever is left in staging, a verified file is never skipped.
+        let _ = try std.sys.Fs.remove_tree("/home/staging/HDD-001")
+        let r = skip_unstaged(h, "HDD-001", true)?
+        assert r.skipped.is_empty() && r.kept.is_empty()
+        let hits = search("photos skipped:yes", 5)?
+        assert hits.len() == 2
+        for x in hits { assert x.state == "verified" }
+        assert find_drive("HDD-001")?.get()?.state == "backed_up"
     }
 }
 

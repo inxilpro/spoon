@@ -129,12 +129,33 @@ ALTER TABLE discs ADD COLUMN catalog_gz INTEGER NOT NULL DEFAULT 0
 /// have none until `TypeFill` fills it in from their paths, so no drive is copied again.
 pub const SCHEMA_V4: str = "ALTER TABLE files ADD COLUMN ext TEXT"
 
+/// Each file inside something a drive's copy left out (a skip rule's folder, the person's
+/// pick, or a file that could not be read and was accepted), so `skipped:yes` finds the drive
+/// it was on. Kept apart from `files`: nothing here is staged, packed or burned. `kind` is
+/// `rule`, `picked` or `failed`. Drives scanned before this have none until archived again.
+/// The full-text index reads paths from `left_out` instead of keeping its own copy, which
+/// would double what a system disk's millions of skipped files take.
+pub const SCHEMA_V5: str = """
+CREATE TABLE left_out(
+  id INTEGER PRIMARY KEY,
+  drive_id INTEGER NOT NULL REFERENCES drives(id),
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  ext TEXT NOT NULL,
+  kind TEXT NOT NULL
+);
+CREATE INDEX left_out_drive ON left_out(drive_id);
+CREATE VIRTUAL TABLE left_out_fts USING fts5(path, content='left_out', content_rowid='id')
+"""
+
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 },
         sql.Migration { version: 2, name: "catalog_v2", up: SCHEMA_V2 },
         sql.Migration { version: 3, name: "catalog_v3", up: SCHEMA_V3 },
         sql.Migration { version: 4, name: "catalog_v4", up: SCHEMA_V4 },
+        sql.Migration { version: 5, name: "catalog_v5", up: SCHEMA_V5 },
     ]
 }
 
@@ -218,6 +239,7 @@ pub fn forget_drive(drive_id: i64) needs { sql.Db } fails { sql.Error } {
     if sql"SELECT count(*) FROM files WHERE drive_id = $drive_id".scalar<i64>()? > 0 { return }
     // Earlier read failures are the only record of files that are still on the drive.
     if sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable')".scalar<i64>()? > 0 { return }
+    clear_left_out(drive_id, true)?
     let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id".exec()?
     let _ = sql"DELETE FROM drives WHERE id = $drive_id".exec()?
 }
@@ -453,6 +475,59 @@ pub fn SkipKind.text(k: SkipKind) -> str {
     }
 }
 
+/// Replaces what a drive's earlier passes recorded in `left_out` with this pass's files,
+/// leaving out files the catalog already holds as copied. A pass writes them before it copies.
+pub fn replace_left_out(drive_id: i64, label: str, rows: [LeftOut], known: Map<str, Known>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let meter = Progress.start("record what $label leaves out", rows.len(), false)
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let cleared = try {
+        provide { sql.InTx(tx) } { clear_left_out(drive_id, false)? }
+    }
+    if cleared is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+    let at: u64 = 0
+    while at < rows.len() {
+        let end = std.num.min(at + LEFT_OUT_BATCH, rows.len())
+        let id = sql.Db.begin(sql.TxMode.Immediate)?
+        let wrote = try {
+            provide { sql.InTx(id) } {
+                for r in rows[at..end] {
+                    if known.contains(r.rel) { continue }
+                    add_left_out(drive_id, r.rel, r.size.to_i64(), r.mtime_ns, r.kind.text())?
+                }
+            }
+        }
+        if wrote is .Err(e) {
+            let _ = try sql.Db.rollback(id)
+            fail e
+        }
+        sql.Db.commit(id)?
+        at = end
+        meter.set(at)
+    }
+    if !rows.is_empty() { meter.finish("${rows.len()} files") }
+}
+
+const LEFT_OUT_BATCH: u64 = 5000
+
+/// Forgets a drive's `left_out` rows. Without `all`, accepted failures stay: only
+/// `accept_failures` and a pass that copies them change those.
+priv fn clear_left_out(drive_id: i64, all: bool) needs { sql.Db } fails { sql.Error } {
+    let a: i64 = if all { 1 } else { 0 }
+    let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', id, path FROM left_out WHERE drive_id = $drive_id AND ($a = 1 OR kind <> 'failed')".exec()?
+    let _ = sql"DELETE FROM left_out WHERE drive_id = $drive_id AND ($a = 1 OR kind <> 'failed')".exec()?
+}
+
+priv fn add_left_out(drive_id: i64, path: str, size: i64, mtime_ns: i64, kind: str) needs { sql.Db } fails { sql.Error } {
+    let ext = ext_of(path)
+    let r = sql"INSERT INTO left_out(drive_id, path, size, mtime_ns, ext, kind) VALUES($drive_id, $path, $size, $mtime_ns, $ext, $kind) RETURNING id".returning_one<IdRow>()?
+    let rid = r.id
+    let _ = sql"INSERT INTO left_out_fts(rowid, path) VALUES($rid, $path)".exec()?
+}
+
 pub fn record_skip(drive_id: i64, path: str, kind: SkipKind, reason: str, files: u64, bytes: u64) needs { sql.Db } fails { sql.Error } {
     let f = files.to_i64()
     let b = bytes.to_i64()
@@ -465,6 +540,12 @@ pub fn record_skip(drive_id: i64, path: str, kind: SkipKind, reason: str, files:
 /// again retries them; `accept_failures` stages it without them.
 pub fn finish_pass(drive_id: i64, failed: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let _ = sql"UPDATE drives SET pass_done = 1 WHERE id = $drive_id".exec()?
+    // An accepted failure this pass copied after all is archived, not left out.
+    let _ = sql"""
+INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', l.id, l.path FROM left_out l
+WHERE l.drive_id = $drive_id AND l.kind = 'failed' AND EXISTS (SELECT 1 FROM files f WHERE f.drive_id = $drive_id AND f.path = l.path)
+""".exec()?
+    let _ = sql"DELETE FROM left_out WHERE drive_id = $drive_id AND kind = 'failed' AND EXISTS (SELECT 1 FROM files f WHERE f.drive_id = $drive_id AND f.path = left_out.path)".exec()?
     if failed > 0 {
         log_event("drive", "pass over drive $drive_id finished with $failed failures")?
         return
@@ -499,6 +580,16 @@ pub fn accept_failures(label: str) -> u64 needs { sql.Db, std.sys.Clock } fails 
         fail Stop { reason: "$label's copy did not finish its last pass; run ingest again first" }
     }
     let n = problem_count(did)?
+    // What could not be read is left out of the archive; a search for skipped files finds it.
+    let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', id, path FROM left_out WHERE drive_id = $did AND kind = 'failed'".exec()?
+    let _ = sql"DELETE FROM left_out WHERE drive_id = $did AND kind = 'failed'".exec()?
+    for r in sql"""
+SELECT path, max(kind) AS kind, max(reason) AS reason, max(files) AS files, max(bytes) AS bytes FROM skipped s WHERE drive_id = $did AND kind IN ('failed', 'unreadable')
+  AND reason NOT LIKE 'not archived:%' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.drive_id = $did AND f.path = s.path)
+GROUP BY path
+""".query_as<SkipRow>()? {
+        add_left_out(did, r.path, r.bytes, 0, "failed")?
+    }
     let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $did".exec()?
     log_event("drive", "staged $label accepting $n items that could not be read")?
     n.to_u64()
@@ -573,33 +664,54 @@ pub fn search(text: str, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Er
 /// the indexes on `files`, and joins only those; sorting every match by drive and path first
 /// takes seconds on a catalog of millions. Name words that must all match drive the query
 /// through the full-text index, and so does a disc of its own.
+///
+/// With `skipped:yes` the files left out of drives' copies (`left_out`) are searched too, and
+/// with `skipped:only` just them. Their hits have a `skip:` state, so nothing shows them as
+/// archived.
 pub fn search_query(q: Query, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
     if q.is_empty() { return [] }
-    let plan = search_plan(q, false)?
-    if plan.words.is_empty() { return hits_where(sql.frag("files f"), plan.joins, plan.conds, limit)? }
+    let mode = q.skipped()
+    let c = q.conditions()
+    let hits: Vec<Hit> = if mode == "only" || c.is_empty() { [] } else { search_in(c, limit, false)? }
+    if mode == "no" || (mode == "yes" && c.is_empty()) { return hits }
+    let more = search_in(c, limit, true)?
+    if more.is_empty() { return hits }
+    for h in move more { hits.push(move h) }
+    hits.sort_by { a, b => if a.drive != b.drive { a.drive.cmp(b.drive) } else if a.path != b.path { a.path.cmp(b.path) } else { a.state.cmp(b.state) } }
+    if hits.len().to_i64() > limit { hits.truncate(limit.to_u64()) }
+    hits
+}
+
+/// One search of `files`, or with `left_out` of the files left out of drives' copies.
+priv fn search_in(q: Query, limit: i64, left_out: bool) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
+    let plan = search_plan(q, false, left_out)?
+    let table = if left_out { "left_out" } else { "files" }
+    if plan.words.is_empty() { return hits_where(sql.unsafe_raw("$table f"), plan.joins, plan.conds, limit, left_out)? }
     let m = fts_match(plan.words)
     let with_match = plan.conds.clone()
-    with_match.push(sql"files_fts MATCH $m")
-    let direct = try hits_where(sql.frag("files_fts JOIN files f ON f.id = files_fts.rowid"), plan.joins, with_match, limit)
+    let fts = sql.unsafe_raw("${table}_fts")
+    with_match.push(sql"$fts MATCH $m")
+    let direct = try hits_where(sql.unsafe_raw("${table}_fts JOIN $table f ON f.id = ${table}_fts.rowid"), plan.joins, with_match, limit, left_out)
     match move direct {
         .Ok(hits) => return hits,
         .Err(e) => if e != sql.Error.Internal { fail e },
     }
-    search_by_scan(q, limit)?
+    search_by_scan(q, limit, left_out)?
 }
 
 /// The engine cannot join a word that matches about a million paths (and paging through its
 /// matches rereads them from the start). Such a word is in most paths anyway, so this reads
 /// the files in order, through the indexes the other terms use, and checks each path for the
 /// words here.
-priv fn search_by_scan(q: Query, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
-    let like = search_plan(q, true)?
+priv fn search_by_scan(q: Query, limit: i64, left_out: bool) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
+    let like = search_plan(q, true, left_out)?
+    let table = sql.unsafe_raw(if left_out { "left_out f" } else { "files f" })
     let hits: Vec<Hit> = []
     let after: i64 = 0
     loop {
         let these = like.conds.clone()
         these.push(sql"f.id > $after")
-        let page = hits_where(sql.frag("files f"), like.joins, these, LIKE_PAGE)?
+        let page = hits_where(table, like.joins, these, LIKE_PAGE, left_out)?
         if page.is_empty() { break }
         for h in move page {
             if h.id > after { after = h.id }
@@ -627,7 +739,7 @@ priv struct SearchPlan {
     conds: Vec<sql.Query>,
 }
 
-priv fn search_plan(q: Query, like: bool) -> SearchPlan needs { sql.Db } fails { sql.Error, BadQuery } {
+priv fn search_plan(q: Query, like: bool, left_out: bool) -> SearchPlan needs { sql.Db } fails { sql.Error, BadQuery } {
     let words: Vec<str> = []
     let joins = sql.frag("")
     let n_joins: u64 = 0
@@ -645,7 +757,7 @@ priv fn search_plan(q: Query, like: bool) -> SearchPlan needs { sql.Db } fails {
             }
             continue
         }
-        if g.len() == 1 && g[0].field == Field.Disc {
+        if g.len() == 1 && g[0].field == Field.Disc && !left_out {
             let id = disc_id(g[0].value)?
             let dp = sql.unsafe_raw("dp$n_joins")
             joins = sql"$joins JOIN (SELECT DISTINCT content_id FROM pieces WHERE disc_id = $id) $dp ON $dp.content_id = f.content_id"
@@ -653,7 +765,7 @@ priv fn search_plan(q: Query, like: bool) -> SearchPlan needs { sql.Db } fails {
             continue
         }
         let ors: Vec<sql.Query> = []
-        for t in g { ors.push(if like && t.field == Field.Name { name_like(t.value) } else { term_sql(t)? }) }
+        for t in g { ors.push(if like && t.field == Field.Name { name_like(t.value) } else { term_sql(t, left_out)? }) }
         conds.push(sql.or_all(ors))
     }
     SearchPlan { words, joins, conds }
@@ -683,8 +795,17 @@ pub fn starts_a_word(path: str, word: str) -> bool {
 priv fn word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80 }
 
 /// The first `limit` files of `from` that meet every condition, with where their bytes are.
-priv fn hits_where(from: sql.Query, joins: sql.Query, conds: [sql.Query], limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+/// With `left_out`, `from` is the files left out of drives' copies, which have no bytes
+/// anywhere: their state says why they were left out.
+priv fn hits_where(from: sql.Query, joins: sql.Query, conds: [sql.Query], limit: i64, left_out: bool) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
     let filter = sql.where_all(conds)
+    if left_out {
+        return sql"""
+SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, 'skip:' || f.kind AS state, '' AS discs
+FROM (SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.kind AS kind FROM $from $joins $filter ORDER BY f.id LIMIT $limit) f
+JOIN drives d ON d.id = f.drive_id ORDER BY d.label, f.path
+""".query_as<Hit>()?
+    }
     let picked = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.content_id AS content_id FROM $from $joins $filter ORDER BY f.id LIMIT $limit"
     sql"""
 SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.state AS state,
@@ -715,11 +836,18 @@ priv fn disc_id(label: str) -> i64 needs { sql.Db } fails { sql.Error, BadQuery 
 
 /// One term as a condition on `files f`. Open-ended ranges leave their side out, so the
 /// engine can use an index on the other.
-priv fn term_sql(t: Term) -> sql.Query needs { sql.Db } fails { sql.Error, BadQuery } {
+///
+/// With `left_out` the condition is on `left_out f`, whose files are on no disc and have no
+/// creation time.
+priv fn term_sql(t: Term, left_out: bool) -> sql.Query needs { sql.Db } fails { sql.Error, BadQuery } {
+    if left_out && (t.field == Field.Disc || t.field == Field.Created) {
+        if t.field == Field.Disc { let _ = disc_id(t.value)? }
+        return sql.frag("0 = 1")
+    }
     match t.field {
         .Name => {
             let m = fts_match([t.value.clone()])
-            sql"f.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $m)"
+            if left_out { sql"f.id IN (SELECT rowid FROM left_out_fts WHERE left_out_fts MATCH $m)" } else { sql"f.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $m)" }
         },
         .Drive => {
             let ids = drive_ids(t.value)?
@@ -759,6 +887,7 @@ priv fn term_sql(t: Term) -> sql.Query needs { sql.Db } fails { sql.Error, BadQu
                 sql.frag("f.birth_ns <> 0"),
             ])
         },
+        .Skipped => sql.frag(""),
     }
 }
 
@@ -950,10 +1079,10 @@ test "searches filter by drive, disc, type, size and dates, with OR" {
             let a: Vec<str> = []
             for h in search(text, 50)? { a.push(h.path.clone()) }
             let b: Vec<str> = []
-            for h in search_by_scan(parse_query(text)?, 50)? { b.push(h.path.clone()) }
+            for h in search_by_scan(parse_query(text)?, 50, false)? { b.push(h.path.clone()) }
             assert a == b
         }
-        assert search_by_scan(parse_query("beach")?, 1)?.len() == 1
+        assert search_by_scan(parse_query("beach")?, 1, false)?.len() == 1
         assert starts_a_word("Photos/2019/IMG_1.JPG", "img")
         assert !starts_a_word("Photos/profile.txt", "file")
         assert starts_a_word("a/b_file.txt", "file")

@@ -269,6 +269,14 @@ pub fn skip_rule(rules: [Rule], rel: str) -> Option<str> {
     .None
 }
 
+/// Whether the rule written `text` applies only under `@when`, as the rules for macOS, Windows
+/// and Linux startup disks do. Files under such a rule are reinstallable system files, often
+/// millions of them, so the catalog keeps only the folder's total, not each file.
+pub fn startup_disk_rule(rules: [Rule], text: str) -> bool {
+    for r in rules { if r.text == text && !r.when.is_empty() { return true } }
+    false
+}
+
 /// Reads the rules file, writing the defaults the first time so the person can edit them.
 pub fn load_rules(h: Home) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = h.rules()
@@ -355,6 +363,9 @@ test "system-folder rules apply only to a drive that looks like that system" {
         std.sys.Fs.make_dir_all("/mac/System/Library/CoreServices")?
         let mac = rules_for(rules, "/mac")
         assert skip_rule(mac, "System") == .Some("/System")
+        // Files under startup-disk rules are not recorded one by one; other rules' files are.
+        assert startup_disk_rule(rules, "/System") && startup_disk_rule(rules, "/Windows")
+        assert !startup_disk_rule(rules, ".Trashes") && !startup_disk_rule(rules, "DerivedData")
         assert skip_rule(mac, "dev") is .None
     }
 }

@@ -76,6 +76,8 @@ pub enum Job {
     LoseDisc { label: str },
     /// Give a drive a new label (see `rename_drive`).
     Rename { from: str, to: str },
+    /// Skip the files deleted from a drive's staging folder (see `skip_unstaged`).
+    SkipDeleted { label: str },
 }
 
 /// Practice mode keeps its own catalog, staging and images beside the real ones and burns
@@ -99,6 +101,7 @@ pub fn Work.title(w: Work) -> str {
         .Requeue { label } => "Putting $label back in the queue",
         .LoseDisc { label } => "Marking $label lost",
         .Rename { from, to } => "Renaming $from to $to",
+        .SkipDeleted { label } => "Skipping files deleted from $label's staging",
     }
     if w.practice { "$t (practice)" } else { t }
 }
@@ -344,6 +347,7 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
                     lost_text(lose_disc(label, LOST_BY_HAND)?)
                 },
                 .Rename { from, to } => renamed_text(rename_drive(h, from, to)?),
+                .SkipDeleted { label } => "${unstaged_text(skip_unstaged(h, label, true)?, true)}${already_archived(h, label)?}",
             }
             say_err(summary)
             (summary, false)

@@ -15,7 +15,9 @@ Layout (all `namespace spoon` except `src/gui/`):
   search falls back to a scan for such words (`search_by_scan`). Older catalogs get file types
   from `TypeFill`, which the worker runs while idle. Staged copies and images are recorded by
   full path; `adopt_moved_home` re-points them after the Spoon folder moves, before a copy,
-  burn or rename uses them.
+  burn or rename uses them. `left_out` holds one row per file a copy left out (picks, accepted
+  failures, skip rules other than the startup-disk `@when` ones), for `skipped:yes` searches;
+  nothing staged, packed or burned reads it.
 - `query.blood`: the typed search syntax (`parse_query`, `Query.text`), file types by extension,
   size and date ranges, and the advanced search's form (`SearchForm`, `form_of`). Pure; tested
   directly.
@@ -24,6 +26,8 @@ Layout (all `namespace spoon` except `src/gui/`):
   follows its nearest mark. Picks are `skipped` rows of kind `picked` (sized by what they leave
   out) and keeps inside them rows of kind `kept`; the next pass (including Archive again on a
   staged drive) starts with them chosen. Pure; tested directly.
+- `unstage.blood`: `skip_unstaged` finds a copied drive's files deleted from its staging folder
+  and records them as picks, so they are not burned; files with bytes on any disc stay as they are.
 - `rename.blood`: renaming a drive: its catalog row, staged copies (`staging/<label>`) and the
   folder of its files not yet placed on a disc. Discs already made keep the old name. A rename
   takes the burn, ingest and drive locks; `finish_renames` moves a staging folder a stopped

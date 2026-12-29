@@ -125,6 +125,8 @@ pub struct App {
     pub confirm_omit: Option<Unread> = .None
     /// The verified disc the window is asking about marking lost, or empty.
     pub confirm_lost: str = ""
+    /// The drive whose "Skip Deleted Files" card is open (see `skip_unstaged`), or empty.
+    pub unstage: str = ""
     /// Practice mode changed: the window opens the other catalog.
     pub reopen: bool = false
     // Catalog: search, or browse one drive's folders.
@@ -221,6 +223,11 @@ pub enum Msg {
     RenameCancel,
     /// Rename one drive to another label straight away, as the Archive form suggests.
     RenameTo(str, str),
+    /// Skip the files deleted from a drive's staging folder: open the card, or skip them.
+    UnstageOpen(str),
+    UnstageCancel,
+    UnstageShow(str),
+    UnstageGo(str),
     /// Turn the pick step on or off for the next archive.
     Choose,
     Start,
@@ -314,6 +321,8 @@ pub enum AdvEdit {
     ModifiedUntil(str),
     CreatedFrom(str),
     CreatedUntil(str),
+    /// Also search the files left out of drives' copies.
+    Skipped,
     ClearOther,
     Clear,
 }
@@ -430,6 +439,18 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.rename_from = ""
             a.tab = 0
             a.start_other(copies, Job.Rename { from, to })
+        },
+        .UnstageOpen(label) => a.unstage = label,
+        .UnstageCancel => a.unstage = "",
+        .UnstageShow(label) => {
+            let folder = std.path.join(home_for(a.practice).staging(), label)
+            let _ = try run_tool("/usr/bin/open", [folder])
+        },
+        .UnstageGo(label) => {
+            // Only the drive named on the card on screen.
+            let confirmed = !label.is_empty() && a.unstage == label
+            a.unstage = ""
+            if confirmed && !a.burn.active { a.start_other(copies, Job.SkipDeleted { label }) }
         },
         .RenameTo(from, to) => {
             a.label_note = a.rename_check(from, to)
@@ -603,7 +624,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         },
         .Adv(e) => {
             // Typing in a field waits for a pause; a click searches at once.
-            let typed = match e { .Kind(_) | .ClearOther | .Clear => false, _ => true }
+            let typed = match e { .Kind(_) | .Skipped | .ClearOther | .Clear => false, _ => true }
             match move e {
                 .Words(s) => a.form.words = s,
                 .Kind(k) => {
@@ -619,6 +640,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                 .ModifiedUntil(s) => a.form.modified_until = s,
                 .CreatedFrom(s) => a.form.created_from = s,
                 .CreatedUntil(s) => a.form.created_until = s,
+                .Skipped => a.form.skipped = !a.form.skipped,
                 .ClearOther => a.form.other = "",
                 .Clear => a.form = SearchForm {},
             }

@@ -198,6 +198,10 @@ WHERE drive_id = $drive_id AND kind = 'picked' ORDER BY bytes DESC, path LIMIT $
 
 /// Where a file's bytes are, in words.
 pub fn where_text(state: str, discs: str) -> str {
+    // Files left out of a drive's copy (see `left_out`) are on no disc.
+    if state == "skip:rule" { return "not archived: skipped by a rule" }
+    if state == "skip:picked" { return "not archived: you skipped it" }
+    if state == "skip:failed" { return "not archived: could not be read" }
     if state == "lost" { return "not archived: its staged copy changed, or its disc was lost" }
     if state == "verified" && !discs.is_empty() { return "on ${discs.replace(",", ", ")}" }
     if state == "queued" { return "waiting for a disc" }

@@ -3,7 +3,7 @@ namespace spoon
 /// spoon: copy old drives to M-Disc Blu-rays, with a SQLite catalog of every file. Keep
 /// `version` here equal to `version` in package.blood; the release workflow checks both.
 @derive(cli.Command)
-@cli.Command(name: "spoon", version: "0.0.37", about: "Archive drives to verified Blu-ray discs, with a searchable catalog.")
+@cli.Command(name: "spoon", version: "0.0.38", about: "Archive drives to verified Blu-ray discs, with a searchable catalog.")
 pub enum Cmd {
     @cli.Command(help: "Check the burner, the disc in it, the tools, and free space.")
     Doctor,
@@ -46,6 +46,13 @@ pub enum Cmd {
         @cli.Command(positional: true, help: "The drive's label, such as HDD-017")
         label: str,
     },
+    @cli.Command(help: "List the files deleted from a copied drive's staging folder; with --accept, skip them, as if left out before the copy. Files with bytes on a disc are never changed.")
+    SkipDeleted {
+        @cli.Command(positional: true, help: "The drive's label, such as HDD-017")
+        label: str,
+        @cli.Command(help: "Record them as skipped, so they are not burned")
+        accept: bool,
+    },
     @cli.Command(help: "Give a drive a new label, also after it is copied or burned. Discs already made keep the old label in their own inventory.")
     Rename {
         @cli.Command(positional: true, help: "The drive's label now, such as Super_Duper_2008")
@@ -75,7 +82,7 @@ pub enum Cmd {
         @cli.Command(help: "Absolute path to an existing destination folder")
         to: str,
     },
-    @cli.Command(help: "Find files across every drive by name, drive, disc, type, size and date. Words match the starts of words in paths; filter with drive:, disc:, type: (image, video, audio, document, text, archive, code, font), ext:, mime:, size: and modified: or created:, and join terms with OR.")
+    @cli.Command(help: "Find files across every drive by name, drive, disc, type, size and date. Words match the starts of words in paths; filter with drive:, disc:, type: (image, video, audio, document, text, archive, code, font), ext:, mime:, size: and modified: or created:, and join terms with OR. skipped:yes also finds files left out of the archive, with the drive they were on; skipped:only finds just those.")
     Search {
         @cli.Command(positional: true, help: "Words and filters, such as: tax type:document drive:HDD-001 size:>1MB modified:<2010")
         words: Vec<str>,
@@ -213,6 +220,18 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 }
                 say("$label will be archived without the $n files or folders spoon could not read.")?
                 let _ = close_finished_drives(h)?
+            }
+        },
+        .SkipDeleted { label, accept } => {
+            let h = home_from_env()
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
+                prepare_catalog()?
+                let r = skip_unstaged(h, label, accept)?
+                for f in r.skipped { say("${if accept { "SKIPPED" } else { "DELETED" }}  ${r.label}/${f.path}  ${fmt_bytes(f.size.to_u64())}")? }
+                for f in r.kept { say("KEPT     ${r.label}/${f.path}  ${f.why}")? }
+                say(unstaged_text(r, accept))?
+                if !accept && !r.skipped.is_empty() { say("Run `spoon skip-deleted ${r.label} --accept` to skip them.")? }
+                if accept { let _ = close_finished_drives(h)? }
             }
         },
         .Rename { label, new_label } => {
@@ -366,7 +385,9 @@ priv fn search_report(words: str, limit: u64) needs { sql.Db, std.sys.Stdio, std
     let hits = try { search_query(q, limit.to_i64())? } catch { BadQuery { reason } => fail Stop { reason }, _ => ? }
     for hit in hits {
         let where_ = where_text(hit.state, hit.discs)
-        say("${hit.drive}/${hit.path}  ${fmt_bytes(hit.size.to_u64())}  ${day_text(hit.mtime_ns)}  $where_")?
+        // A file that could not be read was never dated.
+        let day = if hit.state == "skip:failed" && hit.mtime_ns == 0 { "date unknown" } else { day_text(hit.mtime_ns) }
+        say("${hit.drive}/${hit.path}  ${fmt_bytes(hit.size.to_u64())}  $day  $where_")?
     }
     if hits.is_empty() { say("no matches")? }
     if hits.len() == limit { say("(the first $limit matches; --limit shows more)")? }
