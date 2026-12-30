@@ -544,7 +544,7 @@ pub layer WindowStdio(board: std.sync.Shared<std.sync.Mutex<Board>>, move log_pa
     fn is_tty(_fd: i32) -> bool { true }
 }
 
-priv fn append_log(path: str, text: str) needs { std.sys.Fs } {
+pub fn append_log(path: str, text: str) needs { std.sys.Fs } {
     let r = try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)

@@ -53,6 +53,8 @@ Layout (all `namespace spoon` except `src/gui/`):
   names: volumes on one physical disk are `HDD-007.1`, `HDD-007.2`, … with one label for the
   disk, and `drive:HDD-007` finds them all (`partition_of`). `mac/native_mac.m`
   draws them and prints over Bluetooth LE on a queue of its own, so printing never waits on a job.
+  With `SPOON_FAKE_PRINTER=ok` (or `fail`) the app prints to `label-printer.png` instead, for
+  testing the print flow without a printer; the window looks a label up on its reader thread.
 - `tools.blood`: parsers for drutil, hdiutil and df output, tested against captured output.
 - `sim_tests.blood`: whole runs in memory with injected failures.
 - `worker.blood`: the app's worker thread. It runs ingest and `burn_loop` unchanged, with its

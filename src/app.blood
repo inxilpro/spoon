@@ -175,6 +175,9 @@ pub struct App {
     pub print_state: i32 = LABEL_IDLE
     pub print_note: str = ""
     pub print_seen: bool = false
+    /// Whether the printer has the current label, so `print_state` follows its status; false
+    /// while the catalog reader looks the label up, and after the lookup failed.
+    pub print_native: bool = false
     /// A disc opened from its label's link: the Catalog lists only the drives with files on it.
     pub disc: str = ""
     pub disc_drives: Vec<i64> = []
@@ -396,9 +399,14 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             }
             if !a.busy() && !a.burn.active { a.confirm_quit = false }
             if a.unstage_wait { a.look_unstaged(copies) }
-            let (ps, pn) = label_status()
-            a.print_state = ps
-            a.print_note = pn
+            a.take_label(refresh)
+            if a.print_native {
+                let (ps, pn) = label_status()
+                if a.print_state == LABEL_WORKING && ps == LABEL_PRINTED { a.log_label(pn) }
+                if a.print_state == LABEL_WORKING && ps == LABEL_FAILED { a.log_label("$pn Each message to and from the printer is in ${label_printer_log()}.") }
+                a.print_state = ps
+                a.print_note = pn
+            }
             let link = take_link()
             if !link.is_empty() { a.confirm_omit = .None; a.open_link(link) }
             let fill = std.sync.Shared.with_mutex<Board, f64>(copies[0], |mut b: Board| -> f64 { b.fill_fraction })
@@ -826,17 +834,17 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.relist()
         },
         .PrintLabel(label) => {
-            let found: Option<Option<LabelText>> = try label_text_for(label)
-            match found {
-                .Some(.Some(l)) => a.print(l),
-                _ => {
-                    a.print_state = LABEL_FAILED
-                    a.print_note = "The catalog has no drive or disc called $label."
-                    a.print_seen = false
-                },
-            }
+            if a.print_state == LABEL_WORKING { return }
+            // A disc of many small files takes seconds to count, so the reader looks it up.
+            a.print_native = false
+            a.print_state = LABEL_WORKING
+            a.print_note = "Reading $label from the catalog…"
+            a.print_seen = false
+            a.log_label("Printing the label for $label")
+            std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.label = label })
         },
         .PrintNewLabel => {
+            if a.print_state == LABEL_WORKING { return }
             let label = a.label.trim().clone()
             if !valid_label(label) {
                 a.label_note = "Use letters, digits, - _ or . (up to 32), such as HDD-017."
@@ -1011,13 +1019,47 @@ priv fn App.open_link(mut a: App, link: str) needs { sql.Db } {
     a.problem = "This catalog has no disc called $label.${if a.practice { " Practice mode is on." } else { "" }}"
 }
 
-priv fn App.print(mut a: App, l: LabelText) needs { Native } {
-    if start_label(l, a.label_mm) {
-        a.print_seen = false
-        let (ps, pn) = label_status()
-        a.print_state = ps
-        a.print_note = pn
+priv fn App.print(mut a: App, l: LabelText) needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    a.print_seen = false
+    if !start_label(l, a.label_mm) {
+        a.print_failed("Another label is still printing. Print this one when it finishes.")
+        return
     }
+    a.print_native = true
+    a.log_label("Sending ${l.title}'s ${a.label_mm} mm label to the printer")
+    let (ps, pn) = label_status()
+    a.print_state = ps
+    a.print_note = pn
+}
+
+/// Takes the catalog reader's answer for the label asked for, and prints it.
+priv fn App.take_label(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let got = std.sync.Shared.with_mutex<Refresh, Option<LabelLookup>>(refresh, |mut x: Refresh| -> Option<LabelLookup> {
+        let g = x.label_got.clone()
+        x.label_got = .None
+        g
+    })
+    let .Some(found) = got else { return }
+    match found.text {
+        .Some(l) => a.print(l),
+        .None if !found.problem.is_empty() => a.print_failed("Could not read ${found.label} from the catalog: ${found.problem}."),
+        .None => a.print_failed("The catalog has no drive or disc called ${found.label}."),
+    }
+}
+
+priv fn App.print_failed(mut a: App, note: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    a.print_native = false
+    a.print_state = LABEL_FAILED
+    a.print_note = note.clone()
+    a.print_seen = false
+    a.log_label(note)
+}
+
+/// A line about label printing in spoon.log, beside the jobs' lines.
+priv fn App.log_label(a: App, line: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let h = home_for(a.practice)
+    let _ = try std.sys.Fs.make_dir_all(h.root)
+    append_log(std.path.join(h.root, "spoon.log"), "${now_text()}  Label: $line\n")
 }
 
 priv fn answer(board: std.sync.Shared<std.sync.Mutex<Board>>, a: Answer) {
@@ -1308,6 +1350,16 @@ pub struct Refresh {
     pub tree_count: i64 = 0
     pub tree_got: Option<MatchTree> = .None
     pub tree_error: str = ""
+    /// A drive or disc whose label to look up, and the answer, until the window takes it.
+    pub label: str = ""
+    pub label_got: Option<LabelLookup> = .None
+}
+
+/// What the catalog says a label prints: its text, or why it could not be read.
+pub struct LabelLookup {
+    pub label: str,
+    pub text: Option<LabelText>,
+    pub problem: str,
 }
 
 /// One refresh's reads, with what they were read for.
@@ -1332,6 +1384,20 @@ pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs {
         let (quit, want, id, folder, ignored, query) = ask
         if quit { break }
         if build_tree(refresh) { continue }
+        let label = std.sync.Shared.with_mutex<Refresh, str>(refresh, |mut x: Refresh| -> str {
+            let l = x.label.clone()
+            x.label = ""
+            l
+        })
+        if !label.is_empty() {
+            let found = LabelLookup { label: label.clone(), text: .None, problem: "" }
+            match try label_text_for(label) {
+                .Ok(t) => found.text = t,
+                .Err(e) => found.problem = catalog_error_text(e),
+            }
+            std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.label_got = .Some(found) })
+            continue
+        }
         if want == 0 {
             let _ = try std.tasks.sleep(std.time.millis(50))
             continue

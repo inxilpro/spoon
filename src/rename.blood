@@ -92,14 +92,32 @@ WHERE state = 'queued' AND substr(disc_path, 1, length($old_folder)) = $old_fold
     }
     sql.Db.commit(tx)?
     if std.sys.Fs.exists(old_dir)? { move_staging(old_dir, new_dir)? }
+    // A page of the drive's files at a time: bsqlite keeps a DISTINCT over a big drive's
+    // files in memory, past its 128 MiB limit.
+    let on: Set<i64> = Set.new()
+    let after: i64 = 0
+    loop {
+        let page = sql"SELECT id, content_id FROM files WHERE drive_id = $id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<FileContent>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        // One file at a time: the engine scans every piece for an IN list or a join here,
+        // and a lookup by content uses the index.
+        for f in page {
+            let cid = f.content_id
+            for r in sql"SELECT disc_id FROM pieces WHERE content_id = $cid".query_as<OnDisc>()? { let _ = on.insert(r.disc_id) }
+        }
+    }
     let discs: Vec<str> = []
-    for r in sql"""
-SELECT DISTINCT dc.id AS id, dc.label AS label FROM files f
-JOIN pieces p ON p.content_id = f.content_id JOIN discs dc ON dc.id = p.disc_id
-WHERE f.drive_id = $id AND dc.state IN ('built', 'burning', 'burned', 'verified') ORDER BY dc.label
-""".query_as<LabelRow>()? { discs.push(r.label.clone()) }
+    for r in sql"SELECT id, label FROM discs WHERE state IN ('built', 'burning', 'burned', 'verified') ORDER BY label".query_as<LabelRow>()? {
+        if on.contains(r.id) { discs.push(r.label.clone()) }
+    }
     Renamed { from: old, to: to.clone(), files: d.files, discs }
 }
+
+@derive(sql.Row)
+priv struct FileContent { id: i64, content_id: i64 }
+@derive(sql.Row)
+priv struct OnDisc { disc_id: i64 }
 
 /// What a rename did, in words.
 pub fn renamed_text(r: Renamed) -> str {

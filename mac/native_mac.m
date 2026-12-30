@@ -968,6 +968,19 @@ static NSData *one(uint8_t v) { return [NSData dataWithBytes:&v length:1]; }
 
 static atomic_int g_label_busy = 0;
 
+/// For testing the print flow without a printer: with SPOON_FAKE_PRINTER set, a label takes
+/// two seconds and lands in label-printer.png beside label-printer.log; set to "fail", it fails.
+static NSString *fake_print(NSArray<NSString *> *fields, int length_mm, NSString *mode) {
+    label_log(@"fake printer (%@)", mode);
+    label_set(LABEL_WORKING, @"Printing on the fake printer…");
+    NSString *png = [label_log_path().stringByDeletingPathExtension stringByAppendingPathExtension:@"png"];
+    NSData *f = [[fields componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *p = [png dataUsingEncoding:NSUTF8StringEncoding];
+    spoon_label_png(f.bytes, f.length, length_mm, p.bytes, p.length);
+    sleep(2);
+    return [mode isEqualToString:@"fail"] ? @"The fake printer failed, as SPOON_FAKE_PRINTER=fail asks." : nil;
+}
+
 /// Starts printing a label: `fields` holds newline-separated text (the QR code's text, the
 /// title, then up to three detail lines), `length_mm` is the label's length and `density` 1 to 3.
 /// Returns 1 when it started, 0 while another label is still printing.
@@ -986,9 +999,14 @@ int32_t spoon_label_print(const uint8_t *fields, size_t fields_len, int32_t leng
                 CGContextRelease(ctx);
                 label_log_open();
                 label_log(@"printing %@ (%d mm)", title, length_mm);
-                SpoonLabelPrinter *printer = [[SpoonLabelPrinter alloc] init];
-                failure = [printer printRows:rows density:density < 1 ? 1 : density > 3 ? 3 : density];
-                [printer disconnect];
+                NSString *fake = NSProcessInfo.processInfo.environment[@"SPOON_FAKE_PRINTER"];
+                if (fake.length > 0) {
+                    failure = fake_print(f, length_mm, fake);
+                } else {
+                    SpoonLabelPrinter *printer = [[SpoonLabelPrinter alloc] init];
+                    failure = [printer printRows:rows density:density < 1 ? 1 : density > 3 ? 3 : density];
+                    [printer disconnect];
+                }
             }
             label_log(@"done: %@", failure ?: @"printed");
             [g_label_log closeFile];

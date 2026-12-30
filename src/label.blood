@@ -214,20 +214,44 @@ pub fn label_text_for(label: str) -> Option<LabelText> needs { sql.Db } fails { 
     }
     let drives = sql"SELECT label, source, state, files, bytes, added_at FROM drives WHERE label = $label".query_as<DriveLabelRow>()?
     if !drives.is_empty() { return .Some(drive_label_text(drives[0])) }
-    let discs = sql"""
-SELECT d.label AS label, d.state AS state, d.used AS used,
-  COALESCE(d.verified_at, d.burned_at, d.created_at) AS at,
-  (SELECT count(DISTINCT f.id) FROM pieces p JOIN files f ON f.content_id = p.content_id
-   WHERE p.disc_id = d.id) AS files,
-  COALESCE((SELECT group_concat(label) FROM (
-    SELECT DISTINCT dr.label AS label FROM pieces p
-    JOIN files f ON f.content_id = p.content_id JOIN drives dr ON dr.id = f.drive_id
-    WHERE p.disc_id = d.id ORDER BY dr.label)), '') AS drives
-FROM discs d WHERE d.label = $label
-""".query_as<DiscLabelRow>()?
-    if !discs.is_empty() { return .Some(disc_label_text(discs[0])) }
-    .None
+    let discs = sql"SELECT id, label, state, used, COALESCE(verified_at, burned_at, created_at) AS at FROM discs WHERE label = $label".query_as<DiscHead>()?
+    if discs.is_empty() { return .None }
+    let d = discs[0].clone()
+    let id = d.id
+    // A disc of small files holds millions of them, and bsqlite keeps a DISTINCT's or GROUP
+    // BY's working rows in memory, past its 128 MiB limit for a whole disc. So count a page of
+    // pieces at a time. Each part of a split file fills most of a disc, so no file has two
+    // pieces on one disc and none counts twice.
+    let per_drive: Map<i64, i64> = Map.new()
+    let after: i64 = 0
+    loop {
+        let page = sql"SELECT id FROM pieces WHERE disc_id = $id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PieceId>()?
+        if page.is_empty() { break }
+        let last = page[page.len() - 1].id
+        for c in sql"SELECT f.drive_id AS drive_id, count(*) AS n FROM pieces p JOIN files f ON f.content_id = p.content_id WHERE p.disc_id = $id AND p.id > $after AND p.id <= $last GROUP BY f.drive_id".query_as<DriveCount>()? {
+            per_drive.insert(c.drive_id, (per_drive.lookup(c.drive_id) ?? 0) + c.n)
+        }
+        after = last
+    }
+    let files: i64 = 0
+    let names: Vec<str> = []
+    for r in sql"SELECT id, label FROM drives ORDER BY label".query_as<DriveName>()? {
+        if per_drive.lookup(r.id) is .Some(n) {
+            files += n
+            names.push(r.label.clone())
+        }
+    }
+    .Some(disc_label_text(DiscLabelRow { label: d.label, state: d.state, used: d.used, at: d.at, files, drives: std.text.join(names, ",") }))
 }
+
+@derive(sql.Row)
+priv struct DiscHead { id: i64, label: str, state: str, used: i64, at: str }
+@derive(sql.Row)
+priv struct DriveCount { drive_id: i64, n: i64 }
+@derive(sql.Row)
+priv struct DriveName { id: i64, label: str }
+@derive(sql.Row)
+priv struct PieceId { id: i64 }
 
 /// The drives named as partitions of `base` (`base.1`, `base.2`, …), by number, earliest first.
 pub fn partitions_of(base: str) -> Vec<DriveLabelRow> needs { sql.Db } fails { sql.Error } {
@@ -284,6 +308,11 @@ pub fn save_label_length(mm: u64) needs { std.sys.Env, std.sys.Fs } {
 /// Starts printing `l`. Returns false while another label is still printing.
 pub fn start_label(l: LabelText, mm: u64) -> bool needs { Native } {
     Native.print_label(l.fields(), mm.to_i32(), LABEL_DENSITY) == 1
+}
+
+/// Where `mac/native_mac.m` writes each print's Bluetooth messages.
+pub fn label_printer_log() -> str needs { std.sys.Env } {
+    std.path.join(home_from_env().root, "label-printer.log")
 }
 
 /// How the last label went: one of the LABEL_ states and a sentence about it.
@@ -377,5 +406,24 @@ test "a partition's printed label is its drive's, from the catalog" {
         }
         assert label_text_for("HDD-0071")?.get()?.title == "HDD-0071"
         assert label_text_for("HDD-008")?.is_none()
+    }
+}
+
+test "a disc's printed label counts every file on it, from each drive" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql"INSERT INTO drives(id, label, source, state, files, bytes, added_at) VALUES(1, 'HDD-002', '/Volumes/B', 'backed_up', 2, 9, ''), (2, 'HDD-001', '/Volumes/A', 'backed_up', 2, 9, ''), (3, 'HDD-003', '/Volumes/C', 'staged', 1, 1, '')".exec()?
+        let _ = sql"INSERT INTO contents(id, sha256, blake3, size, disc_path, state) VALUES(1, 'a', '', 6, 'a', 'verified'), (2, 'b', '', 3, 'b', 'verified'), (3, 'c', '', 1, 'c', 'verified')".exec()?
+        // The same bytes on two drives, and a file whose copy is on another disc.
+        let _ = sql"INSERT INTO files(drive_id, path, size, mtime_ns, content_id) VALUES(1, 'x', 6, 0, 1), (2, 'x', 6, 0, 1), (2, 'y', 3, 0, 2), (1, 'z', 1, 0, 3), (3, 'w', 1, 0, 3)".exec()?
+        let _ = sql"INSERT INTO discs(id, label, state, capacity, used, created_at, verified_at) VALUES(1, 'DISC-0001', 'verified', 100, 9, '2026-12-28T00:00:00Z', '2026-12-29T00:00:00Z'), (2, 'DISC-0002', 'planned', 100, 1, '2026-12-30T00:00:00Z', NULL)".exec()?
+        let _ = sql"INSERT INTO pieces(content_id, disc_id, part, parts, offset, length, disc_path, verified) VALUES(1, 1, 0, 1, 0, 6, 'a', 1), (2, 1, 0, 1, 0, 3, 'b', 1), (3, 2, 0, 1, 0, 1, 'c', 0)".exec()?
+        let l = label_text_for("DISC-0001")?.get()?
+        assert l.code == "spoon://disc/DISC-0001"
+        assert l.lines[0] == "2026-12-29"
+        assert l.lines[1].ends_with(" · 3 files")
+        assert l.lines[2] == "HDD-001 HDD-002"
+        assert label_text_for("DISC-0002")?.get()?.lines[2] == "HDD-002 HDD-003"
+        assert label_text_for("DISC-0009")?.is_none()
     }
 }

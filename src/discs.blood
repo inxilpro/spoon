@@ -344,21 +344,17 @@ pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { s
         provide { sql.InTx(tx) } {
             let _ = sql"UPDATE discs SET state = 'verified', verified_at = $at WHERE id = $disc_id".exec()?
             let _ = sql"UPDATE pieces SET verified = 1 WHERE disc_id = $disc_id".exec()?
-            let candidates: Vec<StageRow> = []
+            let candidates: Vec<DiscContent> = []
             let after: i64 = 0
             loop {
-                let page = sql"""
-SELECT c.id AS id, COALESCE(c.stage_path, '') AS stage_path FROM contents c
-WHERE c.state = 'packed' AND c.id > $after AND c.id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id)
-ORDER BY c.id LIMIT $PAGE_ROWS
-""".query_as<StageRow>()?
+                let page = disc_contents(disc_id, after)?
                 if page.is_empty() { break }
-                after = page[page.len() - 1].id
-                for r in move page { candidates.push(r) }
+                after = page[page.len() - 1].piece_id
+                for r in move page { if r.state == "packed" { candidates.push(r) } }
             }
             let files: Vec<str> = []
             for r in candidates {
-                let cid = r.id
+                let cid = r.content_id
                 let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified' ORDER BY p.offset".query_as<Range>()?
                 let size = sql"SELECT size FROM contents WHERE id = $cid".scalar<i64>()?
                 if !covers(ranges, size) { continue }
@@ -406,10 +402,15 @@ priv fn release_pieces(disc_id: i64) needs { sql.Db } fails { sql.Error } {
 INSERT INTO requeued(content_id, part, parts, offset, length, disc_path)
 SELECT content_id, part, parts, offset, length, disc_path FROM pieces WHERE disc_id = $disc_id AND part > 0
 """.exec()?
-    let _ = sql"""
-UPDATE contents SET state = 'queued'
-WHERE state = 'packed' AND id IN (SELECT content_id FROM pieces WHERE disc_id = $disc_id AND part = 0)
-""".exec()?
+    let after: i64 = 0
+    loop {
+        let page = disc_contents(disc_id, after)?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].piece_id
+        let whole: Vec<i64> = []
+        for p in page { if p.part == 0 && p.state == "packed" { whole.push(p.content_id) } }
+        if !whole.is_empty() { let _ = sql"UPDATE contents SET state = 'queued' WHERE state = 'packed' AND id IN ${sql.list(whole)}".exec()? }
+    }
 }
 
 /// Drops a planned or built disc that could not be built and puts its pieces back in the
@@ -586,15 +587,12 @@ WHERE p.disc_id = $did AND p.part > 0 AND c.state = 'packed'
             let drives: Set<i64> = Set.new()
             let after: i64 = 0
             loop {
-                let page = sql"""
-SELECT c.id AS id, c.size AS size FROM contents c
-WHERE c.state = 'verified' AND c.id > $after AND c.id IN (SELECT content_id FROM pieces WHERE disc_id = $did)
-ORDER BY c.id LIMIT $PAGE_ROWS
-""".query_as<SizeRow>()?
+                let page = disc_contents(did, after)?
                 if page.is_empty() { break }
-                after = page[page.len() - 1].id
+                after = page[page.len() - 1].piece_id
                 for c in page {
-                    let cid = c.id
+                    if c.state != "verified" { continue }
+                    let cid = c.content_id
                     let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified' ORDER BY p.offset".query_as<Range>()?
                     if covers(ranges, c.size) {
                         out.kept += 1
@@ -626,8 +624,26 @@ ORDER BY c.id LIMIT $PAGE_ROWS
     out
 }
 
+/// One page of a disc's pieces, in piece order after `after`, with their contents. A disc of
+/// small files holds millions of them, and bsqlite keeps the set an `IN (SELECT …)` or
+/// `DISTINCT` builds in memory, past its 128 MiB limit for a whole disc; a page stays small.
+/// Each part of a split file fills most of a disc, so no content has two pieces on one disc.
+/// The page's piece ids come first: joined to contents with a LIMIT, the engine reads the
+/// rest of the disc before it stops, which takes seconds a page on a big one.
+priv fn disc_contents(disc_id: i64, after: i64) -> Vec<DiscContent> needs { sql.Db } fails { sql.Error } {
+    let ids = sql"SELECT id FROM pieces WHERE disc_id = $disc_id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<IdOnly>()?
+    if ids.is_empty() { return [] }
+    let last = ids[ids.len() - 1].id
+    sql"""
+SELECT p.id AS piece_id, p.part AS part, c.id AS content_id, c.state AS state, c.size AS size,
+  COALESCE(c.stage_path, '') AS stage_path
+FROM pieces p JOIN contents c ON c.id = p.content_id
+WHERE p.disc_id = $disc_id AND p.id > $after AND p.id <= $last ORDER BY p.id
+""".query_as<DiscContent>()?
+}
+
 @derive(sql.Row)
-priv struct SizeRow { id: i64, size: i64 }
+priv struct DiscContent { piece_id: i64, part: i64, content_id: i64, state: str, size: i64, stage_path: str }
 
 /// What marking a disc lost did, for the person: which drives to connect again.
 pub fn lost_text(l: LostDisc) -> str {
