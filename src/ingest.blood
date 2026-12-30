@@ -329,9 +329,22 @@ priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, f
                     // A file that cannot be opened at all is not a bad spot on the drive.
                     if copied == 0 && (err.kind is .Denied | .NotFound | .IsDir | .NotDir) { fail err }
                     if !(Source.exists(src) ?? false) { fail err }
-                    say_err("\n$label: read error in $file_name after ${fmt_bytes(copied)} (${err.kind.message()}); reading the rest in small pieces")
                     salvaging = true
-                    continue
+                    // The failed read already asked for every byte left, so reading them again
+                    // in pieces would only wait on the same bad spot a second time.
+                    if size > copied && size - copied <= SALVAGE_BLOCK {
+                        if copied == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "no part of it could be read (${err.kind.message()})") }
+                        let rest = size - copied
+                        say_err("\n$label: read error in $file_name after ${fmt_bytes(copied)} (${err.kind.message()}); the last ${fmt_bytes(rest)} are zeros in the copy")
+                        buf.clear()
+                        buf.resize(rest, 0)
+                        lost += rest
+                        holes += 1
+                        rest
+                    } else {
+                        say_err("\n$label: read error in $file_name after ${fmt_bytes(copied)} (${err.kind.message()}); reading the rest in small pieces")
+                        continue
+                    }
                 },
             }
         } else {
@@ -770,6 +783,18 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
                 let why = if path.is_empty() || path == e.src { kind.message() } else if kind is .Invalid { path.clone() } else { "${kind.message()}: $path" }
                 record_skip(drive.id, e.rel, .Failed, "could not copy: $why", 1, e.size)?
                 say_err("\n$label: could not copy ${e.rel}: $why")
+                // A failed file is movement too: redraw the line, so neither it nor the window
+                // reports a stall while files fail one after another.
+                meter.files_done = seen
+                let p = Progress {
+                    label: "copy $label", total: meter.total, done: meter.done, unit_bytes: true,
+                    started_ns: meter.started_ns, drawn_ns: 0, moved_ns: std.sys.Clock.now(),
+                    tty: std.sys.Stdio.is_tty(2), detail: "could not read ${e.rel}",
+                    files_total: meter.files_total, files_done: seen, file_ns: meter.file_ns, mib_ns: meter.mib_ns,
+                }
+                p.tick()
+                meter.drawn_ns = p.drawn_ns
+                meter.moved_ns = p.moved_ns
                 .None
             },
         }
@@ -1287,6 +1312,24 @@ test "a read error partway through a file is read again in pieces and the whole 
         assert r.copied == 1
         assert std.sys.Fs.read("/home/staging/HDD-001/Video/tape.dv")? == big
         assert sql"SELECT count(*) FROM skipped".scalar<i64>()? == 0
+    }
+}
+
+test "a small file whose only read fails is not read again in pieces" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/Cache")?
+        std.sys.Fs.write("/src/Cache/logo[1].jpg", b"a small cached image")?
+        // The fault fails one read; reading the file again would succeed and hide the extra read.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 2 })
+        let r = ingest(Home { root: "/home" }, "/src", "HDD-001")?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("small pieces")
+        assert err.contains("could not copy Cache/logo[1].jpg: no part of it could be read")
+        // The failure moves the progress line, so it does not report a stall.
+        assert err.contains("1 / 1 files  could not read Cache/logo[1].jpg")
+        assert r.failed == 1
+        assert r.copied == 0
     }
 }
 
