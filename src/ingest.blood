@@ -42,6 +42,11 @@ pub struct Scan {
     pub bytes: u64,
     /// Every file under the skips, one by one (`skipped` has one row per skipped item).
     pub left_out: Vec<LeftOut> = [],
+    /// Whether the drive is a Time Machine backup disk (see `TM_STORE`).
+    pub time_machine: bool = false,
+    /// Folders and files in older Time Machine backups left out because a newer backup
+    /// already holds them.
+    pub repeats: u64 = 0,
 }
 
 priv fn join_rel(rel: str, name: str) -> str {
@@ -60,6 +65,88 @@ pub fn volume_internal(rel: str) -> bool {
         rel == "\u{0}\u{0}\u{0}\u{0}HFS+ Private Data" ||
         rel == ".journal" || rel == ".journal_info_block" || rel == ".file"
 }
+
+/// The folder at the root of an HFS+ Time Machine backup disk that holds its backups, as
+/// `Backups.backupdb/MAC/YYYY-MM-DD-HHMMSS/VOLUME/...`. A folder or file that did not change
+/// between backups is one folder or file with a name in each backup (a hard link), so a
+/// scan that lists each backup in full would read it once per backup.
+pub const TM_STORE: str = "Backups.backupdb"
+
+/// At the root of an APFS Time Machine backup disk (made on macOS 11 or later). Its backups
+/// are snapshots, which `tm_snapshots` asks Time Machine to mount.
+pub const TM_MANIFEST: str = "backup_manifest.plist"
+
+/// For a path on a Time Machine disk, the backup it is in: `Backups.backupdb/MAC/DATE` on an
+/// HFS+ disk, the mounted snapshot `DATE.backup` on an APFS one (`apfs`). Empty outside the
+/// backups, and for the HFS+ store and each Mac's folder.
+pub fn tm_backup(rel: str, apfs: bool) -> str {
+    let parts = rel.split("/")
+    if apfs { return if rel.is_empty() { "" } else { parts[0].clone() } }
+    if !rel.starts_with("$TM_STORE/") || parts.len() < 3 { return "" }
+    "${parts[0]}/${parts[1]}/${parts[2]}"
+}
+
+/// Whether the folder at `abs` already has a name in another Time Machine backup than
+/// `backup`, the backup `abs` is in. `seen` maps each one met so far, by inode, to the backup
+/// it was first met in. The inode alone: each mounted APFS backup is a device of its own.
+priv fn tm_repeat(mut seen: Map<str, str>, abs: str, backup: str) -> bool needs { Source } {
+    if backup.is_empty() { return false }
+    let .Ok(s) = try Source.stat(abs) else { return false }
+    let .Some(id) = s.file_id() else { return false }
+    let key = "${id.low}:${id.high}"
+    match seen.lookup(key) {
+        .Some(first) => first != backup,
+        .None => {
+            seen.insert(key, backup.clone())
+            false
+        },
+    }
+}
+
+/// The rules for a volume in a Time Machine backup. Since macOS 10.15 a startup disk is two
+/// volumes: the system (`Macintosh HD`, with `System/Library/CoreServices`) and the data
+/// (`Macintosh HD - Data`, or `Data` on an APFS backup disk), which holds `Users`, `Library`,
+/// `Applications` and `private`. The data volume gets the startup disk's rules too.
+priv fn volume_rules(all_rules: [Rule], abs: str) -> Vec<Rule> needs { Source } {
+    let data = true
+    for p in ["Users", "Library", "private"] {
+        if !(Source.exists(std.path.join(abs, p)) ?? false) { data = false }
+    }
+    if !data { return rules_for(all_rules, abs) }
+    let out: Vec<Rule> = []
+    for r in rules_for(all_rules, abs) { out.push(r.clone()) }
+    for r in all_rules {
+        if r.when.len() == 1 && r.when[0] == "System/Library/CoreServices" && !(Source.exists(std.path.join(abs, r.when[0])) ?? false) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// On an APFS Time Machine disk, asks Time Machine to mount every completed backup read-only
+/// and returns the folder they are mounted in (`/Volumes/.timemachine/UUID`, holding
+/// `DATE.backup/DATE.backup/VOLUME`). Empty for any other drive.
+priv fn tm_snapshots(source: str) -> str needs { Source, std.sys.Process } fails { Stop } {
+    if companion_host(source) is .Some(_) || !(Source.exists(std.path.join(source, TM_MANIFEST)) ?? false) { return "" }
+    let listed = try run_ok("/usr/bin/tmutil", ["listbackups", "-d", source.clone(), "-m"])
+    let text = match move listed {
+        .Ok(t) => t,
+        .Err(e) => fail Stop { reason: "Time Machine could not open the backups on $source: ${e.detail.trim()}. If this is a Time Machine disk, macOS lets only apps with Full Disk Access read it: in System Settings, open Privacy & Security, then Full Disk Access, turn it on for Spoon (or for the terminal app that runs spoon), reopen that app, and archive again." },
+    }
+    let root = ""
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.starts_with("/") { continue }
+        let r = std.path.parent(std.path.parent(l) ?? "") ?? ""
+        if root.is_empty() { root = r } else if r != root { fail Stop { reason: "Time Machine mounted the backups on $source in more than one place ($root and $r)." } }
+    }
+    if root.is_empty() { fail Stop { reason: "Time Machine lists no completed backups on $source." } }
+    root
+}
+
+/// The skip rules for one part of a drive: the whole drive, or a volume inside a Time
+/// Machine backup, whose rules are matched from that volume's folder (`base`).
+priv struct RuleScope { rules: Vec<Rule>, base: str }
 
 /// A `.DS_Store` file: Finder's window and icon settings for a folder. Finder rewrites it
 /// whenever someone opens the folder, so it is left out on every drive.
@@ -86,16 +173,38 @@ priv fn unique_store(mut taken: Set<str>, want: str) -> str {
 /// show them. On a Mac, a file's resource fork is listed as a sidecar file next to it.
 ///
 /// `meter` counts the files and folders looked at, against the drive's count of them when known.
-pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { Operator, Source, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+///
+/// On a Time Machine disk (`TM_STORE` at the root, or `apfs` for the folder holding an APFS
+/// disk's mounted backups), each Mac's backups are listed newest first, and each backup is
+/// listed whole before the next, so the newest complete backup is kept in full. An older
+/// backup adds only what no newer backup holds: a folder that is the same folder (inode) as
+/// in a newer backup, or a file that is the same file with the same size and date, is left out
+/// without being listed or read. Unfinished backups are left out, and each backed-up volume
+/// gets the skip rules of its own folder.
+pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Scan needs { Operator, Source, std.sys.Clock, std.sys.Stdio } fails { Stop } {
     let rules = rules_for(all_rules, root)
-    let out = Scan { files: [], skipped: [], bytes: 0 }
+    let tm = apfs || match try Source.stat(std.path.join(root, TM_STORE)) { .Ok(s) => s.kind == std.sys.FileKind.Dir, .Err(_) => false }
+    // Folders at this depth or above are a backup's own; below it, they can be shared. A
+    // backup's volumes (`Macintosh HD`) are one level further down.
+    let top: u64 = if apfs { 2 } else { 3 }
+    if tm && companion_host(root) is .Some(_) {
+        fail Stop { reason: "This is a Time Machine backup disk. Linux cannot read the folders Time Machine shares between backups, so connect it to this Mac and archive it here." }
+    }
+    let out = Scan { files: [], skipped: [], bytes: 0, time_machine: tm }
     let taken: Set<str> = Set.new()
     // The first name seen for each file with more than one hard link, by "dev:inode".
     let inodes: Map<str, str> = Map.new()
-    // Each folder still to list: its path on the drive and its path in staging.
-    let dirs: Vec<(str, str)> = [("", "")]
+    // The backup each folder in the Time Machine store was first met in, by inode.
+    let tm_seen: Map<str, str> = Map.new()
+    // Each Time Machine file's size and date, then the backup it was first met in, by inode.
+    let tm_files: Map<str, str> = Map.new()
+    let scopes: Vec<RuleScope> = [RuleScope { rules, base: "" }]
+    // Each folder still to list: its path on the drive, its path in staging, and its scope.
+    // Folders are taken from the end, so a folder's last child by name is listed first, with
+    // everything inside it, before the next: for a Mac's backups, the newest one.
+    let dirs: Vec<(str, str, u64)> = [("", "", 0u64)]
     while (try dirs.pop()).ok() is .Some(next) {
-        let (rel, store) = next
+        let (rel, store, scope) = next
         let abs = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
         meter.detail = "${out.files.len()} files, ${fmt_bytes(out.bytes)}  ${if rel.is_empty() { "/" } else { rel.clone() }}"
         meter.tick()
@@ -104,6 +213,9 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { O
         let listing = match move listed {
             .Ok(es) => es,
             .Err(e) => {
+                if tm && rel == TM_STORE {
+                    fail Stop { reason: "Cannot read the Time Machine backups in $abs (${e.kind.message()}). macOS lets only apps with Full Disk Access read them: in System Settings, open Privacy & Security, then Full Disk Access, turn it on for Spoon (or for the terminal app that runs spoon), reopen that app, and archive again." }
+                }
                 out.skipped.push(Skip { rel: rel.clone(), kind: .Unreadable, reason: "unreadable folder: ${e.kind.message()}", files: 0, bytes: 0 })
                 continue
             },
@@ -123,6 +235,11 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { O
             meter.add(1)
             let child = join_rel(rel, e.name)
             let child_abs = std.path.join(root, child)
+            let backup = if tm { tm_backup(child, apfs) } else { "" }
+            let depth = child.split("/").len()
+            // A mounted APFS backup holds one folder named after it, and beside it Time
+            // Machine's own files (its manifest, Spotlight index, a write check).
+            if apfs && ((depth == 1 && e.kind != std.sys.FileKind.Dir) || (depth == 2 && e.name != backup)) { continue }
             if e.kind == std.sys.FileKind.Symlink {
                 let target = (try Source.read_link(child_abs)).ok() ?? "?"
                 out.skipped.push(Skip { rel: child, kind: .Link, reason: "symbolic link to $target", files: 0, bytes: 0 })
@@ -136,10 +253,22 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { O
                 out.skipped.push(Skip { rel: child, kind: .Rule, reason: "Finder window settings", files: 1, bytes: size_of(try Source.stat(child_abs)) })
                 continue
             }
-            if skip_rule(rules, child) is .Some(rule) {
-                let each = !startup_disk_rule(rules, rule)
+            if !backup.is_empty() && e.kind == std.sys.FileKind.Dir {
+                if child == backup && e.name.ends_with(".inProgress") {
+                    out.skipped.push(Skip { rel: child, kind: .Rule, reason: "unfinished Time Machine backup", files: 0, bytes: 0 })
+                    continue
+                }
+                if depth > top && tm_repeat(mut tm_seen, child_abs, backup) {
+                    out.repeats += 1
+                    continue
+                }
+            }
+            let rs = scopes[scope]
+            let rule_rel = if rs.base.is_empty() { child.clone() } else { child[rs.base.len() + 1..].clone() }
+            if skip_rule(rs.rules, rule_rel) is .Some(rule) {
+                let each = !startup_disk_rule(rs.rules, rule)
                 let (files, bytes) = match e.kind {
-                    .Dir => measure(root, child, each, mut out.left_out, mut meter),
+                    .Dir => measure(root, child, each, mut out.left_out, mut meter, mut tm_seen, backup),
                     .File => {
                         let st = try Source.stat(child_abs)
                         let (size, mtime_ns) = match st { .Ok(s) => (s.len, s.modified.ns), .Err(_) => (0u64, 0i64) }
@@ -156,13 +285,35 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { O
                 out.skipped.push(Skip { rel: child.clone(), kind: .Renamed, reason: "stored as $child_store: another name differs only by case", files: 0, bytes: 0 })
             }
             match e.kind {
-                .Dir => dirs.push((child, child_store)),
+                .Dir => {
+                    // A volume in a backup, such as `Macintosh HD`, gets the rules of a drive
+                    // of its own, so a backed-up startup disk leaves out its system folders.
+                    let sc = if !backup.is_empty() && depth == top + 1 {
+                        scopes.push(RuleScope { rules: volume_rules(all_rules, child_abs), base: child.clone() })
+                        scopes.len() - 1
+                    } else { scope }
+                    dirs.push((child, child_store, sc))
+                },
                 .File => {
                     let st = try Source.stat(child_abs)
                     match move st {
                         .Err(err) => out.skipped.push(Skip { rel: child, kind: .Failed, reason: "cannot read its size: ${err.kind.message()}", files: 1, bytes: 0 }),
                         .Ok(s) => {
-                            out.bytes += s.len
+                            // A file unchanged since a newer backup: that backup holds it.
+                            if !backup.is_empty() && s.file_id() is .Some(fid) {
+                                let key = "${fid.low}:${fid.high}"
+                                let sig = "${s.len}:${s.modified.ns}"
+                                match tm_files.lookup(key) {
+                                    .Some(v) => {
+                                        let cols = v.split("\t")
+                                        if cols[0] == sig && cols[1] != backup {
+                                            out.repeats += 1
+                                            continue
+                                        }
+                                    },
+                                    .None => tm_files.insert(key, "$sig\t$backup"),
+                                }
+                            }
                             let link_of = if s.nlink > 1 && s.file_id() is .Some(id) {
                                 let key = "${id.dev}:${id.low}:${id.high}"
                                 match inodes.lookup(key) {
@@ -173,6 +324,7 @@ pub fn scan(root: str, all_rules: [Rule], mut meter: Progress) -> Scan needs { O
                                     },
                                 }
                             } else { "" }
+                            out.bytes += s.len
                             out.files.push(Entry { rel: child.clone(), store: child_store.clone(), src: child_abs.clone(), size: s.len, mtime_ns: s.modified.ns, mode: s.mode, link_of })
                             if Source.forks() { add_fork(mut out, mut taken, child, child_store, child_abs, s.modified.ns) }
                         },
@@ -209,8 +361,9 @@ priv fn size_of(st: Result<std.sys.Stat, std.sys.IoError>) -> u64 {
 }
 
 /// File count and bytes under `rel`, a folder of the drive at `root` that the rules skip.
-/// With `each`, each file goes in `left_out`.
-priv fn measure(root: str, rel: str, each: bool, mut left_out: Vec<LeftOut>, mut meter: Progress) -> (u64, u64) needs { Source, std.sys.Clock, std.sys.Stdio } {
+/// With `each`, each file goes in `left_out`. In a Time Machine backup (`backup`), folders a
+/// newer backup already holds are not counted again.
+priv fn measure(root: str, rel: str, each: bool, mut left_out: Vec<LeftOut>, mut meter: Progress, mut tm_seen: Map<str, str>, backup: str) -> (u64, u64) needs { Source, std.sys.Clock, std.sys.Stdio } {
     let files: u64 = 0
     let bytes: u64 = 0
     let dirs: Vec<str> = [rel.clone()]
@@ -221,7 +374,7 @@ priv fn measure(root: str, rel: str, each: bool, mut left_out: Vec<LeftOut>, mut
             meter.add(1)
             let p = join_rel(dir, e.name)
             match e.kind {
-                .Dir => dirs.push(p),
+                .Dir => if !tm_repeat(mut tm_seen, std.path.join(root, p), backup) { dirs.push(p) },
                 .File => {
                     files += 1
                     let st = try Source.stat(std.path.join(root, p))
@@ -615,8 +768,12 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     // does not say), so the scan gets a bar and time left.
     let expect = Source.items(source)
     let meter = Progress.start("scan $label", expect, false)
-    let sc = scan(source, rules, mut meter)?
+    let snapshots = tm_snapshots(source)?
+    let sc = scan(if snapshots.is_empty() { source.clone() } else { snapshots.clone() }, rules, !snapshots.is_empty(), mut meter)?
     meter.finish("looked at ${meter.done} files and folders")
+    if sc.time_machine {
+        say_err("$label is a Time Machine disk: the newest complete backup of each Mac is copied whole, and older backups add only what changed or was deleted (${sc.repeats} folders and files already in a newer backup are left out)")
+    }
     // An empty folder in /Volumes is often a mount point left by a drive that was unplugged
     // without ejecting. A drive with no files must never be recorded as archived.
     if sc.files.is_empty() && known_files(drive.id)?.is_empty() {
@@ -1783,5 +1940,196 @@ test "a startup disk's system folders are left out as totals, not file by file" 
         assert search("finder skipped:only", 5)?.is_empty()
         assert skipped_of(1, 10)?.len() == 2
         assert search("letter skipped:only", 5)?[0].path == "Users/ann/.Trashes/old letter.txt"
+    }
+}
+
+/// A drive whose folders can be hard links, as on a Time Machine disk: each line of `/links`
+/// is `LINK<TAB>FOLDER`, and the link reads as that folder, with the same inode. Listing a
+/// `Backups.backupdb` under `/denied` fails, as it does on macOS for an app without Full Disk
+/// Access.
+priv layer DirLinks: Source needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(linked(path))? }
+    fn list(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if dir.starts_with("/denied/") && dir.ends_with("/$TM_STORE") { fail std.sys.io(std.sys.IoKind.Denied, dir) }
+        std.sys.Fs.list_lossless(linked(dir))?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(linked(path))? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(linked(path))? }
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(linked(path), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        into.clear()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn birth_ns(path: str) -> i64 { let _ = path; 0 }
+    fn xattrs(path: str) -> Vec<Xattr> { let _ = path; [] }
+    fn forks() -> bool { false }
+    fn volume(root: str) -> VolumeId { let _ = root; no_volume_id() }
+    fn items(root: str) -> u64 { let _ = root; 0 }
+}
+
+priv fn linked(path: str) -> str needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/links")).ok() ?? ""
+    for line in text.lines() {
+        let cols = line.split("\t")
+        if cols.len() != 2 { continue }
+        if path == cols[0] { return cols[1].clone() }
+        if path.starts_with("${cols[0]}/") { return "${cols[1]}${path[cols[0].len()..]}" }
+    }
+    path.clone()
+}
+
+@derive(sql.Row)
+priv struct TmPath { path: str }
+
+test "a Time Machine disk keeps the newest complete backup whole and older backups' changes once" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let mac = "/src/$TM_STORE/iMac"
+        let one = "$mac/2020-01-01-000000/Macintosh HD"
+        let two = "$mac/2020-02-01-000000/Macintosh HD"
+        let three = "$mac/2020-03-01-000000/Macintosh HD"
+        for b in [one.clone(), two.clone(), three.clone()] { std.sys.Fs.make_dir_all("$b/Users/a/Docs")? }
+        // Photos did not change after the first backup: the later backups link to its folder.
+        std.sys.Fs.make_dir_all("$one/Users/a/Photos")?
+        std.sys.Fs.write("$one/Users/a/Photos/p1.jpg", b"photo one")?
+        std.sys.Fs.write("$one/Users/a/Photos/p2.jpg", b"photo two")?
+        std.sys.write_text("/links", "$two/Users/a/Photos\t$one/Users/a/Photos\n$three/Users/a/Photos\t$one/Users/a/Photos\n")?
+        for b in [two.clone(), three.clone()] { std.sys.Fs.make_dir_all("$b/Users/a/Photos")? }
+        // notes.txt did not change either, in folders that did: a file hard link.
+        std.sys.Fs.write("$one/Users/a/Docs/notes.txt", b"keep")?
+        for b in [two.clone(), three.clone()] { std.sys.Fs.link_os(std.path.OsPath.from_str("$one/Users/a/Docs/notes.txt"), std.path.OsPath.from_str("$b/Users/a/Docs/notes.txt"))? }
+        // report.txt changed once and was then deleted; old.txt was deleted after the first.
+        std.sys.Fs.write("$one/Users/a/Docs/report.txt", b"draft one")?
+        std.sys.Fs.write("$one/Users/a/Docs/old.txt", b"old")?
+        std.sys.Fs.write("$two/Users/a/Docs/report.txt", b"draft two")?
+        std.sys.Fs.write("$three/Users/a/Docs/new.txt", b"new")?
+        // The newest backup is of a startup disk; the backup after it never finished.
+        std.sys.Fs.make_dir_all("$three/System/Library/CoreServices")?
+        std.sys.Fs.write("$three/System/Library/CoreServices/SystemVersion.plist", b"plist")?
+        std.sys.Fs.make_dir_all("$three/Applications/X.app")?
+        std.sys.Fs.write("$three/Applications/X.app/x", b"app")?
+        // Since macOS 10.15 the startup disk's apps, libraries and users are on a volume of
+        // their own, with no CoreServices folder.
+        let data = "$mac/2020-03-01-000000/Macintosh HD - Data"
+        for d in ["Users/b", "Library/Caches", "Applications/Y.app", "private/var/vm"] { std.sys.Fs.make_dir_all("$data/$d")? }
+        std.sys.Fs.write("$data/Users/b/doc.txt", b"doc")?
+        std.sys.Fs.write("$data/Library/Caches/c", b"cache")?
+        std.sys.Fs.write("$data/Applications/Y.app/y", b"app")?
+        std.sys.Fs.write("$data/private/var/vm/swapfile0", b"swap")?
+        std.sys.Fs.make_dir_all("$mac/2020-04-01-000000.inProgress/Macintosh HD/Users/a")?
+        std.sys.Fs.write("$mac/2020-04-01-000000.inProgress/Macintosh HD/Users/a/half.txt", b"half")?
+        std.sys.Fs.symlink("2020-03-01-000000", "$mac/Latest")?
+        std.sys.Fs.write("/src/readme.txt", b"not a backup")?
+
+        let r = ingest(Home { root: "/home" }, "/src", "TM-001")?
+        assert r.failed == 0
+        let paths: Vec<str> = []
+        for row in sql"SELECT path FROM files ORDER BY path".query_as<TmPath>()? { paths.push(row.path.clone()) }
+        let b = "$TM_STORE/iMac"
+        assert paths == [
+            "$b/2020-01-01-000000/Macintosh HD/Users/a/Docs/old.txt",
+            "$b/2020-01-01-000000/Macintosh HD/Users/a/Docs/report.txt",
+            "$b/2020-02-01-000000/Macintosh HD/Users/a/Docs/report.txt",
+            "$b/2020-03-01-000000/Macintosh HD - Data/Users/b/doc.txt",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Docs/new.txt",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Docs/notes.txt",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Photos/p1.jpg",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Photos/p2.jpg",
+            "readme.txt",
+        ]
+        // Each version is read once.
+        assert r.bytes == 9 + 9 + 4 + 9 + 3 + 3 + 9 + 12 + 3
+        let reasons: Vec<str> = []
+        for s in sql"SELECT path, kind, reason, files, bytes FROM skipped ORDER BY path".query_as<SkipRow>()? { reasons.push("${s.path}: ${s.reason}") }
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD/System: rule /System")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD/Applications: rule /Applications")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD - Data/Applications: rule /Applications")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD - Data/Library/Caches: rule /Library/Caches")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD - Data/private/var/vm: rule /private/var/vm")
+        assert reasons.contains("$b/2020-04-01-000000.inProgress: unfinished Time Machine backup")
+        assert reasons.contains("$b/Latest: symbolic link to 2020-03-01-000000")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("4 folders and files already in a newer backup are left out")
+    }
+}
+
+test "a Time Machine disk that macOS will not let Spoon read stops with what to do" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/denied/$TM_STORE/iMac")?
+        let why = try { let _ = ingest(Home { root: "/home" }, "/denied", "TM-001")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert why.contains("Full Disk Access")
+    }
+}
+
+/// `tmutil` prints what `/tmutil-out` holds, and fails when it is missing, as without Full
+/// Disk Access; `df` reports plenty of room.
+priv layer TmUtil: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/usr/bin/tmutil" {
+            let out: Option<str> = try std.sys.Fs.read_text("/tmutil-out")
+            return match out {
+                .Some(t) => std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: t, stderr: "" },
+                .None => std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "Operation not permitted" },
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "Filesystem blocks used available\n/dev/test 1000000000 0 1000000000\n", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+test "an APFS Time Machine disk is archived from its mounted backups, each version once" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/2024-02-01-000000.previous")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let h = Home { root: "/home" }
+        // Time Machine has not mounted the backups: as without Full Disk Access.
+        let why = try { let _ = ingest(h, "/src", "TM-002")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert why.contains("Full Disk Access")
+        let u = "/Volumes/.timemachine/UUID"
+        let old = "$u/2024-01-01-000000.backup/2024-01-01-000000.backup/Data"
+        let new = "$u/2024-02-01-000000.backup/2024-02-01-000000.backup/Data"
+        std.sys.write_text("/tmutil-out", "${std.path.parent(old) ?? ""}\n${std.path.parent(new) ?? ""}\n")?
+        for b in [old.clone(), new.clone()] {
+            let mount = std.path.parent(std.path.parent(b) ?? "") ?? ""
+            std.sys.Fs.make_dir_all("$b/Users/a/Docs")?
+            std.sys.Fs.make_dir_all("$mount/.com.apple.TimeMachine.IOCheck")?
+            std.sys.Fs.write("$mount/.com.apple.TimeMachine.IOCheck/check", b"io")?
+            std.sys.Fs.write("$mount/$TM_MANIFEST", b"manifest")?
+        }
+        // Photos did not change: the newer backup has the same folder.
+        std.sys.Fs.make_dir_all("$old/Users/a/Photos")?
+        std.sys.Fs.write("$old/Users/a/Photos/p1.jpg", b"photo one")?
+        std.sys.write_text("/links", "$new/Users/a/Photos\t$old/Users/a/Photos\n")?
+        std.sys.Fs.make_dir_all("$new/Users/a/Photos")?
+        // notes.txt did not change, in a folder that did: the same file in both.
+        std.sys.Fs.write("$old/Users/a/Docs/notes.txt", b"keep")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$old/Users/a/Docs/notes.txt"), std.path.OsPath.from_str("$new/Users/a/Docs/notes.txt"))?
+        std.sys.Fs.write("$old/Users/a/Docs/report.txt", b"draft one")?
+        std.sys.Fs.write("$new/Users/a/Docs/report.txt", b"draft two")?
+        std.sys.Fs.write("$old/Users/a/Docs/old.txt", b"old")?
+        // The data volume of a startup disk.
+        for d in ["Library/Caches", "Applications/X.app", "private/var/vm"] { std.sys.Fs.make_dir_all("$new/$d")? }
+        std.sys.Fs.write("$new/Library/Caches/c", b"cache")?
+        std.sys.Fs.write("$new/Applications/X.app/x", b"app")?
+
+        let r = ingest(h, "/src", "TM-002")?
+        assert r.failed == 0
+        let paths: Vec<str> = []
+        for row in sql"SELECT path FROM files ORDER BY path".query_as<TmPath>()? { paths.push(row.path.clone()) }
+        let o = "2024-01-01-000000.backup/2024-01-01-000000.backup/Data/Users/a"
+        let n = "2024-02-01-000000.backup/2024-02-01-000000.backup/Data/Users/a"
+        assert paths == ["$o/Docs/old.txt", "$o/Docs/report.txt", "$n/Docs/notes.txt", "$n/Docs/report.txt", "$n/Photos/p1.jpg"]
+        assert r.bytes == 3 + 9 + 4 + 9 + 9
+        let reasons: Vec<str> = []
+        for s in sql"SELECT path, kind, reason, files, bytes FROM skipped ORDER BY path".query_as<SkipRow>()? { reasons.push("${s.path}: ${s.reason}") }
+        assert reasons.contains("2024-02-01-000000.backup/2024-02-01-000000.backup/Data/Applications: rule /Applications")
+        assert reasons.contains("2024-02-01-000000.backup/2024-02-01-000000.backup/Data/Library/Caches: rule /Library/Caches")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("TM-002 is a Time Machine disk")
     }
 }

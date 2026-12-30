@@ -9,6 +9,9 @@ Run `blood pkg fetch` on a fresh checkout, `blood check` after edits, and `blood
 Layout (all `namespace spoon` except `src/gui/`):
 - `main.blood`: the CLI (`Cmd`) and error reporting.
 - `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
+  On a Time Machine disk (`TM_STORE`, or an APFS disk's snapshots that `tm_snapshots` mounts),
+  the scan keeps each Mac's newest complete backup whole and adds from older backups only
+  folders and files no newer backup shares (same inode; for files also size and date).
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
   bsqlite caps one query's result at 128 MiB, so read big tables in pages (`PAGE_ROWS`). It also
   fails (`Error.Internal`) to join or count an FTS5 word matching about a million paths, so

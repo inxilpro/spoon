@@ -249,6 +249,32 @@ Keep the original until you have a second copy. After the last verification, exp
 catalog to a different device. Each disc's snapshot predates its own verification and any
 later duplicate paths. Set `SPOON_HOME` to the exported folder to search that snapshot.
 
+### Time Machine disks
+
+Spoon recognizes a Time Machine backup disk and archives it differently: an older (HFS+) disk
+has a `Backups.backupdb` folder at its root, and a newer (APFS, macOS 11 or later) disk has
+`backup_manifest.plist` there. Archive the whole disk, in the app or with
+`spoon ingest "/Volumes/Time Machine" -l TM-001`:
+
+- Each Mac's newest complete backup is copied whole, without the apps, system folders and
+  caches a Mac startup disk's rules leave out, on both its system and its data volume.
+  Unfinished backups are left out.
+- Older backups add only what changed or was deleted since. Time Machine keeps an unchanged
+  folder or file as one item in every backup, and Spoon reads and catalogs it once, under the
+  newest backup that has it. So restoring an older backup's folder brings back only what was
+  different in that backup; restore the newest backup for everything as it was then.
+- On an APFS disk each backup is a snapshot. Spoon asks Time Machine to mount them all,
+  read-only, under `/Volumes/.timemachine`, and catalogs paths such as
+  `2024-03-06-095440.backup/2024-03-06-095440.backup/Data/Users/...`.
+- macOS lets only apps with Full Disk Access read the backups. In System Settings, open
+  Privacy & Security, then Full Disk Access, and turn it on for Spoon, or for the terminal app
+  that runs `spoon`. Without it, Spoon stops and says so.
+- Connect the disk to the Mac, not a companion: Linux cannot read the folders Time Machine
+  shares between backups.
+
+A network backup is a `.sparsebundle` disk image; open it on the Mac, and archive the disk it
+mounts the same way. Keep the Time Machine disk until its discs are verified.
+
 ### Try it without burning
 
 The fake burner builds the real images and checks them, but writes each "disc" to

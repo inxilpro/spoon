@@ -56,7 +56,7 @@ test "a local name outside UTF-8 is reported without hiding readable neighbors" 
         if (try std.sys.Fs.write_os(std.path.OsPath.from_bytes(raw.view_of()), b"old")).is_err() { return }
         std.sys.write_text("$dir/photo", "photo")?
         let meter = Progress.start("scan", 0, false)
-        let sc = scan(dir, [], mut meter)?
+        let sc = scan(dir, [], false, mut meter)?
         assert sc.files.len() == 1 && sc.files[0].rel == "photo"
         assert sc.skipped.len() == 1 && sc.skipped[0].kind == .Failed
         assert sc.skipped[0].reason.contains("UTF-8")
