@@ -3,7 +3,7 @@ namespace spoon
 /// `spoon-agent`: answers Spoon.app's requests about drives plugged into a Linux machine (see
 /// `wire.blood`). It only reads: drives are mounted read-only, with their device set read-only
 /// first, under `AGENT_ROOT`. `spoon.agent.main` runs it on stdin and stdout, which SSH carries.
-pub const AGENT_VERSION: str = "0.0.43"
+pub const AGENT_VERSION: str = "0.0.44"
 
 /// Where the agent mounts drives, one folder per file system UUID.
 pub const AGENT_ROOT: str = "/run/spoon"
