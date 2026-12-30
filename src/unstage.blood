@@ -32,7 +32,7 @@ priv struct UnstagedRow { id: i64, path: str, size: i64, mtime_ns: i64, content_
 /// files have no staged copy left, and files on a disc not yet burned or partly on discs are
 /// reported instead. Runs only while nothing copies or burns. With `only` (the paths the
 /// person saw listed), files deleted since are listed but not skipped.
-pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> UnstagedReport needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, Stop } {
+pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> UnstagedReport needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
     let burn = rename_lock(h, "burn", "Spoon is burning, checking or restoring a disc. Check $label's staging once that finishes.")?
     defer std.sys.Fs.Lock.release(move burn)
     let copies = rename_lock(h, "ingest", "Spoon is copying a drive. Check $label's staging once the copy finishes or is paused.")?
@@ -50,6 +50,10 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
     let out = UnstagedReport { label: d.label.clone(), skipped: [], skipped_bytes: 0, kept: [] }
     let gone: Vec<UnstagedRow> = []
     let after: i64 = 0
+    // Checking a staged copy is one file system call, but a drive has hundreds of thousands.
+    let meter = Progress.start("check $label's staging", d.files.to_u64(), false)
+    meter.files_total = d.files.to_u64()
+    let checked: u64 = 0
     loop {
         let page = sql"""
 SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.id AS content_id, c.state AS state,
@@ -65,9 +69,18 @@ ORDER BY f.id LIMIT $PAGE_ROWS
         if page.is_empty() { break }
         after = page[page.len() - 1].id
         for r in move page {
+            checked += 1
             if !(std.sys.Fs.exists(r.stage_path) ?? true) { gone.push(move r) }
+            if checked % 500 == 0 {
+                meter.files_done = checked
+                meter.set(checked)
+            }
         }
+        meter.files_done = checked
+        meter.detail = "${fmt_count(gone.len())} gone"
+        meter.set(checked)
     }
+    meter.finish("${fmt_count(checked)} staged files checked, ${fmt_count(gone.len())} gone")
     for r in gone {
         let why = if r.state == "queued" && r.pieces == 0 && r.waiting == 0 {
             if r.uses > 1 { "the same bytes are recorded for another file, which still needs them" } else { "" }

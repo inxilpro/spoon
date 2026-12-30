@@ -591,8 +591,9 @@ pub struct SearchForm {
     pub modified_until: str = ""
     pub created_from: str = ""
     pub created_until: str = ""
-    /// Also search the files left out of the archive (`skipped:yes`).
-    pub skipped: bool = false
+    /// Which files to search: empty for archived files, `yes` to also search the files left
+    /// out of the archive, `only` for just them (the `skipped:` term).
+    pub skipped: str = ""
     pub other: str = ""
 }
 
@@ -622,7 +623,7 @@ pub fn form_of(q: Query) -> SearchForm {
             let v = t.value.clone()
             if t.field == Field.Drive && f.drive.is_empty() { f.drive = v; continue }
             if t.field == Field.Disc && f.disc.is_empty() { f.disc = v; continue }
-            if t.field == Field.Skipped && v == "yes" && !f.skipped { f.skipped = true; continue }
+            if t.field == Field.Skipped && (v.lower() == "yes" || v.lower() == "only") && f.skipped.is_empty() { f.skipped = v.lower(); continue }
             if t.field == Field.Size && f.size_min.is_empty() && f.size_max.is_empty() {
                 let (lo, hi) = bounds_text(v, false)
                 f.size_min = lo
@@ -723,7 +724,7 @@ pub fn SearchForm.text(f: SearchForm) -> str {
     ] {
         if !r.is_empty() { parts.push(r.clone()) }
     }
-    if f.skipped { parts.push("skipped:yes") }
+    if !f.skipped.is_empty() { parts.push("skipped:${f.skipped}") }
     if !f.other.trim().is_empty() { parts.push(f.other.trim().clone()) }
     std.text.join(parts, " ")
 }
@@ -824,15 +825,16 @@ test "the advanced search shows a typed search and writes it back" {
     assert !valid_size("12q")
     assert valid_date("2010-06")
     assert SearchForm { modified_from: "2010", modified_until: "2010" }.text() == "modified:2010"
-    // The toggle for skipped files is skipped:yes; only and no stay typed.
+    // The choice of files is skipped:yes or skipped:only; no stays typed.
     let sk = form_of(parse_query("tax skipped:YES")?)
-    assert sk.skipped && sk.words == "tax" && sk.other == ""
+    assert sk.skipped == "yes" && sk.words == "tax" && sk.other == ""
     assert sk.text() == "tax skipped:yes"
     assert parse_query("skipped:yes tax")?.skipped() == "yes"
     assert parse_query("tax")?.skipped() == "no"
     let only = parse_query("skipped:only drive:HDD-001")?
     assert only.skipped() == "only" && only.conditions().text() == "drive:HDD-001"
-    assert !form_of(only).skipped && form_of(only).other == "skipped:only"
+    assert form_of(only).skipped == "only" && form_of(only).other == "" && form_of(only).text() == "drive:HDD-001 skipped:only"
+    assert form_of(parse_query("skipped:no")?).other == "skipped:no"
     assert (try parse_query("skipped:maybe")).is_err()
     assert (try parse_query("skipped:yes OR type:image")).is_err()
 }

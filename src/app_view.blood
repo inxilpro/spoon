@@ -237,11 +237,18 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 v.text("subtitle", sub, k.small)
             }
             v.space()
-            spoon.kit.toolbar(mut v, "tools") { mut v =>
-                spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked, Msg.Restore(a.drive_label.clone(), a.folder.clone()))
-                spoon.kit.toolbar_item(mut v, "print", "Print Label", false, a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
-                spoon.kit.toolbar_item(mut v, "rename", "Rename…", false, a.rename_from == a.drive_label, Msg.RenameOpen(a.drive_label.clone()))
-                spoon.kit.toolbar_item(mut v, "unstage", "Skip Deleted…", false, a.unstage == a.drive_label, Msg.UnstageOpen(a.drive_label.clone()))
+            // The drive's less frequent actions sit in a menu, so the toolbar stays one short row.
+            v.col("tools-col", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                spoon.kit.toolbar(mut v, "tools") { mut v =>
+                    spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked, Msg.Restore(a.drive_label.clone(), a.folder.clone()))
+                    spoon.kit.toolbar_item(mut v, "print", "Print Label", false, a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
+                    spoon.kit.toolbar_item(mut v, "more", if a.dropdown == "drive-menu" { "More ⌃" } else { "More ⌄" }, false, false, Msg.Dropdown("drive-menu"))
+                }
+                if a.dropdown == "drive-menu" {
+                    let labels: Vec<str> = []
+                    for item in drive_menu(a) { labels.push(drive_menu_label(item)) }
+                    ui.kit.menu(mut v, "menu", labels, .Dark, { i => Msg.DriveMenu(i) })
+                }
             }
         }
         return
@@ -993,7 +1000,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.text("query-error", a.query_error, lk.bad)
             return
         }
-        draw_hits(a, mut v, lk)
+        if a.hits.len().to_i64() > TREE_MIN && !a.hit_list { draw_tree(a, mut v, lk) } else { draw_hits(a, mut v, lk) }
         return
     }
     if a.drive_id == 0 {
@@ -1017,11 +1024,16 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if a.rename_from == a.drive_label { draw_rename(a, mut v, lk) }
     if a.unstage == a.drive_label { draw_unstage(a, mut v, lk) }
     let l = a.listing
-    if !l.unread.is_empty() {
-        // Everything the drive could not read, wherever it is, so it is never hunted for.
+    if !l.unread.is_empty() && a.problems_shown() {
+        // Everything the drive could not read, wherever it is, so it is never hunted for,
+        // until the person acknowledges it.
         v.col("unread", ui.Box { gap: 2.0, style: lk.warn }) { mut v =>
-            v.text("h", "${a.drive_label}: ${count(l.unread.len().to_i64(), "copy problem")}", lk.heading)
-            v.text("help", "Keep the original drive. Select a path to open its folder. Archive the drive again to retry.", lk.muted)
+            v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text("h", "${a.drive_label}: ${count(l.unread.len().to_i64(), "copy problem")}", lk.heading)
+                v.space()
+                spoon.kit.button(mut v, "seen", "Acknowledge", small(false), Msg.SeeProblems)
+            }
+            v.text("help", "Keep the original drive. Select a path to open its folder. Archive the drive again to retry. Acknowledge hides this list; the files stay unarchived and listed in their folders.", lk.muted)
             for s in l.unread {
                 v.row("u-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.text("n", s.path, lk.body)
@@ -1032,26 +1044,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             }
         }
     }
-    if !l.picked.is_empty() && a.folder.is_empty() {
-        // What the person chose not to copy, so it is easy to find and bring back.
-        v.col("picked", ui.Box { gap: 2.0, style: lk.card }) { mut v =>
-            let total: u64 = 0
-            for s in l.picked { total += s.bytes.to_u64() }
-            v.text("h", "You left out ${count(l.picked.len().to_i64(), "item")} (${fmt_bytes(total)})", lk.heading)
-            v.text("b", "Spoon did not copy these because you chose to skip them. To copy any of them after all, plug the drive in, archive it again, and untick them.", lk.muted)
-            for s in l.picked {
-                v.row("p-${s.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
-                    v.text("n", s.path, lk.body)
-                    v.space()
-                    // What the person kept inside it, and what an earlier pass copied.
-                    if s.reason != PICKED_REASON { v.text("r", s.reason.replace("$PICKED_REASON; ", ""), lk.muted) }
-                    v.text("s", "${count(s.files, "file")} · ${fmt_bytes(s.bytes.to_u64())}", lk.skip)
-                }
-                v.on_click(Msg.Goto(parent_prefix(s.path)))
-            }
-        }
-    }
-    let cols = [spoon.kit.Col { title: "Name" }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 110.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 240.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 84.0 }, end: true }]
+    let cols = [spoon.kit.Col { title: "Name" }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 110.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 240.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 130.0 }, end: true }]
     spoon.kit.table(mut v, k, "list", cols) { mut v =>
         if l.folders.is_empty() && l.files.is_empty() && l.skipped.is_empty() {
             spoon.kit.row(mut v, k, "none", true, false) { mut v => v.text("t", "This folder is empty.", lk.muted) }
@@ -1076,9 +1069,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 }
                 spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(f.size.to_u64()), k.body)
                 spoon.kit.cell_text(mut v, "state", cols[2], sentence(where_text(f.state, f.discs)), if f.state == "verified" { k.body } else { k.muted })
-                v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v =>
-                    if f.state == "verified" { restore_button(a, mut v, "Restore…", a.drive_label, "${a.folder}${f.name}") }
-                }
+                v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => file_action(a, mut v, f.state, f.stage, a.drive_label, "${a.folder}${f.name}") }
             }
         }
         for s in l.skipped {
@@ -1104,9 +1095,21 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
             spoon.kit.row(mut v, k, "more", true, false) { mut v => v.text("t", "Showing the first $LIST_MAX; search to find the rest.", lk.muted) }
         }
     }
+    if !l.unread.is_empty() && !a.problems_shown() {
+        spoon.kit.note(mut v, k, "seen", "${count(l.unread.len().to_i64(), "copy problem")} acknowledged: not archived, and listed in their folders. More › Show Copy Problems Again lists them here.")
+    }
     if l.ignored > 0 {
         let what = "${count(l.ignored, "ignored item")} (skip rules, links, empty folders)"
         spoon.kit.note(mut v, k, "ignored", if a.show_ignored { "Showing $what. View › Show Ignored Items hides them." } else { "$what hidden. View › Show Ignored Items lists them." })
+    }
+}
+
+/// A file's action: restore it from its discs, or show its staged copy while it has one.
+priv fn file_action(a: App, mut v: ui.View<Msg>, state: str, stage: str, drive: str, path: str) {
+    if state == "verified" {
+        restore_button(a, mut v, "Restore…", drive, path)
+    } else if !stage.is_empty() {
+        spoon.kit.button(mut v, "finder", "Show in Finder", small(false), Msg.RevealStaged(stage.clone()))
     }
 }
 
@@ -1156,15 +1159,122 @@ priv fn draw_drive_table(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
 }
 
+/// A search that finds many files, as the drive tree with only its matches: the drives that
+/// hold matches, then each one's folders, opened like a drive's own.
+priv fn draw_tree(a: App, mut v: ui.View<Msg>, lk: Looks) {
+    let k = lk.k
+    let .Some(t) = a.tree else {
+        v.row("tree-wait", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            if a.tree_error.is_empty() {
+                v.text("t", if a.tree_count == 0 { "Sorting the matches into folders…" } else { "Sorting the matches into folders: ${count(a.tree_count, "file")} so far…" }, lk.muted)
+            } else {
+                v.text("t", a.tree_error, lk.bad)
+            }
+            v.space()
+            spoon.kit.button(mut v, "list", "Show as List", spoon.kit.Button { kind: .Plain, small: true }, Msg.HitList)
+        }
+        draw_hits(a, mut v, lk)
+        return
+    }
+    v.row("tree-head", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        let where = if t.drives.len() == 1 { "on 1 drive" } else { "across ${t.drives.len()} drives" }
+        if a.tree_drive == 0 {
+            v.text("t", "${count(t.files, "matching file")}, ${fmt_bytes(t.bytes.to_u64())} $where", lk.heading)
+        } else {
+            v.text("all", "All matches", lk.link)
+            v.on_click(Msg.TreeCrumb(-1))
+            let label = ""
+            for d in a.ov.drives { if d.id == a.tree_drive { label = d.label.clone() } }
+            v.text("s0", "›", lk.muted)
+            v.text("root", label, if a.tree_folder.is_empty() { lk.body } else { lk.link })
+            v.on_click(Msg.TreeCrumb(0))
+            let depth: i64 = 0
+            for part in a.tree_folder.split("/") {
+                if part.is_empty() { continue }
+                depth += 1
+                v.text("s$depth", "›", lk.muted)
+                v.text("c$depth", part, lk.link)
+                v.on_click(Msg.TreeCrumb(depth))
+            }
+        }
+        v.space()
+        if a.tree_drive != 0 { spoon.kit.button(mut v, "browse", "Show All Files Here", spoon.kit.Button { kind: .Plain, small: true }, Msg.TreeBrowse) }
+        spoon.kit.button(mut v, "list", "Show as List", spoon.kit.Button { kind: .Plain, small: true }, Msg.HitList)
+    }
+    if !t.complete { spoon.kit.note(mut v, k, "partial", "The search finds more than ${count(TREE_MAX, "file")}; these folders hold the first ${count(t.files, "match")}. Add words or filters to see the rest.") }
+    if a.tree_drive == 0 {
+        let cols = [spoon.kit.Col { title: "Drive" }, spoon.kit.Col { title: "Matching Files", w: .Fixed { pt: 120.0 }, end: true }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 100.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 196.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 12.0 } }]
+        spoon.kit.table(mut v, k, "tree-drives", cols) { mut v =>
+            for d in a.ov.drives {
+                let .Some(m) = t.drive(d.id) else { continue }
+                spoon.kit.row(mut v, k, "d${d.id}", true, true) { mut v =>
+                    spoon.kit.cell_two(mut v, k, "drive", cols[0], d.label, d.source, k.strong)
+                    spoon.kit.cell_text(mut v, "files", cols[1], count_number(m.files), k.body)
+                    spoon.kit.cell_text(mut v, "size", cols[2], fmt_bytes(m.bytes.to_u64()), k.body)
+                    spoon.kit.cell(mut v, "state", cols[3]) { mut v =>
+                        spoon.kit.status(mut v, k, "s", sentence(drive_state_text(d.state)), if d.state == "backed_up" { .Good } else { .Plain })
+                    }
+                    v.system_symbol("go", "chevron.right", 12.0, 12.0, 1u8, .Color { color: rgb(spoon.kit.TERTIARY) })
+                }
+                v.on_click(Msg.TreeDrive(d.id))
+            }
+        }
+        return
+    }
+    let l = a.tree_listing
+    let cols = [spoon.kit.Col { title: "Name" }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 110.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 240.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 130.0 }, end: true }]
+    let label = ""
+    for d in a.ov.drives { if d.id == a.tree_drive { label = d.label.clone() } }
+    spoon.kit.table(mut v, k, "tree-list", cols) { mut v =>
+        if l.folders.is_empty() && l.files.is_empty() {
+            spoon.kit.row(mut v, k, "none", true, false) { mut v => v.text("t", "No matches in this folder.", lk.muted) }
+        }
+        for f in l.folders {
+            spoon.kit.list_row(mut v, k, "f-${f.name}", true, true) { mut v =>
+                v.row("n", ui.Box { w: cols[0].w, gap: 10.0, align: .Center }) { mut v =>
+                    v.system_symbol("icon", "folder.fill", 18.0, 15.0, 1u8, .Color { color: rgb(BLUE) })
+                    v.text("t", f.name, k.body)
+                }
+                spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(f.bytes.to_u64()), k.body)
+                spoon.kit.cell_text(mut v, "state", cols[2], count(f.files, "matching file"), k.muted)
+                v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => v.system_symbol("go", "chevron.right", 14.0, 12.0, 1u8, .Color { color: rgb(spoon.kit.TERTIARY) }) }
+            }
+            v.on_click(Msg.TreeInto(f.name.clone()))
+        }
+        for i in 0..l.files.len() {
+            let f = l.files[i]
+            spoon.kit.list_row(mut v, k, "x$i", true, false) { mut v =>
+                let skip = f.state.starts_with("skip:")
+                v.row("n", ui.Box { w: cols[0].w, gap: 10.0, align: .Center }) { mut v =>
+                    v.system_symbol("icon", if skip { "minus.circle" } else { "doc" }, 18.0, 15.0, 1u8, .Color { color: rgb(if skip { spoon.kit.TERTIARY } else { spoon.kit.SECONDARY }) })
+                    v.text("t", f.name, if skip { k.muted } else { k.body })
+                }
+                spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(f.size.to_u64()), k.body)
+                spoon.kit.cell_text(mut v, "state", cols[2], sentence(where_text(f.state, f.discs)), if f.state == "verified" { k.body } else if skip { lk.skip } else { k.muted })
+                v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => file_action(a, mut v, f.state, f.stage, label, "${a.tree_folder}${f.name}") }
+            }
+        }
+        if l.files.len().to_i64() >= LIST_MAX {
+            spoon.kit.row(mut v, k, "more", true, false) { mut v => v.text("t", "Showing the first $LIST_MAX matches in this folder.", lk.muted) }
+        }
+    }
+}
+
 /// Search results: each file's name and where it is, its size, and which discs hold it.
 priv fn draw_hits(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let k = lk.k
-    let cols = [spoon.kit.Col { title: "Name" }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 90.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 220.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 84.0 }, end: true }]
+    let cols = [spoon.kit.Col { title: "Name" }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 90.0 }, end: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 220.0 } }, spoon.kit.Col { title: "", w: .Fixed { pt: 130.0 }, end: true }]
     if a.hits.is_empty() {
         spoon.kit.table(mut v, k, "hits", []) { mut v =>
             spoon.kit.row(mut v, k, "none", false, false) { mut v => v.text("t", "No matches. Words match the starts of words in paths; filters must all match.", lk.muted) }
         }
         return
+    }
+    if a.hits.len().to_i64() > TREE_MIN && a.hit_list {
+        v.row("hits-mode", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.space()
+            spoon.kit.button(mut v, "tree", "Show in Folders", spoon.kit.Button { kind: .Plain, small: true }, Msg.HitList)
+        }
     }
     spoon.kit.section(mut v, k, "hits", "Search Results") { mut v =>
         spoon.kit.table(mut v, k, "table", cols) { mut v =>
@@ -1177,9 +1287,7 @@ priv fn draw_hits(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     spoon.kit.cell(mut v, "location", cols[2]) { mut v =>
                         spoon.kit.status(mut v, k, "s", sentence(where_text(h.state, h.discs)), if h.state == "verified" { .Good } else if h.state.starts_with("skip:") { .Warn } else { .Plain })
                     }
-                    v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v =>
-                        if h.state == "verified" { restore_button(a, mut v, "Restore…", h.drive, h.path) }
-                    }
+                    v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => file_action(a, mut v, h.state, h.stage, h.drive, h.path) }
                 }
                 v.on_click(Msg.OpenHit(i))
             }
@@ -1216,10 +1324,28 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.col("unstage", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
         v.text("h", "Skip Files Deleted from Staging", lk.heading)
         v.text("b", "Delete what you do not want archived from ${a.unstage}'s staging folder, then look again here. Spoon lists the files that are gone, and skipping them records them as if you had left them out before the copy: they are not burned, a search for skipped files finds them, and archiving ${a.unstage} again keeps them out. Files with bytes on a disc stay as they are.", lk.muted)
-        let looking = a.busy()
+        let look = a.unstage_look()
+        let looking = a.busy() || a.burn.active
         let found: Option<UnstagedReport> = if looking || a.copies.is_empty() { .None } else { a.copies[0].unstaged.clone() }
         let n: u64 = 0
-        if found is .Some(r) && r.label == a.unstage {
+        if look is .Looking(i) {
+            // The look's own progress, so a slow look never reads as a stuck one.
+            let c = a.copies[i]
+            let p = progress_parts(c.line)
+            let counts: Vec<str> = []
+            for field in p.detail.split("  ") {
+                if !field.is_empty() && !field.starts_with("~") && !field.starts_with("(no progress") { counts.push(field.clone()) }
+            }
+            let what = if counts.is_empty() { "Reading the drive's staged files from the catalog…" } else { std.text.join(counts, " · ") }
+            let took = if c.step_ns != 0 && a.now_ns > c.step_ns { "${fmt_duration(a.now_ns - c.step_ns)} elapsed" } else { "" }
+            let timing = step_timing(p.detail, took, frozen_ns(c.line, c.line_ns, a.now_ns))
+            let pct = if p.fraction < 0.0 { "" } else { "${(p.fraction * 100.0).to_u64()}%" }
+            spoon.kit.job(mut v, lk.k, "looking", "Looking in ${a.unstage}'s staging folder", pct, p.fraction, what, timing, if timing.starts_with("(no progress") { .Bad } else { .Plain })
+        } else if look is .Waiting(why) {
+            v.text("found", why, lk.skip)
+        } else if look is .Failed(why) {
+            v.text("found", "Spoon could not look: ${why}", lk.bad)
+        } else if found is .Some(r) && r.label == a.unstage {
             n = r.skipped.len()
             v.text("found", unstaged_text(r, false), lk.body)
             let shown: u64 = 0
@@ -1239,8 +1365,8 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     v.text("w", "stays: ${u.why}", lk.muted)
                 }
             }
-        } else if looking {
-            v.text("found", "Looking in ${a.unstage}'s staging folder…", lk.muted)
+        } else if found is .None {
+            v.text("found", "Select Look Again to check ${a.unstage}'s staging folder.", lk.muted)
         }
         v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             spoon.kit.button(mut v, "go", if n == 0 { "Skip Deleted Files" } else { "Skip ${count(n.to_i64(), "File")}" }, primary(n == 0 || looking || a.burn.active), Msg.UnstageGo(a.unstage.clone()))
@@ -1336,10 +1462,19 @@ priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
             let ok = valid_date(f.created_from) && valid_date(f.created_until)
             v.text("hint", if ok { "both ends included" } else { "Write a year (2010), month (2010-06) or day (2010-06-30)" }, if ok { lk.muted } else { lk.bad })
         }
-        v.row("skipped", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.col("l", label_w) { mut v => v.text("t", "Skipped files", lk.body) }
-            spoon.kit.checkbox(mut v, "c", "Also search files left out of the archive", if f.skipped { spoon.kit.Check.Checked } else { spoon.kit.Check.Unchecked }, Msg.Adv(.Skipped))
-            v.text("hint", "shows the drive each one was on", lk.muted)
+        v.row("skipped", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.col("l", ui.Box { w: .Fixed { pt: 124.0 } }) { mut v => v.text("t", "Search in", lk.body) }
+            // Files left out of a copy: picks, skip rules and accepted copy problems.
+            let modes = ["", "yes", "only"]
+            let names = ["Archived files", "Also files left out", "Only files left out"]
+            for i in 0..modes.len() {
+                let on = f.skipped == modes[i]
+                v.row("m$i", ui.Box { w: .Hug, style: if on { chip_on } else { chip } }) { mut v =>
+                    v.text("t", if on { "✓ ${names[i]}" } else { names[i] }, lk.body)
+                }
+                v.on_click(Msg.Adv(.Skipped(modes[i].clone())))
+            }
+            v.text("hint", "left out: what you skipped, skip rules, unreadable files", lk.muted)
         }
         if !f.other.is_empty() {
             v.row("other", ui.Box { gap: 10.0, align: .Center }) { mut v =>

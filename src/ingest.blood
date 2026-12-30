@@ -1631,8 +1631,9 @@ test "a file kept inside a skipped folder is copied, recorded, and stays kept on
         assert notes == 0
         // The catalog lists the skip as left out, and not the keep.
         let l = list_folder(d.id, "", true)?
-        assert l.picked.len() == 1
-        assert l.picked[0].path == "Video"
+        let picks = l.skipped.filter(|k| k.kind == "picked")
+        assert picks.len() == 1
+        assert picks[0].path == "Video"
         for k in l.skipped { assert k.kind != "kept" }
         let inner = list_folder(d.id, "Video/Old/", true)?
         assert inner.files.len() == 1

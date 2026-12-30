@@ -72,7 +72,12 @@ pub struct FileRow {
     pub size: i64,
     pub state: str,
     pub discs: str,
+    /// Its staged copy, while it has one (see `contents.stage_path`), or empty.
+    pub stage: str,
 }
+
+@derive(sql.Row)
+priv struct IdFileRow { id: i64, name: str, size: i64, state: str, discs: str, stage: str }
 
 @derive(sql.Row, Eq, Show)
 pub struct SkippedRow {
@@ -92,10 +97,40 @@ pub struct Listing {
     pub skipped: Vec<SkippedRow> = []
     /// Everything on the drive that could not be read, wherever it is.
     pub unread: Vec<SkippedRow> = []
-    /// Everything the person chose to leave out of the drive, biggest first.
-    pub picked: Vec<SkippedRow> = []
     /// How many items the drive's skip rules and notes left out (links, empty folders, caches).
     pub ignored: i64 = 0
+    /// The newest copy problem's row id, which an acknowledgement records (see `load_seen`).
+    pub unread_mark: i64 = 0
+}
+
+/// Where the Catalog keeps which drives' copy problems the person acknowledged: beside the
+/// catalog, not in it. Acknowledging only hides a drive's list of problems in the window, so
+/// nothing that copies, burns or decides whether a drive is done reads it.
+pub fn Home.seen_problems(h: Home) -> str { std.path.join(h.root, "seen-problems.txt") }
+
+/// The acknowledged problems: per drive id, the newest problem's row id when the person
+/// acknowledged them. A later copy's new problems have higher ids, so they show again.
+pub fn load_seen(h: Home) -> Map<i64, i64> needs { std.sys.Fs } {
+    let seen: Map<i64, i64> = Map.new()
+    let text: Option<str> = try std.sys.Fs.read_text(h.seen_problems())
+    let .Some(t) = text else { return seen }
+    for line in t.lines() {
+        let parts = line.trim().split(" ")
+        if parts.len() != 2 { continue }
+        let id = std.num.parse_i64(parts[0]) ?? 0
+        let mark = std.num.parse_i64(parts[1]) ?? 0
+        if id > 0 && mark > 0 { seen.insert(id, mark) }
+    }
+    seen
+}
+
+/// Records that the person saw the copy problems of drive `id` up to row `mark`; 0 forgets it.
+pub fn save_seen(h: Home, id: i64, mark: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seen = load_seen(h)
+    if mark == 0 { seen.remove(id) } else { seen.insert(id, mark) }
+    let text = ""
+    for (d, m) in seen.entries() { text.push("$d $m\n") }
+    std.sys.write_text(h.seen_problems(), text)?
 }
 
 /// Skipped kinds that mean the drive had something spoon could not read.
@@ -169,7 +204,7 @@ GROUP BY name ORDER BY name LIMIT $max
 """.query_as<FolderRow>()?
     let files = sql"""
 SELECT substr(f.path, $from) AS name, f.size AS size, c.state AS state,
-  COALESCE(group_concat(DISTINCT dc.label), '') AS discs
+  COALESCE(group_concat(DISTINCT dc.label), '') AS discs, COALESCE(c.stage_path, '') AS stage
 FROM (SELECT id, path, size, content_id FROM files
   WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
   ORDER BY path LIMIT $max) f
@@ -188,12 +223,155 @@ ORDER BY path LIMIT $max
 SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged') ORDER BY path LIMIT $max
 """.query_as<SkippedRow>()?
-    let picked = sql"""
-SELECT path, kind, reason, files, bytes FROM skipped
-WHERE drive_id = $drive_id AND kind = 'picked' ORDER BY bytes DESC, path LIMIT $max
-""".query_as<SkippedRow>()?
     let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged', 'picked', 'kept')".scalar<i64>()?
-    Listing { folders, files, skipped, unread, picked, ignored }
+    let unread_mark = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged')".scalar<i64>()?
+    Listing { folders, files, skipped, unread, ignored, unread_mark }
+}
+
+/// A search shows the drive tree filtered to its matches instead of a flat list once it finds
+/// more files than this.
+pub const TREE_MIN: i64 = 20
+
+/// One drive's files that match a search, for the filtered tree's list of drives.
+@derive(Eq, Show)
+pub struct MatchDrive {
+    pub drive_id: i64,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// The most matches the filtered tree sorts into folders. Reading them takes about a second
+/// per 50,000 on a big catalog; a search that finds more shows its first matches as a list.
+pub const TREE_MAX: i64 = 600_000
+
+/// A search's matches sorted into each drive's folders, so its filtered tree opens any folder
+/// without reading the catalog again, except for the few files the folder shows. Folders are
+/// keyed by drive id and prefix, such as `3:Photos/2019/`; the drive's root is `3:`.
+pub struct MatchTree {
+    /// The search it holds, as typed.
+    pub query: str = ""
+    pub drives: Vec<MatchDrive> = []
+    pub files: i64 = 0
+    pub bytes: i64 = 0
+    /// False when the search found more than `TREE_MAX` files and the pass stopped.
+    pub complete: bool = true
+    /// Each folder's matching files beneath it, and their size.
+    folders: Map<str, MatchDrive> = Map.new()
+    /// Each folder's subfolders that hold matches.
+    children: Map<str, Vec<str>> = Map.new()
+    /// The ids of each folder's own matching files, archived and left out.
+    here: Map<str, Vec<i64>> = Map.new()
+    here_left: Map<str, Vec<i64>> = Map.new()
+}
+
+/// Reads every file matching `q` (see `match_page`), page by page. `go_on` hears how many
+/// matched so far after each page, and stops the pass when it returns false (the person
+/// typed another search); the tree is then incomplete.
+pub fn match_tree(text: str, go_on: |i64| -> bool) -> MatchTree needs { sql.Db } fails { sql.Error, BadQuery } {
+    let q = parse_query(text)?
+    let t = MatchTree { query: text.clone() }
+    // Per folder that holds matches directly: its count and size, and its files.
+    let direct: Map<str, MatchDrive> = Map.new()
+    let mode = q.skipped()
+    let sources: Vec<bool> = if mode == "only" { [true] } else if mode == "yes" { [false, true] } else { [false] }
+    for left in sources {
+        let after: i64 = 0
+        loop {
+            let (rows, next) = match_page(q, left, after)?
+            for r in rows {
+                let key = "${r.drive_id}:${parent_prefix(r.path)}"
+                let d = direct.lookup(key) ?? MatchDrive { drive_id: r.drive_id, files: 0, bytes: 0 }
+                direct.insert(key.clone(), MatchDrive { drive_id: r.drive_id, files: d.files + 1, bytes: d.bytes + r.size })
+                // Moved out and back, so a folder's ids are not copied for each file.
+                let ids = (if left { t.here_left.remove(key) } else { t.here.remove(key) }) ?? []
+                if ids.len().to_i64() < LIST_MAX { ids.push(r.id) }
+                if left { t.here_left.insert(key, ids) } else { t.here.insert(key, ids) }
+                t.files += 1
+                t.bytes += r.size
+            }
+            if t.files > TREE_MAX || !go_on(t.files) {
+                t.complete = false
+                break
+            }
+            if next == 0 { break }
+            after = next
+        }
+        if !t.complete { break }
+    }
+    // Each folder's totals go to every folder above it, up to its drive's root.
+    let by_drive: Map<i64, MatchDrive> = Map.new()
+    for (key, d) in direct.entries() {
+        let colon = key.find(":") ?? 0
+        let drive: str = key[..colon + 1]
+        let prefix: str = key[colon + 1..]
+        let tot = by_drive.lookup(d.drive_id) ?? MatchDrive { drive_id: d.drive_id, files: 0, bytes: 0 }
+        by_drive.insert(d.drive_id, MatchDrive { drive_id: d.drive_id, files: tot.files + d.files, bytes: tot.bytes + d.bytes })
+        let at = prefix.clone()
+        loop {
+            let k = "$drive$at"
+            let had = t.folders.lookup(k)
+            let f = had ?? MatchDrive { drive_id: d.drive_id, files: 0, bytes: 0 }
+            t.folders.insert(k.clone(), MatchDrive { drive_id: d.drive_id, files: f.files + d.files, bytes: f.bytes + d.bytes })
+            if at.is_empty() { break }
+            let trimmed: str = at[..at.len() - 1].clone()
+            let up = parent_prefix(trimmed)
+            if had is .None {
+                let name: str = trimmed[up.len()..].clone()
+                let kids = t.children.remove("$drive$up") ?? []
+                kids.push(name.clone())
+                t.children.insert("$drive$up", kids)
+            }
+            at = up
+        }
+    }
+    for (_, d) in by_drive.entries() { t.drives.push(d.clone()) }
+    t
+}
+
+/// The matching drive `drive_id`'s totals, if it has matches.
+pub fn MatchTree.drive(t: MatchTree, drive_id: i64) -> Option<MatchDrive> { t.folders.lookup("$drive_id:") }
+
+/// One folder of the filtered tree: its subfolders that hold matches, with how many and
+/// their size, and its own matching files with where their bytes are.
+pub fn MatchTree.listing(t: MatchTree, drive_id: i64, prefix: str) -> Listing needs { sql.Db } fails { sql.Error } {
+    let key = "$drive_id:$prefix"
+    let out = Listing {}
+    let names = t.children.lookup(key) ?? []
+    names.sort()
+    for n in names {
+        if out.folders.len().to_i64() >= LIST_MAX { break }
+        if t.folders.lookup("$key$n/") is .Some(f) { out.folders.push(FolderRow { name: n.clone(), files: f.files, bytes: f.bytes }) }
+    }
+    let from = char_len(prefix) + 1
+    // The engine uses no index for an IN list, so the folder's files are read in id ranges.
+    let ids = t.here.lookup(key) ?? []
+    let want: Set<i64> = Set.new()
+    for i in ids { want.insert(i) }
+    for (lo, hi) in id_runs(ids) {
+        let rows = sql"""
+SELECT f.id AS id, substr(f.path, $from) AS name, f.size AS size, c.state AS state,
+  COALESCE(group_concat(DISTINCT dc.label), '') AS discs, COALESCE(c.stage_path, '') AS stage
+FROM (SELECT id, path, size, content_id FROM files NOT INDEXED WHERE id BETWEEN $lo AND $hi) f
+JOIN contents c ON c.id = f.content_id
+LEFT JOIN pieces p ON p.content_id = c.id
+LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
+GROUP BY f.id
+""".query_as<IdFileRow>()?
+        for r in rows {
+            if want.contains(r.id) { out.files.push(FileRow { name: r.name.clone(), size: r.size, state: r.state.clone(), discs: r.discs.clone(), stage: r.stage.clone() }) }
+        }
+    }
+    let left = t.here_left.lookup(key) ?? []
+    let skipped: Set<i64> = Set.new()
+    for i in left { skipped.insert(i) }
+    for (lo, hi) in id_runs(left) {
+        let rows = sql"SELECT f.id AS id, substr(f.path, $from) AS name, f.size AS size, 'skip:' || f.kind AS state, '' AS discs, '' AS stage FROM left_out f NOT INDEXED WHERE f.id BETWEEN $lo AND $hi".query_as<IdFileRow>()?
+        for r in rows {
+            if skipped.contains(r.id) { out.files.push(FileRow { name: r.name.clone(), size: r.size, state: r.state.clone(), discs: r.discs.clone(), stage: r.stage.clone() }) }
+        }
+    }
+    out.files.sort_by { a, b => if a.name != b.name { a.name.cmp(b.name) } else { a.state.cmp(b.state) } }
+    out
 }
 
 /// Where a file's bytes are, in words.
@@ -275,4 +453,50 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
 test "where a file's bytes are, in words" {
     assert where_text("verified", "DISC-0001,DISC-0002") == "on DISC-0001, DISC-0002"
     assert where_text("queued", "") == "waiting for a disc"
+}
+
+test "a search's matches sort into each drive's folders, with a disc, word starts and left-out files" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
+        let b = begin_drive("HDD-002", "/Volumes/B", no_volume_id(), "")?
+        let n: u64 = 0
+        for p in ["Taxes/2019.pdf", "Taxes/old/2018.pdf", "Docs/syntax.pdf", "Images/x.iso", "top.iso"] {
+            n += 1
+            let _ = record_file(a.id, p, n * 10, 0, plain_file(), hash_bytes(std.bytes.of_str(p)), "/s/$p", "HDD-001/$p")?
+        }
+        let _ = record_file(b.id, "Backup/Taxes/2017.pdf", 7, 0, plain_file(), hash_bytes(b"2017"), "/s/b", "HDD-002/Backup/Taxes/2017.pdf")?
+        let _ = sql"UPDATE files SET ext = 'pdf' WHERE path LIKE '%.pdf'".exec()?
+        let _ = sql"UPDATE files SET ext = 'iso' WHERE path LIKE '%.iso'".exec()?
+        // HDD-001's iso files are on a disc; nothing else is.
+        let _ = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES('DISC-0001', 'verified', 1000, 90, '2026-01-01 00:00:00')".exec()?
+        let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path, verified) SELECT 1, content_id, 0, 1, 0, size, path, 1 FROM files WHERE ext = 'iso'".exec()?
+        let _ = sql"INSERT INTO left_out(drive_id, path, size, mtime_ns, ext, kind) VALUES(1, 'Taxes/skipped.pdf', 3, 0, 'pdf', 'picked')".exec()?
+        let _ = sql"INSERT INTO left_out_fts(rowid, path) SELECT id, path FROM left_out".exec()?
+
+        // "tax" starts a word in Taxes/ but not in syntax.pdf.
+        let t = match_tree("tax", |_n| true)?
+        assert t.complete && t.files == 3 && t.bytes == 10 + 20 + 7
+        assert (t.drive(a.id) ?? MatchDrive { drive_id: 0, files: 0, bytes: 0 }).files == 2
+        assert (t.drive(b.id) ?? MatchDrive { drive_id: 0, files: 0, bytes: 0 }).files == 1
+        let root = t.listing(a.id, "")?
+        assert root.folders.len() == 1 && root.folders[0].name == "Taxes" && root.folders[0].files == 2
+        let taxes = t.listing(a.id, "Taxes/")?
+        assert taxes.files.len() == 1 && taxes.files[0].name == "2019.pdf" && taxes.files[0].stage == "/s/Taxes/2019.pdf"
+        assert taxes.folders.len() == 1 && taxes.folders[0].name == "old"
+
+        // A disc lists only its files, on the drives they came from.
+        let d = match_tree("disc:DISC-0001", |_n| true)?
+        assert d.files == 2 && d.drives.len() == 1 && d.drive(b.id) is .None
+        let top = d.listing(a.id, "")?
+        assert top.files.len() == 1 && top.files[0].name == "top.iso" && top.files[0].discs == "DISC-0001"
+        assert top.folders.len() == 1 && top.folders[0].name == "Images"
+
+        // Left-out files show with the archived ones, and never as archived.
+        let s = match_tree("tax skipped:yes drive:HDD-001", |_n| true)?
+        assert s.files == 3
+        let st = s.listing(a.id, "Taxes/")?
+        assert st.files.len() == 2 && st.files[1].name == "skipped.pdf" && st.files[1].state == "skip:picked"
+        assert match_tree("skipped:only", |_n| true)?.files == 1
+    }
 }

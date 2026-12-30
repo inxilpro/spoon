@@ -639,6 +639,8 @@ pub struct Hit {
     pub mtime_ns: i64,
     pub state: str,
     pub discs: str,
+    /// Its staged copy, while it has one, or empty.
+    pub stage: str,
 }
 
 /// The full-text query for name words: every word (or quoted phrase) must start a word of
@@ -697,6 +699,175 @@ priv fn search_in(q: Query, limit: i64, left_out: bool) -> Vec<Hit> needs { sql.
         .Err(e) => if e != sql.Error.Internal { fail e },
     }
     search_by_scan(q, limit, left_out)?
+}
+
+/// One file a search matched, for sorting the matches into folders (see `MatchTree`).
+@derive(sql.Row, Eq, Show)
+pub struct MatchRow {
+    pub id: i64,
+    pub drive_id: i64,
+    pub path: str,
+    pub size: i64,
+    pub content_id: i64,
+}
+
+@derive(sql.Row)
+priv struct KeyRow { key: i64, val: i64 }
+
+/// Matches, or ids, one page reads.
+pub const MATCH_PAGE: i64 = 5000
+
+/// The next page of files matching `q` after `after`, from `files`, or with `left_out` from
+/// the files left out of drives' copies. Returns the matches and the key to continue after
+/// (a piece id when the search names a disc of its own, a file id otherwise), or 0 when the
+/// pass is done.
+///
+/// The engine plans with fixed rules, so each page is written to be cheap whatever the
+/// catalog holds: it uses no index to look up more than 131,072 rows (past that it reads the
+/// whole table), no IN list (which never uses an index), and no join of the two big tables.
+/// A disc pages through its pieces in id order, and a name word through the full-text
+/// index's row ids; either then reads its files in short id ranges (see `id_runs`).
+pub fn match_page(q: Query, left_out: bool, after: i64) -> (Vec<MatchRow>, i64) needs { sql.Db } fails { sql.Error, BadQuery } {
+    let disc: i64 = 0
+    let rest: Vec<Vec<Term>> = []
+    for g in q.conditions().groups {
+        if g.len() == 1 && g[0].field == Field.Disc && !left_out && disc == 0 {
+            disc = disc_id(g[0].value)?
+            continue
+        }
+        rest.push(g.clone())
+    }
+    let r = Query { groups: rest }
+    let max = MATCH_PAGE
+    let table = if left_out { "left_out" } else { "files" }
+    if disc != 0 {
+        // A disc's pieces were planned together, so a walk in id order finds them in a run.
+        let keys = sql"SELECT id AS key, content_id AS val FROM pieces NOT INDEXED WHERE disc_id = $disc AND id > $after ORDER BY key LIMIT $max".query_as<KeyRow>()?
+        let next = if keys.len().to_i64() < max { 0 } else { keys[keys.len() - 1].key }
+        let plan = search_plan(r, true, false)?
+        let wanted: Vec<i64> = []
+        for k in keys { wanted.push(k.val) }
+        let rows = rows_in_runs(wanted, plan.joins, plan.conds, true)?
+        return (words_only(rows, plan.words), next)
+    }
+    let plan = search_plan(r, false, left_out)?
+    if plan.words.is_empty() {
+        let conds = plan.conds.clone()
+        conds.push(sql"f.id > $after")
+        let filter = sql.where_all(conds)
+        let from = sql.unsafe_raw("$table f")
+        let joins = plan.joins
+        let content = sql.unsafe_raw(if left_out { "0" } else { "f.content_id" })
+        let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, $content AS content_id FROM $from $joins $filter ORDER BY f.id LIMIT $max".query_as<MatchRow>()?
+        let next = if rows.len().to_i64() < max { 0 } else { rows[rows.len() - 1].id }
+        return (rows, next)
+    }
+    // The full-text index gives the matching row ids a page at a time; the rest of the search
+    // is checked on the rows read for them. A word in too many paths for the engine falls
+    // back to reading every row in id order.
+    let fts = sql.unsafe_raw("${table}_fts")
+    let m = fts_match(plan.words)
+    let found = try sql"SELECT rowid AS key, rowid AS val FROM $fts WHERE $fts MATCH $m AND rowid > $after ORDER BY key LIMIT $max".query_as<KeyRow>()
+    let like = search_plan(r, true, left_out)?
+    match move found {
+        .Ok(keys) => {
+            let next = if keys.len().to_i64() < max { 0 } else { keys[keys.len() - 1].key }
+            let wanted: Vec<i64> = []
+            for k in keys { wanted.push(k.val) }
+            let conds: Vec<sql.Query> = []
+            for c in like.conds { conds.push(c.clone()) }
+            let rows = if left_out { left_in_runs(wanted, conds)? } else { rows_in_runs(wanted, like.joins, conds, false)? }
+            return (rows, next)
+        },
+        .Err(e) => if e != sql.Error.Internal { fail e },
+    }
+    let conds = like.conds.clone()
+    conds.push(sql"f.id > $after")
+    let filter = sql.where_all(conds)
+    let from = sql.unsafe_raw("$table f NOT INDEXED")
+    let content = sql.unsafe_raw(if left_out { "0" } else { "f.content_id" })
+    let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, $content AS content_id FROM $from $filter ORDER BY f.id LIMIT $max".query_as<MatchRow>()?
+    let next = if rows.len().to_i64() < max { 0 } else { rows[rows.len() - 1].id }
+    (words_only(rows, like.words), next)
+}
+
+/// Sorted ids split into runs of near neighbours: each is read as one id range, and the rows
+/// between the ids wanted are dropped. A run spans at most `RUN_SPAN` ids, so no range reads
+/// many rows for few wanted.
+pub fn id_runs(ids: [i64]) -> Vec<(i64, i64)> {
+    let sorted: Vec<i64> = []
+    for i in ids { sorted.push(i) }
+    sorted.sort()
+    let out: Vec<(i64, i64)> = []
+    if sorted.is_empty() { return out }
+    let lo = sorted[0]
+    let hi = sorted[0]
+    for i in 1..sorted.len() {
+        let x = sorted[i]
+        if x == hi { continue }
+        if x - hi > RUN_GAP || x - lo > RUN_SPAN {
+            out.push((lo, hi))
+            lo = x
+        }
+        hi = x
+    }
+    out.push((lo, hi))
+    out
+}
+
+priv const RUN_GAP: i64 = 32
+priv const RUN_SPAN: i64 = 20000
+
+/// The files with these ids (or with `by_content`, these content ids) that meet `conds`.
+priv fn rows_in_runs(ids: [i64], joins: sql.Query, conds: [sql.Query], by_content: bool) -> Vec<MatchRow> needs { sql.Db } fails { sql.Error } {
+    let want: Set<i64> = Set.new()
+    for i in ids { want.insert(i) }
+    let out: Vec<MatchRow> = []
+    for (lo, hi) in id_runs(ids) {
+        let these: Vec<sql.Query> = []
+        for c in conds { these.push(c.clone()) }
+        let from = if by_content {
+            these.push(sql"f.content_id BETWEEN $lo AND $hi")
+            sql.frag("files f INDEXED BY files_content")
+        } else {
+            these.push(sql"f.id BETWEEN $lo AND $hi")
+            sql.frag("files f NOT INDEXED")
+        }
+        let filter = sql.where_all(these)
+        let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.content_id AS content_id FROM $from $joins $filter".query_as<MatchRow>()?
+        for r in move rows {
+            if want.contains(if by_content { r.content_id } else { r.id }) { out.push(move r) }
+        }
+    }
+    out
+}
+
+/// The left-out files with these ids that meet `conds`.
+priv fn left_in_runs(ids: [i64], conds: [sql.Query]) -> Vec<MatchRow> needs { sql.Db } fails { sql.Error } {
+    let want: Set<i64> = Set.new()
+    for i in ids { want.insert(i) }
+    let out: Vec<MatchRow> = []
+    for (lo, hi) in id_runs(ids) {
+        let these: Vec<sql.Query> = []
+        for c in conds { these.push(c.clone()) }
+        these.push(sql"f.id BETWEEN $lo AND $hi")
+        let filter = sql.where_all(these)
+        let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, 0 AS content_id FROM left_out f NOT INDEXED $filter".query_as<MatchRow>()?
+        for r in move rows { if want.contains(r.id) { out.push(move r) } }
+    }
+    out
+}
+
+/// The rows whose paths have every word, for reads that matched words with LIKE.
+priv fn words_only(move rows: Vec<MatchRow>, words: [str]) -> Vec<MatchRow> {
+    if words.is_empty() { return rows }
+    let out: Vec<MatchRow> = []
+    for r in move rows {
+        let all = true
+        for w in words { if !starts_a_word(r.path, w) { all = false } }
+        if all { out.push(move r) }
+    }
+    out
 }
 
 /// The engine cannot join a word that matches about a million paths (and paging through its
@@ -801,7 +972,7 @@ priv fn hits_where(from: sql.Query, joins: sql.Query, conds: [sql.Query], limit:
     let filter = sql.where_all(conds)
     if left_out {
         return sql"""
-SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, 'skip:' || f.kind AS state, '' AS discs
+SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, 'skip:' || f.kind AS state, '' AS discs, '' AS stage
 FROM (SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.kind AS kind FROM $from $joins $filter ORDER BY f.id LIMIT $limit) f
 JOIN drives d ON d.id = f.drive_id ORDER BY d.label, f.path
 """.query_as<Hit>()?
@@ -809,7 +980,7 @@ JOIN drives d ON d.id = f.drive_id ORDER BY d.label, f.path
     let picked = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.content_id AS content_id FROM $from $joins $filter ORDER BY f.id LIMIT $limit"
     sql"""
 SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.state AS state,
-  COALESCE(group_concat(DISTINCT dc.label), '') AS discs
+  COALESCE(group_concat(DISTINCT dc.label), '') AS discs, COALESCE(c.stage_path, '') AS stage
 FROM ($picked) f
 JOIN drives d ON d.id = f.drive_id JOIN contents c ON c.id = f.content_id
 LEFT JOIN pieces p ON p.content_id = c.id

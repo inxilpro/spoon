@@ -127,8 +127,11 @@ pub struct App {
     pub confirm_omit: Option<Unread> = .None
     /// The verified disc the window is asking about marking lost, or empty.
     pub confirm_lost: str = ""
-    /// The drive whose "Skip Deleted Files" card is open (see `skip_unstaged`), or empty.
+    /// The drive whose "Skip Deleted Files" card is open (see `skip_unstaged`), or empty, and
+    /// whether its look waits for another job to end: staging is checked only while nothing
+    /// copies or burns.
     pub unstage: str = ""
+    pub unstage_wait: bool = false
     /// Practice mode changed: the window opens the other catalog.
     pub reopen: bool = false
     // Catalog: search, or browse one drive's folders.
@@ -149,6 +152,20 @@ pub struct App {
     pub drive_label: str = ""
     pub folder: str = ""
     pub listing: Listing = Listing {}
+    /// The copy problems the person acknowledged, per drive (see `load_seen`).
+    pub seen: Map<i64, i64> = Map.new()
+    /// Show a search's hits as a flat list even when it finds more than `TREE_MIN` files.
+    pub hit_list: bool = false
+    /// The filtered tree of the search typed (see `match_tree`): the search it is for, the
+    /// tree once the reader sorted it, how many matches it has sorted so far, and the drive
+    /// (0: the list of drives) and folder open in it.
+    pub tree_for: str = ""
+    pub tree: Option<MatchTree> = .None
+    pub tree_count: i64 = 0
+    pub tree_error: str = ""
+    pub tree_drive: i64 = 0
+    pub tree_folder: str = ""
+    pub tree_listing: Listing = Listing {}
     /// List what skip rules and notes left out (links, empty folders, caches), not only what
     /// could not be read: View > Show Ignored Items.
     pub show_ignored: bool = false
@@ -281,6 +298,20 @@ pub enum Msg {
     /// Back to the folder `n` levels deep (0: the drive's root; -1: the list of drives).
     Crumb(i64),
     Reveal(str),
+    /// Show a file's staged copy in Finder, if it is still there.
+    RevealStaged(str),
+    /// One of the open drive's menu items (see `drive_menu`).
+    DriveMenu(u64),
+    /// Hide the open drive's list of copy problems; they show again if new ones appear.
+    SeeProblems,
+    /// Show a search that finds many files as a flat list, or as the filtered drive tree.
+    HitList,
+    /// The filtered tree: open a drive's matches, a folder in it, go back up (-1: the drives),
+    /// or open the drive's own folder there, unfiltered.
+    TreeDrive(i64),
+    TreeInto(str),
+    TreeCrumb(i64),
+    TreeBrowse,
     /// Print the label for a drive or disc in the catalog.
     PrintLabel(str),
     /// Print the label being typed for the picked drive, before it is copied.
@@ -324,8 +355,8 @@ pub enum AdvEdit {
     ModifiedUntil(str),
     CreatedFrom(str),
     CreatedUntil(str),
-    /// Also search the files left out of drives' copies.
-    Skipped,
+    /// Which files to search: archived ones (empty), also left-out ones (`yes`), or only them.
+    Skipped(str),
     ClearOther,
     Clear,
 }
@@ -364,6 +395,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                 if i < a.copies.len() { a.copies[i].space_note = note }
             }
             if !a.busy() && !a.burn.active { a.confirm_quit = false }
+            if a.unstage_wait { a.look_unstaged(copies) }
             let (ps, pn) = label_status()
             a.print_state = ps
             a.print_note = pn
@@ -383,6 +415,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             // the reader's thread; the window keeps drawing meanwhile.
             if done || burned || ((a.busy() || a.burn.active) && a.polls % 40 == 0) { a.ask_refresh(refresh) }
             if a.take_refresh(refresh) { a.scan_volumes() }
+            if a.tab == TAB_CATALOG { a.poll_tree(refresh) }
             a.sync_web(web)
         },
         .Volumes => a.scan_volumes(),
@@ -445,10 +478,13 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         },
         .UnstageOpen(label) => {
             a.unstage = label.clone()
-            if !a.burn.active { a.start_other(copies, Job.FindDeleted { label }) }
+            a.look_unstaged(copies)
         },
-        .UnstageFind(label) => if a.unstage == label && !a.burn.active { a.start_other(copies, Job.FindDeleted { label }) },
-        .UnstageCancel => a.unstage = "",
+        .UnstageFind(label) => if a.unstage == label { a.look_unstaged(copies) },
+        .UnstageCancel => {
+            a.unstage = ""
+            a.unstage_wait = false
+        },
         .UnstageShow(label) => {
             let folder = std.path.join(home_for(a.practice).staging(), label)
             let _ = try run_tool("/usr/bin/open", [folder])
@@ -636,7 +672,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         },
         .Adv(e) => {
             // Typing in a field waits for a pause; a click searches at once.
-            let typed = match e { .Kind(_) | .Skipped | .ClearOther | .Clear => false, _ => true }
+            let typed = match e { .Kind(_) | .Skipped(_) | .ClearOther | .Clear => false, _ => true }
             match move e {
                 .Words(s) => a.form.words = s,
                 .Kind(k) => {
@@ -652,7 +688,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                 .ModifiedUntil(s) => a.form.modified_until = s,
                 .CreatedFrom(s) => a.form.created_from = s,
                 .CreatedUntil(s) => a.form.created_until = s,
-                .Skipped => a.form.skipped = !a.form.skipped,
+                .Skipped(mode) => a.form.skipped = mode,
                 .ClearOther => a.form.other = "",
                 .Clear => a.form = SearchForm {},
             }
@@ -722,6 +758,73 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.relist()
         },
         .Reveal(path) => { let _ = try run_tool("/usr/bin/open", ["-R", path]) },
+        .RevealStaged(path) => {
+            if std.sys.Fs.exists(path) ?? false {
+                let _ = try run_tool("/usr/bin/open", ["-R", path])
+            } else {
+                a.problem = "The staged copy is not in the staging folder any more: $path"
+            }
+        },
+        .DriveMenu(i) => {
+            a.dropdown = ""
+            let items = drive_menu(a)
+            if i >= items.len() { return }
+            let label = a.drive_label.clone()
+            match items[i] {
+                .Rename => {
+                    a.rename_from = label.clone()
+                    a.rename_to = label
+                    a.rename_note = ""
+                },
+                .SkipDeleted => {
+                    a.unstage = label
+                    a.look_unstaged(copies)
+                },
+                .LeftOut => {
+                    a.query = "drive:$label skipped:only"
+                    a.form = SearchForm { drive: label, skipped: "only" }
+                    a.search()
+                },
+                .Problems => {
+                    let _ = try save_seen(home_for(a.practice), a.drive_id, 0)
+                    a.seen = load_seen(home_for(a.practice))
+                },
+                .Staging => {
+                    let folder = std.path.join(home_for(a.practice).staging(), label)
+                    if std.sys.Fs.exists(folder) ?? false { let _ = try run_tool("/usr/bin/open", [folder]) } else { a.problem = "$label has no staging folder: its files are on verified discs, or were never copied here." }
+                },
+            }
+        },
+        .SeeProblems => {
+            let _ = try save_seen(home_for(a.practice), a.drive_id, a.listing.unread_mark)
+            a.seen = load_seen(home_for(a.practice))
+        },
+        .HitList => a.hit_list = !a.hit_list,
+        .TreeDrive(id) => {
+            a.tree_drive = id
+            a.tree_folder = ""
+            a.relist_tree()
+        },
+        .TreeInto(name) => {
+            a.tree_folder.push("$name/")
+            a.relist_tree()
+        },
+        .TreeCrumb(n) => {
+            if n < 0 { a.tree_drive = 0 } else { a.tree_folder = folder_prefix(a.tree_folder, n.to_u64()) }
+            a.relist_tree()
+        },
+        .TreeBrowse => {
+            // The drive's own folder, unfiltered, where the filtered tree is open.
+            let id = a.tree_drive
+            let folder = a.tree_folder.clone()
+            a.query = ""
+            a.hits = []
+            a.query_error = ""
+            a.disc = ""
+            a.open_drive(id)
+            a.folder = folder
+            a.relist()
+        },
         .PrintLabel(label) => {
             let found: Option<Option<LabelText>> = try label_text_for(label)
             match found {
@@ -929,6 +1032,36 @@ priv fn App.start_burn(mut a: App, burner: std.sync.Shared<std.sync.Mutex<Board>
     std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.job = .Some(w.clone()) })
 }
 
+/// Starts looking in the open card's drive's staging folder, or waits until no job runs.
+priv fn App.look_unstaged(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>]) needs { std.sys.Env } {
+    a.unstage_wait = !a.unstage.is_empty() && (a.busy() || a.burn.active)
+    if a.unstage.is_empty() || a.unstage_wait { return }
+    a.start_other(copies, Job.FindDeleted { label: a.unstage.clone() })
+}
+
+/// Where the open "Skip Deleted Files" card's look stands.
+pub enum UnstageLook {
+    /// Running in this copy slot.
+    Looking(u64),
+    /// Another job runs; why the card waits.
+    Waiting(str),
+    /// The last look stopped, and why.
+    Failed(str),
+    Idle,
+}
+
+pub fn App.unstage_look(a: App) -> UnstageLook {
+    let title = "Looking for files deleted from ${a.unstage}'s staging"
+    for i in 0..a.copies.len() { if a.copies[i].running == title { return .Looking(i) } }
+    let other = if a.burn.active { "the burn" } else { "" }
+    for c in a.copies { if other.is_empty() && !c.running.is_empty() { other = "“${c.running}”" } }
+    if !other.is_empty() {
+        return .Waiting(if a.unstage_wait { "Waiting for $other to finish. Spoon checks staging only while nothing copies or burns, and looks as soon as it ends." } else { "Look again once $other finishes: Spoon checks staging only while nothing copies or burns." })
+    }
+    if a.copies.len() > 0 && a.copies[0].last == title && a.copies[0].failed && !a.copies[0].outcome.is_empty() { return .Failed(a.copies[0].outcome.clone()) }
+    .Idle
+}
+
 /// Whether any copy slot has a job.
 pub fn App.busy(a: App) -> bool { a.copies.any(|c| !c.running.is_empty()) }
 
@@ -1114,6 +1247,7 @@ pub fn App.reload(mut a: App) needs { sql.Db, std.sys.Env, std.sys.Fs } {
             let catalog: u64 = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
             a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - catalog
             a.listing = listing
+            a.seen = load_seen(h)
             a.problem = ""
         },
         .Err(e) => a.problem = "Cannot read the catalog: ${catalog_error_text(e)}.",
@@ -1167,6 +1301,13 @@ pub struct Refresh {
     pub query: str = ""
     /// What the reader found, until the window takes it.
     pub got: Option<Fresh> = .None
+    /// A search whose matches to sort into folders (see `match_tree`), the one the reader
+    /// sorts now and how many it has so far, and the finished tree, until the window takes it.
+    pub tree_want: str = ""
+    pub tree_doing: str = ""
+    pub tree_count: i64 = 0
+    pub tree_got: Option<MatchTree> = .None
+    pub tree_error: str = ""
 }
 
 /// One refresh's reads, with what they were read for.
@@ -1190,6 +1331,7 @@ pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs {
         })
         let (quit, want, id, folder, ignored, query) = ask
         if quit { break }
+        if build_tree(refresh) { continue }
         if want == 0 {
             let _ = try std.tasks.sleep(std.time.millis(50))
             continue
@@ -1217,6 +1359,79 @@ pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs {
             x.read = want
             x.got = .Some(fresh)
         })
+    }
+}
+
+/// Sorts the matches of the search the window asked for into folders, if it asked for one it
+/// does not have. A new search typed meanwhile stops the pass. Returns whether it did work.
+priv fn build_tree(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { sql.Db } {
+    let text = std.sync.Shared.with_mutex<Refresh, str>(refresh, |mut x: Refresh| -> str {
+        if x.tree_want.is_empty() || x.tree_want == x.tree_doing { return "" }
+        x.tree_doing = x.tree_want.clone()
+        x.tree_count = 0
+        x.tree_want.clone()
+    })
+    if text.is_empty() { return false }
+    let r: (Option<MatchTree>, str) = try {
+        let t = match_tree(text, |n: i64| -> bool {
+            std.sync.Shared.with_mutex<Refresh, bool>(refresh, |mut x: Refresh| -> bool {
+                x.tree_count = n
+                x.tree_want == x.tree_doing && !x.quit
+            })
+        })?
+        (Option<MatchTree>.Some(t), "")
+    } catch {
+        BadQuery { reason } => (Option<MatchTree>.None, reason),
+        e => (Option<MatchTree>.None, "Cannot sort the matches into folders: ${catalog_error_text(e)}."),
+    }
+    std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
+        if x.tree_want != text { return }
+        let (t, err) = move r
+        x.tree_got = t
+        x.tree_error = err
+    })
+    true
+}
+
+/// Asks the reader for the filtered tree of the search typed, once it finds more than
+/// `TREE_MIN` files, and takes it, or how far the reader has got, when it is ready.
+priv fn App.poll_tree(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db } {
+    let q = a.query.trim().clone()
+    let wanted = !q.is_empty() && a.query_error.is_empty() && a.hits.len().to_i64() > TREE_MIN
+    let ask = if wanted { q.clone() } else { "" }
+    if ask != a.tree_for {
+        a.tree_for = ask.clone()
+        a.tree = .None
+        a.tree_drive = 0
+        a.tree_folder = ""
+        a.tree_listing = Listing {}
+        a.tree_count = 0
+        a.tree_error = ""
+    }
+    let got = std.sync.Shared.with_mutex<Refresh, (Option<MatchTree>, i64, str)>(refresh, |mut x: Refresh| -> (Option<MatchTree>, i64, str) {
+        x.tree_want = ask.clone()
+        if ask.is_empty() { x.tree_doing = "" }
+        let t = std.mem.replace(mut x.tree_got, .None)
+        (t, x.tree_count, if x.tree_doing == ask { x.tree_error.clone() } else { "" })
+    })
+    let (tree, n, err) = move got
+    a.tree_count = n
+    a.tree_error = err
+    if move tree is .Some(t) {
+        if t.query == a.tree_for {
+            a.tree = .Some(t)
+            a.relist_tree()
+        }
+    }
+}
+
+/// Reads the open folder of the filtered tree.
+priv fn App.relist_tree(mut a: App) needs { sql.Db } {
+    if a.tree_drive == 0 { return }
+    let .Some(t) = a.tree else { return }
+    match try t.listing(a.tree_drive, a.tree_folder) {
+        .Ok(l) => a.tree_listing = l,
+        .Err(e) => a.problem = "Cannot list the matches in ${a.tree_folder}: ${catalog_error_text(e)}.",
     }
 }
 
@@ -1395,6 +1610,35 @@ pub fn volume_mounts(text: str) -> Vec<(str, str)> {
         out.push((line[..at].clone(), rest[..end].clone()))
     }
     out
+}
+
+/// The open drive's menu (the toolbar's More), in order.
+@derive(Copy, Eq, Show)
+pub enum DriveAction { Rename, SkipDeleted, LeftOut, Problems, Staging }
+
+pub fn drive_menu(a: App) -> Vec<DriveAction> {
+    let items: Vec<DriveAction> = [.Rename, .SkipDeleted, .LeftOut]
+    if a.listing.unread_mark > 0 && !a.problems_shown() { items.push(.Problems) }
+    let state = ""
+    for d in a.ov.drives { if d.id == a.drive_id { state = d.state.clone() } }
+    if state != "backed_up" { items.push(.Staging) }
+    items
+}
+
+pub fn drive_menu_label(item: DriveAction) -> str {
+    match item {
+        .Rename => "Rename…",
+        .SkipDeleted => "Skip Files Deleted from Staging…",
+        .LeftOut => "Find Files Left Out of the Copy",
+        .Problems => "Show Copy Problems Again",
+        .Staging => "Show Staging Folder in Finder",
+    }
+}
+
+/// Whether the open drive's list of copy problems shows: it has some the person has not
+/// acknowledged (see `load_seen`).
+pub fn App.problems_shown(a: App) -> bool {
+    a.listing.unread_mark > (a.seen.lookup(a.drive_id) ?? 0)
 }
 
 /// How many items the person left out of the catalog drive labeled `label`.
