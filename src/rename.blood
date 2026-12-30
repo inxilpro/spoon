@@ -27,19 +27,22 @@ pub fn rename_problem(from: str, to: str, taken: [str]) -> str {
 /// staged files are (`staging/<label>`), and the folder its files not yet on a disc get on
 /// one. Its files, skip choices and history keep its id, so nothing else changes. Discs
 /// already made keep `from` in their own inventories; files placed on a disc that is not
-/// burned yet keep their folder there. Runs only while nothing copies, burns or restores.
+/// burned yet keep their folder there. Other drives can keep copying.
 pub fn rename_drive(h: Home, from: str, to: str) -> Renamed needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, Stop } {
     // Names that differ only in case share a drive lock, so refuse them first.
     let early = rename_problem(from, to, [])
     if !early.is_empty() { fail Stop { reason: early } }
-    let burn = rename_lock(h, "burn", "Spoon is burning, checking or restoring a disc. Rename $from once that finishes.")?
+    let burn = rename_lock(h, "burn", "Spoon is working on the disc queue. Rename $from once that finishes.")?
     defer std.sys.Fs.Lock.release(move burn)
-    let copies = rename_lock(h, "ingest", "Spoon is copying a drive. Rename $from once the copy finishes or is paused.")?
-    defer std.sys.Fs.Lock.release(move copies)
     let mine = rename_lock(h, drive_lock(from), "Spoon is working on $from. Rename it once that finishes.")?
     defer std.sys.Fs.Lock.release(move mine)
     let theirs = rename_lock(h, drive_lock(to), "Spoon is working on a drive called $to.")?
     defer std.sys.Fs.Lock.release(move theirs)
+    // A resumed copy of a duplicate can be repairing bytes in this folder.
+    let repair = rename_lock(h, "repair-${from.lower()}", "Another drive is repairing a staged file on $from. Try again after that file finishes.")?
+    defer std.sys.Fs.Lock.release(move repair)
+    let target = take_lock(h, "repair-${to.lower()}")?
+    defer std.sys.Fs.Lock.release(move target)
     finish_renames(h)?
     // The staged paths changed below are found by the folder they are in now.
     let _ = adopt_moved_home(h)?
@@ -47,10 +50,7 @@ pub fn rename_drive(h: Home, from: str, to: str) -> Renamed needs { sql.Db, std.
         fail Stop { reason: "No drive is labelled $from." }
     }
     let old = d.label.clone()
-    let taken: Vec<str> = []
-    for r in sql"SELECT id, label FROM drives".query_as<LabelRow>()? { taken.push(r.label.clone()) }
-    let why = rename_problem(old, to, taken)
-    if !why.is_empty() { fail Stop { reason: why } }
+    check_drive_name(old, to)?
     if waits_for_disc(to)? {
         fail Stop { reason: "Files from a drive called $to before are still waiting for a disc in a folder called $to. Choose another name until they are on discs." }
     }
@@ -65,8 +65,10 @@ pub fn rename_drive(h: Home, from: str, to: str) -> Renamed needs { sql.Db, std.
     let new_root = "$new_dir/"
     let old_folder = "$old/"
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let done = try {
+    try {
         provide { sql.InTx(tx) } {
+            // A copy may just have claimed the base name of a partition, or vice versa.
+            check_drive_name(old, to)?
             let _ = sql"UPDATE drives SET label = $to WHERE id = $id".exec()?
             // Staged copies of this drive's files, which other drives' duplicates share too.
             let _ = sql"""
@@ -101,10 +103,9 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
             // `finish_renames` reads this back if Spoon stops before the folder moves.
             log_event("rename", "$old\t$to")?
         }
-    }
-    if done is .Err(e) {
-        let _ = try sql.Db.rollback(tx)
-        fail e
+    } catch {
+        Stop { reason } => { sql.Db.rollback(tx)?; fail Stop { reason } },
+        e => { let _ = try sql.Db.rollback(tx); fail e },
     }
     sql.Db.commit(tx)?
     if std.sys.Fs.exists(old_dir)? { move_staging(old_dir, new_dir)? }
@@ -130,6 +131,13 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
 
 @derive(sql.Row)
 priv struct FileContent { id: i64, content_id: i64 }
+
+priv fn check_drive_name(old: str, to: str) needs { sql.Db } fails { sql.Error, Stop } {
+    let taken: Vec<str> = []
+    for r in sql"SELECT id, label FROM drives".query_as<LabelRow>()? { taken.push(r.label.clone()) }
+    let why = rename_problem(old, to, taken)
+    if !why.is_empty() { fail Stop { reason: why } }
+}
 
 /// What a rename did, in words.
 pub fn renamed_text(r: Renamed) -> str {
@@ -181,6 +189,8 @@ test "an interrupted rename after reusing a label moves only to the latest desti
 priv fn move_staging(old_dir: str, new_dir: str) needs { std.sys.Fs } fails { Stop } {
     let moved = try std.sys.Fs.rename(old_dir, new_dir)
     if moved is .Err(e) {
+        // A copy starting just after commit may have finished the same move first.
+        if !(std.sys.Fs.exists(old_dir) ?? true) && (std.sys.Fs.exists(new_dir) ?? false) { return }
         fail Stop { reason: "could not move the staging folder $old_dir to $new_dir (${e.kind.message()}). Move it by hand, or fix the staging disk and run the command again." }
     }
 }

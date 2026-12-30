@@ -8,7 +8,7 @@ pub fn main() -> u8 {
         let _ = spoon.Native.start_updater()
         let _ = spoon.Native.install_menus()
         let copies: Vec<std.sync.Shared<std.sync.Mutex<spoon.Board>>> = []
-        for _ in 0..spoon.COPY_SLOTS { copies.push(std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})) }
+        for _ in 0..spoon.WORK_SLOTS { copies.push(std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})) }
         let burner = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
         let web = std.sync.Shared.new_mutex<spoon.Web>(spoon.load_web())
         let ledger = spoon.new_ledger()

@@ -213,7 +213,7 @@ priv fn draw_copy_jobs(a: App, mut v: ui.View<Msg>, k: spoon.kit.Kit) {
 
 priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let k = lk.k
-    let locked = a.busy() || a.burn.active
+    let locked = a.optical_busy()
     if a.tab == TAB_BURN {
         spoon.kit.page_header(mut v, k, "head", "Burn", "") { mut v =>
             spoon.kit.toolbar(mut v, "tools") { mut v =>
@@ -240,7 +240,7 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
             // The drive's less frequent actions sit in a menu, so the toolbar stays one short row.
             v.col("tools-col", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                 spoon.kit.toolbar(mut v, "tools") { mut v =>
-                    spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked, Msg.Restore(a.drive_label.clone(), a.folder.clone()))
+                    spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked || a.drive_busy(a.drive_label), Msg.Restore(a.drive_label.clone(), a.folder.clone()))
                     spoon.kit.toolbar_item(mut v, "print", "Print Label", false, a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
                     spoon.kit.toolbar_item(mut v, "more", if a.dropdown == "drive-menu" { "More ⌃" } else { "More ⌄" }, false, false, Msg.Dropdown("drive-menu"))
                 }
@@ -269,7 +269,7 @@ priv fn draw_notices(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if a.practice {
         spoon.kit.practice_banner(mut v, k, "practice", "Practice Mode", "Separate catalog. Spoon creates and checks images on this Mac. Nothing goes on a real disc.") { mut v =>
             // A job runs against one catalog and burner, so the mode cannot change under it.
-            spoon.kit.button(mut v, "off", "Turn Off Practice Mode", spoon.kit.Button { small: true, disabled: a.busy() || a.burn.active }, Msg.Practice)
+            spoon.kit.button(mut v, "off", "Turn Off Practice Mode", spoon.kit.Button { small: true, disabled: a.practice_locked() }, Msg.Practice)
         }
     }
     if !a.problem.is_empty() { spoon.kit.banner(mut v, k, "problem", .Bad, false, a.problem) { mut _v => } }
@@ -404,13 +404,13 @@ priv fn draw_ready(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let queued = tt.queued_bytes.to_u64()
     let budget = std.num.max(a.ov.disc_budget, 1)
     let full = queued >= budget / 10 * 9
-    let busy = a.busy() && !a.copying()
+    let busy = a.burn_busy()
     if !a.ov.pending.is_empty() {
         v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", k.hero)
         spoon.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), Msg.Burn(false))
         if a.ov.pending_state == "planned" || a.ov.pending_state == "built" {
             v.text("undo-n", "Not burned yet. Putting it back deletes its image and keeps its files in the queue until there is a full disc's worth; nothing is copied again.", lk.muted)
-            spoon.kit.button(mut v, "undo", "Put ${a.ov.pending} Back in the Queue", secondary(a.busy()), Msg.Requeue(a.ov.pending.clone()))
+            spoon.kit.button(mut v, "undo", "Put ${a.ov.pending} Back in the Queue", secondary(a.maintenance_busy() || a.burn.active), Msg.Requeue(a.ov.pending.clone()))
         }
         return
     }
@@ -466,7 +466,7 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks) {
 priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if a.ov.discs.is_empty() { return }
     let k = lk.k
-    let locked = a.busy() || a.burn.active
+    let locked = a.optical_busy() || a.maintenance_busy()
     let cols = [spoon.kit.Col { title: "Disc", w: .Fixed { pt: 170.0 } }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 90.0 }, end: true }, spoon.kit.Col { title: "Verified" }, spoon.kit.Col { title: "", w: .Fixed { pt: 300.0 }, end: true }]
     spoon.kit.section(mut v, k, "discs", "Disc History") { mut v =>
         spoon.kit.table(mut v, k, "table", cols) { mut v =>
@@ -487,7 +487,7 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     }
                     if d.state == "verified" {
                         v.row("actions", ui.Box { w: cols[3].w, gap: 8.0, align: .Center, justify: .End }) { mut v =>
-                            spoon.kit.button(mut v, "verify", "Verify", small(locked), Msg.CheckDisc(d.label.clone()))
+                            spoon.kit.button(mut v, "verify", "Verify", small(a.optical_busy()), Msg.CheckDisc(d.label.clone()))
                             print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
                             if a.confirm_lost != d.label { spoon.kit.button(mut v, "lost", "Lost or Damaged…", small(locked), Msg.AskLost(d.label.clone())) }
                         }
@@ -512,13 +512,12 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
 // ---- Archive ------------------------------------------------------------------------------
 
 priv fn draw_archive(a: App, mut v: ui.View<Msg>, lk: Looks) {
-    let busy = a.busy()
     for i in 0..a.copies.len() {
         let c = a.copies[i]
         if (c.running.is_empty() && c.outcome.is_empty()) || disc_job(c) { continue }
         v.col("slot$i", ui.Box { gap: 14.0 }) { mut v => draw_copy(a, c, i, mut v, lk) }
     }
-    draw_unread(a, mut v, lk, busy)
+    draw_unread(a, mut v, lk)
     draw_drives(a, mut v, lk, a.free_slot() is .None)
 }
 
@@ -804,8 +803,9 @@ priv fn draw_log(a: CopyView, mut v: ui.View<Msg>, lk: Looks, n: u64) {
     }
 }
 
-priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks, busy: bool) {
+priv fn draw_unread(a: App, mut v: ui.View<Msg>, lk: Looks) {
     for u in a.ov.waiting {
+        let busy = a.maintenance_busy() || a.drive_busy(u.label)
         v.col("unread-${u.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
             let confirming = a.confirm_omit is .Some(pending) && pending == u
             if confirming {
@@ -968,8 +968,9 @@ priv fn draw_partitions(a: App, parts: [Partition], vols: [Volume], fixed: str, 
             v.text("t", "Rename ${p.label} to ${p.rename} first", lk.big)
             v.text("b", "${p.label} is another partition on this disk (${p.name}, $now). A name without a number is a drive of its own, so the other partitions cannot be ${p.label}.2 and so on beside it. As ${p.rename}, it shares the drive name ${p.label} with them.", lk.body)
             v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                spoon.kit.button(mut v, "rename", "Rename to ${p.rename}", primary(a.busy() || a.burn.active), Msg.RenameTo(p.label.clone(), p.rename.clone()))
-                let note = if copying { "Spoon renames it once its copy finishes, or after you pause it." } else if a.busy() || a.burn.active { "Spoon renames it once nothing is copying or burning." } else { "Its files, staged copies and skip choices move with it. Discs already made keep the old name in their own inventory." }
+                let blocked = copying || a.staging_busy(p.label) || a.drive_busy(p.rename)
+                spoon.kit.button(mut v, "rename", "Rename to ${p.rename}", primary(blocked), Msg.RenameTo(p.label.clone(), p.rename.clone()))
+                let note = if copying { "Finish or pause this copy before renaming it." } else if blocked { "Wait for the job using this drive or the disc queue to finish." } else { "Its files, staged copies and skip choices move with it. Discs already made keep the old name in their own inventory." }
                 v.text("n", note, lk.muted)
             }
         }
@@ -984,7 +985,7 @@ priv fn draw_partitions(a: App, parts: [Partition], vols: [Volume], fixed: str, 
 }
 
 priv fn restore_button(a: App, mut v: ui.View<Msg>, title: str, drive: str, path: str) {
-    let style = small(a.busy() || a.burn.active)
+    let style = small(a.optical_busy() || a.drive_busy(drive))
     spoon.kit.button(mut v, "restore", title, style, Msg.Restore(drive.clone(), path.clone()))
 }
 
@@ -1325,7 +1326,7 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
         v.text("h", "Skip Files Deleted from Staging", lk.heading)
         v.text("b", "Delete what you do not want archived from ${a.unstage}'s staging folder, then look again here. Spoon lists the files that are gone, and skipping them records them as if you had left them out before the copy: they are not burned, a search for skipped files finds them, and archiving ${a.unstage} again keeps them out. Files with bytes on a disc stay as they are.", lk.muted)
         let look = a.unstage_look()
-        let looking = a.busy() || a.burn.active
+        let looking = a.staging_busy(a.unstage)
         let found: Option<UnstagedReport> = if looking || a.copies.is_empty() { .None } else { a.copies[0].unstaged.clone() }
         let n: u64 = 0
         if look is .Looking(i) {
@@ -1521,7 +1522,7 @@ priv fn draw_settings(a: App, mut v: ui.View<Msg>, lk: Looks) {
 /// Practice mode and the storage budget. Neither changes while a job runs against them.
 priv fn draw_general(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let k = lk.k
-    let locked = a.busy() || a.burn.active
+    let locked = a.practice_locked()
     spoon.kit.form(mut v, k, "practice") { mut v =>
         spoon.kit.form_row(mut v, k, "row", false, "Practice Mode", "") { mut v =>
             spoon.kit.switch(mut v, "switch", "Practice mode", a.practice, locked, Msg.Practice)
@@ -1533,7 +1534,7 @@ priv fn draw_general(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
     spoon.kit.form(mut v, k, "budget") { mut v =>
         spoon.kit.form_row(mut v, k, "row", false, "1 TB Storage Budget", "") { mut v =>
-            spoon.kit.switch(mut v, "switch", "1 TB storage budget", a.limited, locked, Msg.LimitStorage)
+            spoon.kit.switch(mut v, "switch", "1 TB storage budget", a.limited, a.copying(), Msg.LimitStorage)
         }
     }
     spoon.kit.note(mut v, k, "budget-note", "Spoon reserves 250 GB for disc images and the catalog. Copying waits for space and resumes after verification.")

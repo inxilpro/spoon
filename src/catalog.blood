@@ -290,13 +290,16 @@ priv struct FilePage { id: i64, path: str, size: i64, mtime_ns: i64, content_id:
 priv struct IdRow { id: i64 }
 
 /// How one file's bytes relate to what the catalog already holds.
-@derive(Eq, Show, Copy)
+@derive(Eq, Show)
 pub enum Recorded {
     /// New content: keep the staged copy, it will be burned.
     New,
-    /// The same bytes are already archived or queued: the staged copy can go.
-    Duplicate,
+    /// The same bytes were recorded before. Check queued bytes before discarding a fresh copy.
+    Duplicate { id: i64, queued_path: str },
 }
+
+@derive(sql.Row)
+priv struct ExistingContent { id: i64, state: str, stage_path: str }
 
 /// What the catalog keeps about a file besides its bytes and modification time.
 @derive(Eq, Show)
@@ -313,8 +316,8 @@ pub fn plain_file() -> FileInfo { FileInfo { mode: 0, birth_ns: 0, xattrs: [] } 
 /// Records one file of a drive. `disc_path` is where its bytes go on a disc if they are new.
 pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: FileInfo, d: Digest, stage_path: str, disc_path: str) -> Recorded needs { sql.Db } fails { sql.Error } {
     let sha = d.sha256.clone()
-    let found = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
-    let result = if found is .Some(_) { Recorded.Duplicate } else { Recorded.New }
+    let found = sql"SELECT id, state, COALESCE(stage_path, '') AS stage_path FROM contents WHERE sha256 = $sha".query_opt<ExistingContent>()?
+    let result = Recorded.New
     let content_id = match found {
         .Some(r) => {
             let cid = r.id
@@ -322,9 +325,10 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
             // a good copy from this drive: it is queued again, and the drives that held the
             // lost copy wait for it instead of counting it as settled.
             // A hard link brings no staged copy of its own, so it cannot rescue them.
-            if !stage_path.is_empty() && sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? == "lost" {
+            if !stage_path.is_empty() && r.state == "lost" {
                 rescue_lost(cid, stage_path, disc_path)?
-                result = Recorded.New
+            } else {
+                result = Recorded.Duplicate { id: cid, queued_path: if r.state == "queued" { r.stage_path.clone() } else { "" } }
             }
             cid
         },
@@ -387,17 +391,17 @@ ORDER BY id LIMIT $PAGE_ROWS
 """.query_as<StageRow>()?
         if page.is_empty() { break }
         after = page[page.len() - 1].id
-        let found: Vec<(i64, str)> = []
+        let found: Vec<(i64, str, str)> = []
         for r in page {
-            if moved_to(r.stage_path, "/staging/", staging) is .Some(there) { found.push((r.id, there)) }
+            if moved_to(r.stage_path, "/staging/", staging) is .Some(there) { found.push((r.id, r.stage_path.clone(), there)) }
         }
         if found.is_empty() { continue }
         let tx = sql.Db.begin(sql.TxMode.Immediate)?
         let done = try {
             provide { sql.InTx(tx) } {
                 for f in found {
-                    let (id, there) = f
-                    let _ = sql"UPDATE contents SET stage_path = $there WHERE id = $id".exec()?
+                    let (id, old, there) = f
+                    let _ = sql"UPDATE contents SET stage_path = $there WHERE id = $id AND stage_path = $old".exec()?
                 }
             }
         }
@@ -1291,7 +1295,7 @@ test "a duplicate file points at the first copy's content" {
         let photo = hash_bytes(b"same photo bytes")
         assert record_file(a.id, "Photos/x.jpg", 16, 5, plain_file(), photo, "/s/HDD-001/Photos/x.jpg", "HDD-001/Photos/x.jpg")? == Recorded.New
         let b_id = b.id
-        assert record_file(b_id, "Backup/x copy.jpg", 16, 9, plain_file(), photo, "/s/HDD-002/Backup/x copy.jpg", "HDD-002/Backup/x copy.jpg")? == Recorded.Duplicate
+        assert record_file(b_id, "Backup/x copy.jpg", 16, 9, plain_file(), photo, "/s/HDD-002/Backup/x copy.jpg", "HDD-002/Backup/x copy.jpg")? is .Duplicate { .. }
         assert record_file(b_id, "notes.txt", 5, 9, plain_file(), hash_bytes(b"notes"), "/s/HDD-002/notes.txt", "HDD-002/notes.txt")? == Recorded.New
         let t = totals()?
         assert t.files == 3

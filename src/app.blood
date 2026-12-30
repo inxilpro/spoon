@@ -46,6 +46,9 @@ pub struct BurnView {
 
 /// How many drives Spoon copies at once. Each has its own worker and board.
 pub const COPY_SLOTS: u64 = 4
+/// Slot zero edits the queue, 1 through 4 copy, and the last reads optical media.
+pub const DISC_SLOT: u64 = COPY_SLOTS + 1
+pub const WORK_SLOTS: u64 = DISC_SLOT + 1
 
 /// One copy worker's job as the window shows it: its progress, prompts, pick step and result.
 pub struct CopyView {
@@ -55,6 +58,11 @@ pub struct CopyView {
     pub last: str = ""
     /// The drive it copies, for the drive list.
     pub source: str = ""
+    /// Claims live from enqueue until completion, including while waiting for a prompt.
+    pub drive: str = ""
+    pub target: str = ""
+    pub optical: bool = false
+    pub queue: bool = false
     pub line: str = ""
     pub log: Vec<str> = []
     /// The job's current step (the progress label, else its last log line), since when, so the
@@ -115,8 +123,7 @@ pub struct App {
     pub rename_note: str = ""
     /// Choose what to skip between the scan and the copy (the pick step).
     pub choose: bool = true
-    /// One view per copy worker (see `COPY_SLOTS`), copied from its board a few times a second.
-    /// Slot 0 also runs the jobs that are not copies.
+    /// One view per worker (see `WORK_SLOTS`), copied from its board a few times a second.
     pub copies: Vec<CopyView> = []
     /// The time of the last poll, so the window can say how long a step has taken.
     pub now_ns: u64 = 0
@@ -128,8 +135,7 @@ pub struct App {
     /// The verified disc the window is asking about marking lost, or empty.
     pub confirm_lost: str = ""
     /// The drive whose "Skip Deleted Files" card is open (see `skip_unstaged`), or empty, and
-    /// whether its look waits for another job to end: staging is checked only while nothing
-    /// copies or burns.
+    /// whether its look waits for another job using that drive or the disc queue.
     pub unstage: str = ""
     pub unstage_wait: bool = false
     /// Practice mode changed: the window opens the other catalog.
@@ -432,9 +438,12 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         .CloseSettings => a.settings = false,
         .SettingsTab(t) => a.settings_tab = t,
         .Practice => {
-            if a.busy() || a.burn.active { return }
+            if a.practice_locked() { return }
             a.confirm_omit = .None
             a.confirm_lost = ""
+            a.unstage = ""
+            a.unstage_wait = false
+            a.rename_from = ""
             a.burn = BurnView { done: a.burn.done }
             std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.outcome = ""; b.failed = false })
             a.practice = !a.practice
@@ -504,7 +513,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             if a.copies.len() > 0 && a.copies[0].unstaged is .Some(r) && r.label == label {
                 for u in r.skipped { paths.push(u.path.clone()) }
             }
-            if !confirmed || paths.is_empty() || a.burn.active { return }
+            if !confirmed || paths.is_empty() || a.staging_busy(label) { return }
             a.unstage = ""
             a.start_other(copies, Job.SkipDeleted { label, paths })
         },
@@ -591,10 +600,10 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                     a.label_note = "Spoon is already copying this drive."
                     return
                 }
-                if !c.running.is_empty() && c.running.contains(" $label ") {
-                    a.label_note = "$label is being copied from another drive."
-                    return
-                }
+            }
+            if a.drive_busy(label) {
+                a.label_note = "Spoon is already working on $label."
+                return
             }
             let .Some(slot) = a.free_slot() else {
                 a.label_note = "Spoon copies up to $COPY_SLOTS drives at once. Start this one when a copy finishes."
@@ -606,18 +615,11 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         .Burn(finish) => a.start_burn(burner, finish),
         .BurnAnswer(ans) => answer(burner, ans),
         .PauseBurn => std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.pause = true }),
-        .LimitStorage => {
-            if a.busy() || a.burn.active { return }
-            let path = home_for(a.practice).limit_file()
-            let result = try {
-                if a.limited { std.sys.Fs.remove(path)? } else { std.sys.write_text(path, "")? }
-            }
-            if result is .Err(e) { a.problem = "Cannot change the storage limit: ${e.kind.message()}" } else { a.limited = !a.limited }
-        },
+        .LimitStorage => a.toggle_limit(home_for(a.practice)),
         .Doctor => a.start_other(copies, Job.Doctor),
         .CheckDisc(label) => a.start_other(copies, Job.CheckDisc { label }),
         .Restore(drive, path) => {
-            if a.busy() { return }
+            if a.optical_busy() || a.drive_busy(drive) { return }
             let buf = std.bytes.Bytes.zeroed(4096)
             let n = Native.restore_folder(mut buf.slice_mut(0, 4096))
             if n <= 0 { return }
@@ -626,7 +628,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.start_other(copies, Job.Restore { drive, path, dest })
         },
         .AskOmit(u) => {
-            if !a.busy() && a.ov.waiting.contains(u) { a.confirm_omit = .Some(move u) }
+            if !a.maintenance_busy() && !a.drive_busy(u.label) && a.ov.waiting.contains(u) { a.confirm_omit = .Some(move u) }
         },
         .CancelOmit => a.confirm_omit = .None,
         .Accept(u) => {
@@ -635,7 +637,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             if confirmed && a.ov.waiting.contains(u) { a.start_other(copies, Job.Accept { label: u.label.clone() }) }
         },
         .Requeue(label) => a.start_other(copies, Job.Requeue { label }),
-        .AskLost(label) => if !a.busy() && !a.burn.active { a.confirm_lost = label },
+        .AskLost(label) => if !a.maintenance_busy() && !a.optical_busy() { a.confirm_lost = label },
         .CancelLost => a.confirm_lost = "",
         .LoseDisc(label) => {
             // Only the disc named in the question on screen.
@@ -1067,16 +1069,16 @@ priv fn answer(board: std.sync.Shared<std.sync.Mutex<Board>>, a: Answer) {
 }
 
 priv fn App.start_burn(mut a: App, burner: std.sync.Shared<std.sync.Mutex<Board>>, finish: bool) needs { std.sys.Env } {
-    if a.burn.active { return }
+    if a.burn_busy() { return }
     let w = Work { job: Job.Burn { finish }, home: home_for(a.practice), practice: a.practice }
     a.burn = BurnView { active: true, done: a.burn.done }
     a.burn_ns = a.now_ns
     std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.job = .Some(w.clone()) })
 }
 
-/// Starts looking in the open card's drive's staging folder, or waits until no job runs.
+/// Start as soon as the drive and the queue are available.
 priv fn App.look_unstaged(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>]) needs { std.sys.Env } {
-    a.unstage_wait = !a.unstage.is_empty() && (a.busy() || a.burn.active)
+    a.unstage_wait = !a.unstage.is_empty() && a.staging_busy(a.unstage)
     if a.unstage.is_empty() || a.unstage_wait { return }
     a.start_other(copies, Job.FindDeleted { label: a.unstage.clone() })
 }
@@ -1093,12 +1095,11 @@ pub enum UnstageLook {
 }
 
 pub fn App.unstage_look(a: App) -> UnstageLook {
-    let title = "Looking for files deleted from ${a.unstage}'s staging"
+    let title = Work { job: .FindDeleted { label: a.unstage.clone() }, home: Home { root: "" }, practice: a.practice }.title()
     for i in 0..a.copies.len() { if a.copies[i].running == title { return .Looking(i) } }
-    let other = if a.burn.active { "the burn" } else { "" }
-    for c in a.copies { if other.is_empty() && !c.running.is_empty() { other = "“${c.running}”" } }
-    if !other.is_empty() {
-        return .Waiting(if a.unstage_wait { "Waiting for $other to finish. Spoon checks staging only while nothing copies or burns, and looks as soon as it ends." } else { "Look again once $other finishes: Spoon checks staging only while nothing copies or burns." })
+    if a.staging_busy(a.unstage) {
+        let other = if a.burn.active { "the burn" } else if a.maintenance_busy() { a.copies[0].running.clone() } else { "work on ${a.unstage}" }
+        return .Waiting(if a.unstage_wait { "Spoon will check staging when $other finishes." } else { "Look again when $other finishes." })
     }
     if a.copies.len() > 0 && a.copies[0].last == title && a.copies[0].failed && !a.copies[0].outcome.is_empty() { return .Failed(a.copies[0].outcome.clone()) }
     .Idle
@@ -1106,6 +1107,12 @@ pub fn App.unstage_look(a: App) -> UnstageLook {
 
 /// Whether any copy slot has a job.
 pub fn App.busy(a: App) -> bool { a.copies.any(|c| !c.running.is_empty()) }
+
+/// Switching catalogs destroys pending lookups. Printing can finish independently once
+/// the printer has the text, but switching before that would strand the request.
+pub fn App.practice_locked(a: App) -> bool {
+    a.busy() || a.burn.active || (a.print_state == LABEL_WORKING && !a.print_native)
+}
 
 /// Whether a slot is copying a drive on companion `host`.
 pub fn App.copying_from(a: App, host: str) -> bool {
@@ -1117,15 +1124,36 @@ priv fn ask_companion(board: std.sync.Shared<std.sync.Mutex<Board>>, move k: Com
     std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.companion_ask = .Some(k.clone()) })
 }
 
-/// Whether any slot is copying a drive (not running another job).
-pub fn App.copying(a: App) -> bool { a.copies.any(|c| c.running.starts_with("Copying")) }
+pub fn App.maintenance_busy(a: App) -> bool { !a.copies.is_empty() && !a.copies[0].running.is_empty() }
+
+/// Only copies join the shared storage ledger. Its limit cannot change mid-copy.
+pub fn App.copying(a: App) -> bool { a.copies.any(|c| !c.running.is_empty() && !c.source.is_empty()) }
+
+pub fn App.toggle_limit(mut a: App, h: Home) needs { std.sys.Fs } {
+    if a.copying() { return }
+    let path = h.limit_file()
+    let result = try {
+        if a.limited { std.sys.Fs.remove(path)? } else { std.sys.write_text(path, "")? }
+    }
+    if result is .Err(e) { a.problem = "Cannot change the storage limit: ${e.kind.message()}" } else { a.limited = !a.limited }
+}
+
+pub fn App.optical_busy(a: App) -> bool { a.burn.active || a.copies.any(|c| !c.running.is_empty() && c.optical) }
+
+pub fn App.burn_busy(a: App) -> bool { a.optical_busy() || a.copies.any(|c| !c.running.is_empty() && c.queue) }
+
+pub fn App.drive_busy(a: App, label: str) -> bool {
+    let name = label.lower()
+    !name.is_empty() && a.copies.any(|c| !c.running.is_empty() && (c.drive.lower() == name || c.target.lower() == name))
+}
+
+pub fn App.staging_busy(a: App, label: str) -> bool { a.burn.active || a.maintenance_busy() || a.drive_busy(label) }
 
 /// A slot with no job, if one is free, preferring one whose last result was dismissed, so
-/// another drive's result stays in sight. Another job than a copy runs only on its own.
+/// another drive's result stays in sight.
 pub fn App.free_slot(a: App) -> Option<u64> {
-    if a.copies.len() > 0 && !a.copies[0].running.is_empty() && !a.copies[0].running.starts_with("Copying") { return .None }
     let free: Option<u64> = .None
-    for i in 0..a.copies.len() {
+    for i in 1..std.num.min(a.copies.len(), DISC_SLOT) {
         if !a.copies[i].running.is_empty() { continue }
         if a.copies[i].outcome.is_empty() { return .Some(i) }
         if free is .None { free = .Some(i) }
@@ -1136,17 +1164,17 @@ pub fn App.free_slot(a: App) -> Option<u64> {
 /// Why the drive labelled `from` cannot be renamed `to` now, or empty. The rename itself
 /// checks again, against the catalog as it is then.
 priv fn App.rename_check(a: App, from: str, to: str) -> str {
-    if a.busy() || a.burn.active { return "Spoon renames a drive while nothing is copying or burning. Try again when it finishes." }
-    let taken: Vec<str> = []
-    for d in a.ov.drives { taken.push(d.label.clone()) }
+    if a.drive_busy(from) { return "Spoon is working on $from. Rename it once that finishes." }
+    if a.drive_busy(to) { return "Spoon is working on $to. Choose another label." }
+    if a.burn.active || a.maintenance_busy() { return "Wait for the current disc or catalog job to finish before renaming $from." }
+    let (_, taken) = a.naming()
     rename_problem(from, to, taken)
 }
 
-/// Jobs that are not copies (checks, restores, accepting, requeueing) run in slot 0 while
-/// no copy runs, as they did before Spoon copied several drives at once.
+/// Recheck claims at dispatch, even for confirmations opened before another job started.
 priv fn App.start_other(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>], move job: Job) needs { std.sys.Env } {
-    if a.busy() { return }
-    a.start(copies, 0, move job)
+    let disc = job is .Doctor || job is .CheckDisc { .. } || job is .Restore { .. }
+    a.start(copies, if disc { DISC_SLOT } else { 0 }, move job)
 }
 
 priv fn App.start(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>], slot: u64, move job: Job) needs { std.sys.Env } {
@@ -1155,7 +1183,19 @@ priv fn App.start(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>], 
     a.confirm_lost = ""
     let w = Work { job, home: home_for(a.practice), practice: a.practice, companion: companion_settings() }
     let c = CopyView { running: w.title(), keep_log: w.job is .Doctor, jobs_seen: a.copies[slot].jobs_seen, pick_rev: a.copies[slot].pick_rev }
-    if w.job is .Ingest { source, .. } { c.source = source.clone() }
+    c.last = c.running.clone()
+    c.optical = slot == DISC_SLOT || w.job is .LoseDisc { .. }
+    c.queue = slot == 0 && !(w.job is .Accept { .. })
+    match w.job {
+        .Ingest { source, label, .. } => { c.source = source.clone(); c.drive = label.clone() },
+        .Rename { from, to } => { c.drive = from.clone(); c.target = to.clone() },
+        .Restore { drive, .. } => c.drive = drive.clone(),
+        .FindDeleted { label } => c.drive = label.clone(),
+        .SkipDeleted { label, .. } => c.drive = label.clone(),
+        .Accept { label } => c.drive = label.clone(),
+        _ => {},
+    }
+    if (c.optical && a.optical_busy()) || (c.queue && a.burn.active) || a.drive_busy(c.drive) || a.drive_busy(c.target) { return }
     a.copies[slot] = c
     std.sync.Shared.with_mutex<Board, ()>(copies[slot], |mut b: Board| { b.job = .Some(w.clone()) })
 }
@@ -1175,26 +1215,25 @@ priv fn App.poll(mut a: App, copies: [std.sync.Shared<std.sync.Mutex<Board>>]) -
 
 priv fn CopyView.poll(mut c: CopyView, board: std.sync.Shared<std.sync.Mutex<Board>>, now: u64) -> bool {
     let seen = c.jobs_seen
-    let snap = std.sync.Shared.with_mutex<Board, (str, str, str, Vec<str>, str, str, bool, u64)>(board, |mut b: Board| -> (str, str, str, Vec<str>, str, str, bool, u64) {
-        let w = match b.job { .Some(w) => Option<Work>.Some(w.clone()), .None => b.running.clone() }
-        let (title, source) = match w {
-            .Some(x) => (x.title(), match x.job { .Ingest { source, .. } => source.clone(), _ => "" }),
-            .None => ("", ""),
-        }
-        (title, source, b.line.clone(), b.log.clone(), b.prompt.clone(), b.outcome.clone(), b.failed, b.jobs_done)
+    let snap = std.sync.Shared.with_mutex<Board, (bool, str, Vec<str>, str, str, bool, u64)>(board, |mut b: Board| -> (bool, str, Vec<str>, str, str, bool, u64) {
+        // App.start already has the title and source. Never clone the list of paths in
+        // a pending Skip Deleted job, or show the last job's log before this one starts.
+        if b.job is .Some(_) { return (true, "", [], "", "", false, b.jobs_done) }
+        (b.running is .Some(_), b.line.clone(), b.log.clone(), b.prompt.clone(), b.outcome.clone(), b.failed, b.jobs_done)
     })
-    let (title, source, line, log, prompt, outcome, failed, done) = snap
+    let (active, line, log, prompt, outcome, failed, done) = snap
     if line != c.line || c.line_ns == 0 { c.line_ns = now }
-    if !title.is_empty() { c.last = title.clone() }
-    c.running = title
-    c.source = source
+    if !active { c.running = ""; c.source = "" }
     c.line = line
     c.log = log
     c.prompt = prompt
     c.outcome = outcome
     c.failed = failed
     c.jobs_seen = done
-    c.unstaged = std.sync.Shared.with_mutex<Board, Option<UnstagedReport>>(board, |mut b: Board| -> Option<UnstagedReport> { b.unstaged.clone() })
+    // A large deletion report only crosses to the window once, not four times a second.
+    if done != seen {
+        c.unstaged = std.sync.Shared.with_mutex<Board, Option<UnstagedReport>>(board, |mut b: Board| -> Option<UnstagedReport> { std.mem.take(mut b.unstaged) })
+    }
     // A new tree to choose from opens at the drive's root. The rows change only on the
     // person's clicks, so polls do not read them again.
     let rev = c.pick_rev
@@ -1375,6 +1414,26 @@ pub struct Fresh {
     pub query: str = ""
 }
 
+/// Printing a label need not wait for a multi-million-file search or overview count.
+priv fn label_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db, std.tasks.Tasks } {
+    loop {
+        let (quit, label) = std.sync.Shared.with_mutex<Refresh, (bool, str)>(refresh, |mut x: Refresh| -> (bool, str) {
+            (x.quit, std.mem.replace(mut x.label, ""))
+        })
+        if quit { break }
+        if label.is_empty() {
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            continue
+        }
+        let found = LabelLookup { label: label.clone(), text: .None, problem: "" }
+        match try label_text_for(label) {
+            .Ok(t) => found.text = t,
+            .Err(e) => found.problem = catalog_error_text(e),
+        }
+        std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.label_got = .Some(found) })
+    }
+}
+
 /// Reads the catalog for the window whenever it asks, until it closes. Only reads.
 pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db, std.tasks.Tasks } {
     loop {
@@ -1384,20 +1443,6 @@ pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs {
         let (quit, want, id, folder, ignored, query) = ask
         if quit { break }
         if build_tree(refresh) { continue }
-        let label = std.sync.Shared.with_mutex<Refresh, str>(refresh, |mut x: Refresh| -> str {
-            let l = x.label.clone()
-            x.label = ""
-            l
-        })
-        if !label.is_empty() {
-            let found = LabelLookup { label: label.clone(), text: .None, problem: "" }
-            match try label_text_for(label) {
-                .Ok(t) => found.text = t,
-                .Err(e) => found.problem = catalog_error_text(e),
-            }
-            std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.label_got = .Some(found) })
-            continue
-        }
         if want == 0 {
             let _ = try std.tasks.sleep(std.time.millis(50))
             continue
@@ -1525,6 +1570,15 @@ priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Ref
     let .Some(f) = move got else { return false }
     if move f.ov is .Some(ov) {
         a.ov = ov
+        // An open drive keeps its id across a rename. Its actions must use its new label.
+        for d in a.ov.drives {
+            if d.id == a.drive_id && d.label != a.drive_label {
+                a.drive_label = d.label.clone()
+                a.rename_from = ""
+                a.unstage = ""
+                a.unstage_wait = false
+            }
+        }
         let h = home_for(a.practice)
         let catalog: u64 = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
         a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - catalog
@@ -1547,9 +1601,8 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
     let problem = ""
     let r1 = try {
         std.sys.Fs.make_dir_all(h.root)?
-        // Reads go to read-only connections, so a click's read does not wait behind the
-        // reader's refresh on the one writer connection.
-        provide { sql.sqlite.Open(h.catalog(), readers: 2) } {
+        // One reader each for clicks, catalog refreshes and label lookups.
+        provide { sql.sqlite.Open(h.catalog(), readers: 3) } {
             prepare_catalog()?
             let here = h.clone()
             std.sync.Shared.with_mutex<Board, ()>(copies[0], |mut b: Board| { b.fill_home = .Some(here) })
@@ -1557,9 +1610,11 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
             let more = false
             scope {
                 let t = fork { catalog_reader(refresh) }
+                let labels = fork { label_reader(refresh) }
                 more = turns(mut app, mut r, copies, burner, web, refresh)
                 std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
                 t.join_ok()
+                labels.join_ok()
             }
             std.sync.Shared.release_mutex(move refresh)
             more
@@ -1578,9 +1633,11 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
             let more = false
             scope {
                 let t = fork { catalog_reader(refresh) }
+                let labels = fork { label_reader(refresh) }
                 more = turns(mut app, mut r, copies, burner, web, refresh)
                 std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
                 t.join_ok()
+                labels.join_ok()
             }
             std.sync.Shared.release_mutex(move refresh)
             more
@@ -1726,17 +1783,16 @@ priv fn App.label_for(a: App, path: str) -> str {
 }
 
 /// The volumes and the labels in use, for naming a drive: the catalog's, and those of copies
-/// that just started and may not be in the overview yet (their titles read "Copying LABEL
-/// from …"), which the volumes they copy also get.
+/// that just started and may not be in the overview yet, plus pending rename targets.
 pub fn App.naming(a: App) -> (Vec<Volume>, Vec<str>) {
     let taken: Vec<str> = []
     for d in a.ov.drives { taken.push(d.label.clone()) }
     let vols = a.volumes.clone()
     for c in a.copies {
-        if !c.running.starts_with("Copying ") { continue }
-        let rest: str = c.running["Copying ".len()..].clone()
-        let end = rest.find(" ") ?? rest.len()
-        let l: str = rest[..end].clone()
+        if c.running.is_empty() { continue }
+        if !c.target.is_empty() { taken.push(c.target.clone()) }
+        if c.source.is_empty() { continue }
+        let l = c.drive.clone()
         if !valid_label(l) { continue }
         if !taken.contains(l) { taken.push(l.clone()) }
         for i in 0..vols.len() { if vols[i].path == c.source && vols[i].label.is_empty() { vols[i].label = l.clone() } }
@@ -1888,10 +1944,37 @@ test "partitions on one disk are named after one drive" {
     assert disk_labels(vols, named, "mini:/run/spoon/a", "").is_empty()
 }
 
+test "four queued copies leave room for an independent rename and disc check, in either order" {
+    provide { std.sys.Host } {
+        let boards: Vec<std.sync.Shared<std.sync.Mutex<Board>>> = []
+        for _ in 0..WORK_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
+        let burner = std.sync.Shared.new_mutex<Board>(Board {})
+        let a = App {}
+        let _ = a.poll(boards)
+        a.start_other(boards, Job.Doctor)
+        assert a.optical_busy() && !a.copying()
+        for i in 1..DISC_SLOT {
+            assert a.free_slot() == .Some(i)
+            a.start(boards, i, Job.Ingest { source: "/drive$i", label: "Copy$i", choose: true })
+        }
+        assert a.free_slot() is .None && a.copying()
+        assert !a.rename_check("copy1", "New").is_empty()
+        assert !a.rename_check("Old", "COPY4").is_empty()
+        assert a.rename_check("Old", "New").is_empty()
+        a.start_other(boards, Job.Rename { from: "Old", to: "New" })
+        let _ = a.poll(boards)
+        assert a.drive_busy("OLD") && a.drive_busy("new")
+        a.start_burn(burner, false)
+        assert !a.burn.active
+        for board in move boards { std.sync.Shared.release_mutex(move board) }
+        std.sync.Shared.release_mutex(move burner)
+    }
+}
+
 test "a partition being copied keeps its number before the catalog lists it" {
     let a = App {}
     a.volumes = [test_volume("/Volumes/A", "A", "/dev/disk4s1", "disk4"), test_volume("/Volumes/B", "B", "/dev/disk4s2", "disk4")]
-    a.copies = [CopyView { running: "Copying HDD-005.1 from /Volumes/A", source: "/Volumes/A" }]
+    a.copies = [CopyView { running: "Copying HDD-005.1 from /Volumes/A", source: "/Volumes/A", drive: "HDD-005.1" }]
     let (vols, taken) = a.naming()
     assert taken == ["HDD-005.1"]
     let p = disk_labels(vols, taken, "/Volumes/B", "")

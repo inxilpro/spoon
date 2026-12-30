@@ -31,13 +31,11 @@ priv struct UnstagedRow { id: i64, path: str, size: i64, mtime_ns: i64, content_
 /// bytes' place in the queue go, a search for skipped files finds it, and archiving the drive
 /// again keeps it out. Nothing with bytes on a disc, planned or burned, changes: verified
 /// files have no staged copy left, and files on a disc not yet burned or partly on discs are
-/// reported instead. Runs only while nothing copies or burns. With `only` (the paths the
+/// reported instead. Other drives can keep copying. With `only` (the paths the
 /// person saw listed), files deleted since are listed but not skipped.
 pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> UnstagedReport needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
-    let burn = rename_lock(h, "burn", "Spoon is burning, checking or restoring a disc. Check $label's staging once that finishes.")?
+    let burn = rename_lock(h, "burn", "Spoon is working on the disc queue. Check $label's staging once that finishes.")?
     defer std.sys.Fs.Lock.release(move burn)
-    let copies = rename_lock(h, "ingest", "Spoon is copying a drive. Check $label's staging once the copy finishes or is paused.")?
-    defer std.sys.Fs.Lock.release(move copies)
     let mine = rename_lock(h, drive_lock(label), "Spoon is working on $label. Check its staging once that finishes.")?
     defer std.sys.Fs.Lock.release(move mine)
     finish_renames(h)?
@@ -136,12 +134,17 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
     skipping.files_total = accepted.len()
     let taken: u64 = 0
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let done = try {
+    try {
         provide { sql.InTx(tx) } {
             for r in gone {
                 if !accepted.contains(r.path) { continue }
                 let fid = r.id
                 let cid = r.content_id
+                // Another drive may have deduplicated against this row during the scan.
+                // Roll back the whole choice, including folder marks, if it is now shared.
+                if sql"SELECT count(*) FROM files WHERE content_id = $cid".scalar<i64>()? != 1 || (std.sys.Fs.exists(r.stage_path) ?? true) {
+                    fail Stop { reason: "${r.path} changed or is now shared with another file. Nothing was skipped. Check staging again." }
+                }
                 let p = r.path.clone()
                 let n = r.size
                 let _ = sql"DELETE FROM xattrs WHERE file_id = $fid".exec()?
@@ -164,11 +167,17 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
                 record_skip(did, m.path, .Picked, m.reason, m.files.to_u64(), m.bytes.to_u64())?
             }
         }
-    }
-    if done is .Err(e) {
-        let _ = try sql.Db.rollback(tx)
-        skipping.finish("stopped; nothing was skipped")
-        fail e
+    } catch {
+        Stop { reason } => {
+            sql.Db.rollback(tx)?
+            skipping.finish("stopped; nothing was skipped")
+            fail Stop { reason }
+        },
+        e => {
+            let _ = try sql.Db.rollback(tx)
+            skipping.finish("stopped; nothing was skipped")
+            fail e
+        },
     }
     sql.Db.commit(tx)?
     skipping.finish("${fmt_count(taken)} files skipped")
@@ -254,6 +263,27 @@ pub fn unstaged_text(r: UnstagedReport, accepted: bool) -> str {
     "$head ${count(r.kept.len().to_i64(), "other file")} missing from staging cannot be skipped; the first: ${r.kept[0].path} (${r.kept[0].why})."
 }
 
+test "a duplicate arriving after a deletion preview keeps its bytes and both catalog entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        for dir in ["/a", "/b"] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/p", "one copy")?
+        }
+        let _ = ingest(h, "/a", "A")?
+        std.sys.Fs.remove("/home/staging/A/p")?
+        assert skip_unstaged(h, "A", false, [])?.skipped.len() == 1
+        let _ = ingest(h, "/b", "B")?
+        assert skip_unstaged(h, "A", true, ["p"])?.skipped.is_empty()
+        assert totals()?.files == 2 && totals()?.queued == 1
+        for label in ["A", "B"] {
+            let files = known_files(find_drive(label)?.get()?.id)?
+            assert std.sys.Fs.read_text(files.lookup("p").get()?.stage_path)? == "one copy"
+        }
+    }
+}
+
 test "files deleted from staging become files the person skipped, and the rest stay queued" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
         migrate()?
@@ -274,8 +304,8 @@ test "files deleted from staging become files the person skipped, and the rest s
         // One staged copy holds the bytes of both a.jpg and its backup, so they are still needed.
         let _ = try std.sys.Fs.remove("$stage/Photos/a.jpg")
         let _ = try std.sys.Fs.remove("$stage/Backup/a copy.jpg")
-        // Never while a copy or burn holds its lock.
-        for role in ["burn", "ingest"] {
+        // Never while this drive's copy or a burn holds its lock.
+        for role in ["burn", drive_lock("hdd-001")] {
             let held = take_lock(h, role)?
             let refused: Option<UnstagedReport> = try skip_unstaged(h, "HDD-001", true, [])
             std.sys.Fs.Lock.release(move held)

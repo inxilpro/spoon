@@ -126,7 +126,7 @@ pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: st
     loop {
         if std.sync.Shared.with_mutex<Board, bool>(boards[0], |mut b: Board| -> bool { b.quit }) { break }
         let .Some(h) = pending_home(boards, burner) else {
-            fill_types_idle(boards[0])
+            fill_types_idle(boards, burner)
             let _ = try std.tasks.sleep(std.time.millis(150))
             continue
         }
@@ -134,18 +134,38 @@ pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: st
             std.sys.Fs.make_dir_all(h.images())?
             provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
+                let closing = std.sync.Shared.new_mutex<bool>(false)
                 scope {
-                    let t0 = fork { slot_loop(boards, burner, boards[0], ledger, h) }
-                    let t1 = fork { slot_loop(boards, burner, boards[1], ledger, h) }
-                    let t2 = fork { slot_loop(boards, burner, boards[2], ledger, h) }
-                    let t3 = fork { slot_loop(boards, burner, boards[3], ledger, h) }
-                    let tb = fork { slot_loop(boards, burner, burner, ledger, h) }
+                    let t0 = fork { slot_loop(closing, boards[0], ledger, h) }
+                    let t1 = fork { slot_loop(closing, boards[1], ledger, h) }
+                    let t2 = fork { slot_loop(closing, boards[2], ledger, h) }
+                    let t3 = fork { slot_loop(closing, boards[3], ledger, h) }
+                    let t4 = fork { slot_loop(closing, boards[4], ledger, h) }
+                    let td = fork { slot_loop(closing, boards[DISC_SLOT], ledger, h) }
+                    let tb = fork { slot_loop(closing, burner, ledger, h) }
+                    // Close all slots together. Otherwise one slot can retire just before
+                    // another starts a long job, stranding work on the retired slot.
+                    let idle_ns = std.sys.Clock.now()
+                    loop {
+                        let now = std.sys.Clock.now()
+                        let stop = std.sync.Shared.with_mutex<bool, bool>(closing, |mut end: bool| -> bool {
+                            let (busy, other) = group_state(boards, burner, h)
+                            if busy { idle_ns = now }
+                            end = (!busy && (other || now - idle_ns >= GROUP_LINGER_NS)) || std.sync.Shared.with_mutex<Board, bool>(boards[0], |mut b: Board| -> bool { b.quit })
+                            end
+                        })
+                        if stop { break }
+                        let _ = try std.tasks.sleep(std.time.millis(150))
+                    }
                     t0.join_ok()
                     t1.join_ok()
                     t2.join_ok()
                     t3.join_ok()
+                    t4.join_ok()
+                    td.join_ok()
                     tb.join_ok()
                 }
+                std.sync.Shared.release_mutex(move closing)
             }
             ""
         } catch {
@@ -190,23 +210,19 @@ const GROUP_LINGER_NS: u64 = 2_000_000_000
 
 /// Runs `board`'s jobs for home `h` on the group's catalog connection, until no board has a
 /// job running for a moment, or a job waits for another home, or the window closes.
-priv fn slot_loop(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home) needs { FileMeta, Keychain, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    let idle_ns = std.sys.Clock.now()
+priv fn slot_loop(closing: std.sync.Shared<std.sync.Mutex<bool>>, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home) needs { FileMeta, Keychain, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     loop {
-        if std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.quit }) { break }
-        let mine = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
-            match b.job { .Some(w) => w.home == h, .None => false }
+        let (stop, job) = std.sync.Shared.with_mutex<bool, (bool, Option<Work>)>(closing, |mut end: bool| -> (bool, Option<Work>) {
+            if end { return (true, .None) }
+            if waiting_home(board) is .Some(home) && home == h { return (false, take_job(board)) }
+            (false, .None)
         })
-        if mine {
-            let .Some(w) = take_job(board) else { continue }
+        if stop { break }
+        if job is .Some(w) {
             let (outcome, failed) = run_job(w.clone(), board, ledger)
             end_job(board, w, outcome, failed)
-            idle_ns = std.sys.Clock.now()
             continue
         }
-        let (busy, other) = group_state(boards, burner, h)
-        if busy { idle_ns = std.sys.Clock.now() }
-        if !busy && (other || std.sys.Clock.now() - idle_ns >= GROUP_LINGER_NS) { break }
         let _ = try std.tasks.sleep(std.time.millis(150))
     }
 }
@@ -224,7 +240,7 @@ priv fn group_state(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: st
 
 priv fn board_state(board: std.sync.Shared<std.sync.Mutex<Board>>, h: Home) -> (bool, bool) {
     std.sync.Shared.with_mutex<Board, (bool, bool)>(board, |mut b: Board| -> (bool, bool) {
-        (b.running is .Some(_), match b.job { .Some(w) => w.home != h, .None => false })
+        (b.running is .Some(_) || (b.job is .Some(p) && p.home == h), match b.job { .Some(w) => w.home != h, .None => false })
     })
 }
 
@@ -237,6 +253,7 @@ priv fn take_job(board: std.sync.Shared<std.sync.Mutex<Board>>) -> Option<Work> 
             b.log.clear()
             b.line = ""
             b.prompt = ""
+            b.unstaged = .None
             b.outcome = ""
             b.failed = false
             b.pause = false
@@ -263,7 +280,8 @@ priv fn end_job(board: std.sync.Shared<std.sync.Mutex<Board>>, w: Work, outcome:
 /// Fills in the types of the open catalog's older files a chunk at a time, until it is done or
 /// a job, quitting or another catalog interrupts it; the next idle moment picks it up again.
 /// A failure (such as another program writing the catalog) leaves it for the next start.
-priv fn fill_types_idle(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn fill_types_idle(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Clock } {
+    let board = boards[0]
     let home = std.sync.Shared.with_mutex<Board, Option<Home>>(board, |mut b: Board| -> Option<Home> { b.fill_home.clone() })
     let .Some(h) = home else { return }
     let r = try {
@@ -279,7 +297,7 @@ priv fn fill_types_idle(board: std.sync.Shared<std.sync.Mutex<Board>>) needs { s
                             let moved = match b.fill_home { .Some(x) => x != h, .None => true }
                             b.job is .Some(_) || b.quit || moved
                         })
-                        if stop { break }
+                        if stop || pending_home(boards, burner) is .Some(_) { break }
                         if fill.step()? {
                             done = true
                             break
@@ -307,7 +325,6 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
         std.sys.Fs.make_dir_all(h.images())?
         provide { WindowStdio(board, log_path.clone()), Operator.Window(board) } {
             say_err("${now_text()}  ${w.title()}")
-            prepare_catalog()?
             let summary = match w.job {
                 .Ingest { source, label, .. } => {
                     let (rep, unmounted) = if companion_host(source) is .Some(_) { ingest_from_companion(ledger, h, w.companion, source, label)? } else { provide { Source.Local } { (ingest_shared(ledger, h, source, label)?, "") } }
@@ -322,11 +339,11 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
                 .Burn { finish } => burn_discs(h, finish, w.practice)?,
                 .CheckDisc { label } => check_existing(h, label)?,
                 .Restore { drive, path, dest } => {
-                    let lock = take_lock(h, "burn")?
-                    defer std.sys.Fs.Lock.release(move lock)
-                    restore_files(drive, path, dest)?
+                    restore_files(h, drive, path, dest)?
                 },
                 .Doctor => {
+                    let optical = take_lock(h, "optical")?
+                    defer std.sys.Fs.Lock.release(move optical)
                     doctor_report(h.root)?
                     "Check finished."
                 },
@@ -347,6 +364,8 @@ priv fn run_job(w: Work, board: std.sync.Shared<std.sync.Mutex<Board>>, ledger: 
                     "$label is undone and its image deleted. Its ${fmt_bytes(bytes)} of files are back in the queue and wait for a full disc."
                 },
                 .LoseDisc { label } => {
+                    let optical = take_lock(h, "optical")?
+                    defer std.sys.Fs.Lock.release(move optical)
                     let lock = take_lock(h, "burn")?
                     defer std.sys.Fs.Lock.release(move lock)
                     lost_text(lose_disc(label, LOST_BY_HAND)?)
@@ -644,7 +663,7 @@ test "the burner's jobs run beside a copy, in the copies' group" {
         std.sys.Fs.make_dir_all("$drive/Photos")?
         for i in 0..40 { std.sys.write_text("$drive/Photos/p$i.jpg", "photo $i")? }
         let boards: Vec<std.sync.Shared<std.sync.Mutex<Board>>> = []
-        for _ in 0..COPY_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
+        for _ in 0..WORK_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
         let burner = std.sync.Shared.new_mutex<Board>(Board {})
         let ledger = new_ledger()
         std.sync.Shared.with_mutex<Board, ()>(boards[1], |mut b: Board| {
@@ -714,7 +733,7 @@ test "marking a disc lost from the window says which drive to connect again" {
             let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path, verified) VALUES(1, 1, 0, 1, 0, 5, 'HDD-001/p.jpg', 1)".exec()?
         }
         let boards: Vec<std.sync.Shared<std.sync.Mutex<Board>>> = []
-        for _ in 0..COPY_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
+        for _ in 0..WORK_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
         let burner = std.sync.Shared.new_mutex<Board>(Board {})
         let ledger = new_ledger()
         std.sync.Shared.with_mutex<Board, ()>(boards[0], |mut b: Board| {
@@ -764,7 +783,7 @@ test "a drive that brings only files already on verified discs is backed up when
             let _ = sql"UPDATE drives SET state = 'backed_up'".exec()?
         }
         let boards: Vec<std.sync.Shared<std.sync.Mutex<Board>>> = []
-        for _ in 0..COPY_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
+        for _ in 0..WORK_SLOTS { boards.push(std.sync.Shared.new_mutex<Board>(Board {})) }
         let burner = std.sync.Shared.new_mutex<Board>(Board {})
         let ledger = new_ledger()
         std.sync.Shared.with_mutex<Board, ()>(boards[0], |mut b: Board| {

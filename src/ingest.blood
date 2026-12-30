@@ -402,7 +402,7 @@ priv struct Pending {
 
 /// Writes a batch of files in one transaction. Returns staged copies that turned out to be
 /// duplicates, which the caller deletes after the commit.
-priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let id = sql.Db.begin(sql.TxMode.Immediate)?
     let dups: Vec<str> = []
     let wrote = try {
@@ -410,7 +410,16 @@ priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> n
             for p in pending {
                 let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.info, p.digest, p.stage, disc_safe("$label/${p.store}"))?
                 // A hard link has no staged copy of its own.
-                if r == Recorded.Duplicate && !p.stage.is_empty() { dups.push(p.stage.clone()) }
+                if r is .Duplicate { id: cid, queued_path } && !p.stage.is_empty() {
+                    // Skip Deleted may be scanning the old folder. Never discard the only
+                    // remaining copy just because the missing file is still in the catalog.
+                    if !queued_path.is_empty() && !(std.sys.Fs.exists(queued_path) ?? true) {
+                        let stage = p.stage.clone()
+                        let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid".exec()?
+                    } else {
+                        dups.push(p.stage.clone())
+                    }
+                }
             }
         }
     }
@@ -747,17 +756,25 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     // Staging folders are named after labels, and a Mac's disk ignores case.
     let clash = sql"SELECT COALESCE((SELECT label FROM drives WHERE lower(label) = lower($label) AND label <> $label LIMIT 1), '')".scalar<str>()?
     if !clash.is_empty() { fail Stop { reason: "label '$label' differs from $clash only in case, and they would share a staging folder; pick another label" } }
-    if find_drive(label)?.is_none() {
-        let taken: Vec<str> = []
-        for r in sql"SELECT id, label FROM drives".query_as<LabelRow>()? { taken.push(r.label.clone()) }
-        let why = label_clash(label, taken)
-        if !why.is_empty() { fail Stop { reason: why } }
+    let vol = Source.volume(source)
+    let drive = if find_drive(label)? is .Some(existing) { existing.clone() } else {
         if waits_for_disc(label)? {
             fail Stop { reason: "files from a drive called $label before it was renamed are still waiting for a disc in a folder called $label; pick another label until they are on discs" }
         }
+        // Check partition conflicts and claim the name in the same write as one another.
+        let tx = sql.Db.begin(sql.TxMode.Immediate)?
+        let began = try {
+            provide { sql.InTx(tx) } {
+                check_drive_name("", label)?
+                begin_drive(label, source, vol, rules_text)?
+            }
+        } catch {
+            Stop { reason } => { sql.Db.rollback(tx)?; fail Stop { reason } },
+            e => { let _ = try sql.Db.rollback(tx); fail e },
+        }
+        sql.Db.commit(tx)?
+        began
     }
-    let vol = Source.volume(source)
-    let drive = begin_drive(label, source, vol, rules_text)?
     let earlier = pick_marks(drive.id)?
     let left_before = false
     for m in earlier { if m.kind == SkipKind.Picked.text() { left_before = true } }
@@ -896,10 +913,16 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
         if prior is .Some(k) {
             let before = meter
             let damaged = damaged_before.contains(e.rel)
-            meter = if damaged { retry_damaged(label, h, did, e, k, meter)? } else { recheck_staged(label, e, k, meter)? }
+            // A duplicate's owner may have been renamed since known_files, even while we
+            // waited for room. Pin the current folder before recreating any missing file.
+            let current = k.clone()
+            let guard = pin_repair(h, mut current)?
+            defer { if move guard is .Some(g) { std.sys.Fs.Lock.release(move g) } }
+            if !needs_recopy(current, damaged) { meter.done += e.size; continue }
+            meter = if damaged { retry_damaged(label, h, did, e, current, meter)? } else { recheck_staged(label, e, current, meter)? }
             // A file with holes whose only copy was lost, and which still reads with the same
             // holes, comes back as it was archived.
-            if damaged && k.state == "lost" { meter = rescue_from_drive(label, e, k, before)? }
+            if damaged && k.state == "lost" { meter = rescue_from_drive(label, e, current, before)? }
             continue
         }
         let store = e.store.clone()
@@ -992,8 +1015,16 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     // Only record_file, when it rescues the bytes, clears a loss reported by lose_piece.
     // A damaged file's note stays with the archived copy; only a clean copy clears it.
     let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND id <= $previous AND kind <> 'damaged' AND reason NOT LIKE 'not archived:%'".exec()?
-    report.failed = problem_count(did)?.to_u64()
-    finish_pass(drive.id, report.failed)?
+    // A disc loss either counts against this pass or reopens the staged drive afterwards.
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let finished = try {
+        provide { sql.InTx(tx) } {
+            report.failed = problem_count(did)?.to_u64()
+            finish_pass(did, report.failed)?
+        }
+    }
+    if finished is .Err(e) { let _ = try sql.Db.rollback(tx); fail e }
+    sql.Db.commit(tx)?
     let fin = Progress { label: "copy $label", total: meter.total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
     fin.finish("${report.copied} files, ${fmt_bytes(report.bytes)} copied; ${report.duplicates} duplicates; ${report.already} already copied; ${report.failed} copy problems")
     if report.failed > 0 {
@@ -1072,6 +1103,30 @@ priv fn restage_lost(h: Home, prior: Option<Known>) -> Option<Known> needs { sql
     let cid = k.content_id
     let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid AND state = 'lost' AND COALESCE(stage_path, '') = ''".exec()?
     .Some(Known { path: k.path.clone(), size: k.size, mtime_ns: k.mtime_ns, content_id: cid, sha256: k.sha256.clone(), stage_path: stage, state: k.state.clone() })
+}
+
+/// Read the owner again after locking: a rename or duplicate can commit between
+/// the lookup and the lock. Only missing or damaged files need this check.
+priv fn pin_repair(h: Home, mut k: Known) -> Option<std.sys.Fs.Lock> needs { sql.Db, Operator, std.sys.Fs, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, Stop } {
+    let cid = k.content_id
+    let root = "${h.staging()}/"
+    loop {
+        let stage = sql"SELECT COALESCE(stage_path, '') FROM contents WHERE id = $cid".scalar<str>()?
+        k.stage_path = stage.clone()
+        if !stage.starts_with(root) { return .None }
+        let relative: str = stage[root.len()..].clone()
+        let owner = relative.split("/")[0].lower()
+        if !valid_label(owner) { return .None }
+        let got = std.sys.Fs.try_lock_path(std.path.join(h.root, "repair-$owner"))?
+        if move got is .Some(g) {
+            let same = try sql"SELECT count(*) FROM contents WHERE id = $cid AND stage_path = $stage".scalar<i64>()
+            if same is .Ok(1) { return .Some(move g) }
+            std.sys.Fs.Lock.release(move g)
+            let _ = same?
+        }
+        Operator.check_pause()?
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
 }
 
 /// Don't wait for space for files already archived or still intact in staging.

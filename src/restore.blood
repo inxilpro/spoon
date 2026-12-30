@@ -193,7 +193,12 @@ priv fn restore_bytes(input: std.os.Fd, output: std.os.Fd, copying: bool, offset
 
 /// Restore under a fresh private directory. A stopped run leaves its partial
 /// tree for inspection; another run always creates a different one.
-pub fn restore_files(drive: str, path: str, dest: str) -> str needs { sql.Db, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+pub fn restore_files(h: Home, drive: str, path: str, dest: str) -> str needs { sql.Db, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+    if !valid_label(drive) { fail Stop { reason: "No drive is labelled $drive." } }
+    let optical = take_lock(h, "optical")?
+    defer std.sys.Fs.Lock.release(move optical)
+    let mine = take_lock(h, drive_lock(drive))?
+    defer std.sys.Fs.Lock.release(move mine)
     let .Some(d) = find_drive(drive)? else { fail Stop { reason: "No drive is labelled $drive." } }
     let did = d.id
     let folder: i64 = if path.is_empty() || path.ends_with("/") { 1 } else { 0 }
@@ -322,7 +327,8 @@ test "restore checks each occurrence, recut offsets, original times and omission
         std.sys.Fs.write("/Volumes/DISC-0001/b", b"def")?
         std.sys.Fs.write("/Volumes/DISC-0002/a", b"abc")?
         std.sys.Fs.make_dir_all("/out")?
-        let result = restore_files("HDD-001", "A/", "/out")?
+        let h = Home { root: "/home" }
+        let result = restore_files(h, "HDD-001", "A/", "/out")?
         assert result.contains("1 not fully verified") && result.contains("damaged")
         let root = "/out/Spoon Restore"
         assert std.sys.Fs.read_text("$root/A/x")? == "abcdef"
@@ -333,7 +339,7 @@ test "restore checks each occurrence, recut offsets, original times and omission
         assert !std.sys.Fs.exists("$root/A/not yet")?
         // Correct part hashes alone are not enough: the assembled file must match.
         let _ = sql"UPDATE contents SET sha256 = 'wrong' WHERE id = 1".exec()?
-        let error = try { restore_files("HDD-001", "A/x", "/out")? } catch {
+        let error = try { restore_files(h, "HDD-001", "A/x", "/out")? } catch {
             Stop { reason } => reason,
             e => fail e,
         }

@@ -146,7 +146,8 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
     match cmd {
         .Doctor => {
             let h = home_from_env()
-            std.sys.Fs.make_dir_all(h.root)?
+            let optical = take_lock(h, "optical")?
+            defer std.sys.Fs.Lock.release(move optical)
             doctor_report(h.root)?
         },
         .CheckDisc { label } => {
@@ -161,9 +162,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
             let h = home_from_env()
             provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS), Operator.Live } {
                 prepare_catalog()?
-                let lock = take_lock(h, "burn")?
-                defer std.sys.Fs.Lock.release(move lock)
-                say(restore_files(drive, if path == "." { "" } else { path.clone() }, to)?)?
+                say(restore_files(h, drive, if path == "." { "" } else { path.clone() }, to)?)?
             }
         },
         .Ingest { source, label } => {
@@ -256,6 +255,8 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         },
         .Lost { label } => {
             let h = home_from_env()
+            let optical = take_lock(h, "optical")?
+            defer std.sys.Fs.Lock.release(move optical)
             let lock = take_lock(h, "burn")?
             defer std.sys.Fs.Lock.release(move lock)
             provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {

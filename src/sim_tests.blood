@@ -703,6 +703,118 @@ test "two drives copied at once share a duplicate, which is stored, burned and v
     }
 }
 
+/// Wait for a real pick or disc prompt, not a sleep that might outlast the job.
+priv fn at_prompt(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..200 {
+        if std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool { b.picking || !b.prompt.is_empty() }) { return true }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "a copy with a cached duplicate survives rename, skip, requeue, restore and loss on other drives" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])), Keychain.File("/keys") } {
+        migrate()?
+        let h = sim_home()
+        for dir in ["/disc", "/a", "/b", "/out", "/Volumes"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/disc/note", "archived")?
+        let _ = ingest(h, "/disc", "D")?
+        let _ = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        std.sys.write_text("/a/shared", "shared bytes")?
+        std.sys.write_text("/a/drop", "unwanted")?
+        std.sys.write_text("/b/other", "shared bytes")?
+        std.sys.write_text("/b/disc-copy", "archived")?
+        let _ = ingest(h, "/a", "A")?
+        assert ingest(h, "/b", "B")?.duplicates == 2
+        let b = find_drive("B")?.get()?.id
+        reopen_drive(b)?
+        std.sys.write_text("/b/new", "new bytes")?
+        assert plan_discs(small_disc(10), 0, true)? == 1
+        let unread = begin_drive("E", "/e", no_volume_id(), "")?.id
+        record_skip(unread, "broken", .Failed, "unreadable", 1, 12)?
+        finish_pass(unread, 1)?
+        let copy = std.sync.Shared.new_mutex<Board>(Board { offer_picks: true })
+        let reader = std.sync.Shared.new_mutex<Board>(Board {})
+        let edit = std.sync.Shared.new_mutex<Board>(Board {})
+        let ledger = new_ledger()
+        let app = App { copies: [CopyView { running: "Verify", optical: true }] }
+        scope {
+            let check = fork { run_job(Work { job: .CheckDisc { label: "DISC-0001" }, home: h.clone(), practice: false }, reader, ledger) }
+            assert at_prompt(reader)
+            assert app.practice_locked()
+            app.toggle_limit(h)
+            assert app.limited && (std.sys.Fs.exists(h.limit_file()) ?? false)
+            app.toggle_limit(h)
+            answer(reader, .Stop)
+            assert check.join_ok().1
+        }
+        let copied = scope {
+            let task = fork { run_job(Work { job: .Ingest { label: "B", source: "/b", choose: true }, home: h.clone(), practice: false }, copy, ledger) }
+            assert at_prompt(copy)
+            app.copies = [CopyView { running: "Copy", source: "/b", drive: "B" }]
+            app.toggle_limit(h)
+            assert !app.limited && !(std.sys.Fs.exists(h.limit_file()) ?? true)
+            assert !rename_refusal(h, "B", "Other").is_empty()
+            provide { SmallVolume } {
+                assert !run_job(Work { job: .Doctor, home: h.clone(), practice: false }, reader, ledger).1
+            }
+            let verify = fork { run_job(Work { job: .CheckDisc { label: "DISC-0001" }, home: h.clone(), practice: false }, reader, ledger) }
+            assert at_prompt(reader)
+            assert run_job(Work { job: .Doctor, home: h.clone(), practice: false }, edit, ledger).0.contains("optical")
+            let labels = std.sync.Shared.new_mutex<Refresh>(Refresh { label: "A", want: 1 })
+            scope {
+                let printer = fork { label_reader(labels) }
+                for _ in 0..200 {
+                    if std.sync.Shared.with_mutex<Refresh, bool>(labels, |mut x: Refresh| -> bool { x.label_got is .Some(_) }) { break }
+                    let _ = try std.tasks.sleep(std.time.millis(10))
+                }
+                std.sync.Shared.with_mutex<Refresh, ()>(labels, |mut x: Refresh| { x.quit = true })
+                printer.join_ok()
+            }
+            assert std.sync.Shared.with_mutex<Refresh, bool>(labels, |mut x: Refresh| -> bool { x.read == 0 && x.label_got is .Some(g) && g.text is .Some(t) && t.title == "A" })
+            std.sync.Shared.release_mutex(move labels)
+            assert !run_job(Work { job: .Requeue { label: "DISC-0002" }, home: h.clone(), practice: false }, edit, ledger).1
+            assert (try std.sys.Fs.remove("/home/staging/A/drop")).is_ok()
+            assert !run_job(Work { job: .FindDeleted { label: "A" }, home: h.clone(), practice: false }, edit, ledger).1
+            assert std.sync.Shared.with_mutex<Board, bool>(edit, |mut x: Board| -> bool { x.unstaged is .Some(r) && r.skipped_bytes == 8 })
+            assert !run_job(Work { job: .SkipDeleted { label: "A", paths: ["drop"] }, home: h.clone(), practice: false }, edit, ledger).1
+            assert rename_refusal(h, "A", "Photos").is_empty()
+            assert (std.sys.Fs.read_text("/home/staging/Photos/shared") ?? "") == "shared bytes"
+            answer(reader, .Stop)
+            assert verify.join_ok().1
+            let restore = fork { run_job(Work { job: .Restore { drive: "D", path: "", dest: "/out" }, home: h.clone(), practice: false }, reader, ledger) }
+            assert at_prompt(reader)
+            assert !rename_refusal(h, "D", "Other").is_empty()
+            assert rename_refusal(h, "Photos", "Album").is_empty()
+            assert !run_job(Work { job: .Accept { label: "E" }, home: h.clone(), practice: false }, edit, ledger).1
+            assert (try std.sys.Fs.rename("/sim-drive/DISC-0001", "/Volumes/DISC-0001")).is_ok()
+            answer(reader, .Continue)
+            assert !restore.join_ok().1
+            assert (std.sys.Fs.read_text("/out/Spoon Restore/note") ?? "") == "archived"
+            assert !run_job(Work { job: .LoseDisc { label: "DISC-0001" }, home: h.clone(), practice: false }, edit, ledger).1
+            // B must repair the shared bytes where they live now, not where its scan saw them.
+            assert (try std.sys.Fs.remove("/home/staging/Album/shared")).is_ok()
+            answer(copy, .Continue)
+            task.join_ok()
+        }
+        std.sync.Shared.release_mutex(move copy)
+        std.sync.Shared.release_mutex(move reader)
+        std.sync.Shared.release_mutex(move edit)
+        release_ledger(move ledger)
+        assert !copied.1
+        assert find_drive("D")?.get()?.state == "ingesting"
+        assert find_drive("E")?.get()?.state != "ingesting"
+        assert find_drive("B")?.get()?.files == 3
+        assert find_drive("B")?.get()?.state == "ingesting" && problem_count(b)? == 1
+        assert !std.sys.Fs.exists("/home/staging/A")?
+        assert known_files(b)?.lookup("other").get()?.stage_path == "/home/staging/Album/shared"
+        assert std.sys.Fs.read_text("/home/staging/Album/shared")? == "shared bytes"
+        assert std.sys.Fs.read_text("/home/staging/B/new")? == "new bytes"
+        assert totals()?.queued == 2
+        assert pick_marks(find_drive("Album")?.get()?.id)?.len() == 1
+    }
+}
+
 /// Why renaming a drive was refused, or empty when it went through.
 priv fn rename_refusal(h: Home, from: str, to: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     try {
@@ -761,15 +873,16 @@ test "a drive renamed after its disc was burned keeps its files there, and the d
         let _ = ingest(h, "/src", "HDD-001")?
         let _ = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
         let _ = ingest(h, "/src2", "HDD-002")?
-        // Nothing renames while a copy or a burn holds its lock, and names stay unique.
-        let busy = take_lock(h, "ingest")?
-        let copying = rename_refusal(h, "HDD-001", "Photos-2009")
-        std.sys.Fs.Lock.release(move busy)
-        assert copying.contains("copying a drive")
+        for label in ["hdd-001", "photos-2009"] {
+            let busy = take_lock(h, drive_lock(label))?
+            let copying = rename_refusal(h, "HDD-001", "Photos-2009")
+            std.sys.Fs.Lock.release(move busy)
+            assert copying.contains("working on")
+        }
         let burning = take_lock(h, "burn")?
         let burns = rename_refusal(h, "HDD-001", "Photos-2009")
         std.sys.Fs.Lock.release(move burning)
-        assert burns.contains("burning")
+        assert burns.contains("disc queue")
         assert rename_refusal(h, "HDD-001", "hdd-002").contains("already used")
         assert rename_refusal(h, "HDD-001", "hdd-001").contains("only in case")
         assert rename_refusal(h, "HDD-001", "HDD-002.1").contains("already a drive's label")

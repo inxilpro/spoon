@@ -43,7 +43,7 @@ Layout (all `namespace spoon` except `src/gui/`):
   and records them as picks, so they are not burned; files with bytes on any disc stay as they are.
 - `rename.blood`: renaming a drive: its catalog row, staged copies (`staging/<label>`) and the
   folder of its files not yet placed on a disc. Discs already made keep the old name. A rename
-  takes the burn, ingest and drive locks; `finish_renames` moves a staging folder a stopped
+  locks the disc queue and both names against copies and shared-file repairs; `finish_renames` moves a staging folder a stopped
   rename left behind before a copy or burn uses staging.
 - `pack.blood`: placing contents on discs and splitting files bigger than a disc. Pure; tested directly.
 - `discs.blood`: disc and piece records: planning, settling a verified disc, coasters, and
@@ -67,7 +67,8 @@ Layout (all `namespace spoon` except `src/gui/`):
   testing the print flow without a printer; the window looks a label up on its reader thread.
 - `tools.blood`: parsers for drutil, hdiutil and df output, tested against captured output.
 - `sim_tests.blood`: whole runs in memory with injected failures.
-- `worker.blood`: the app's worker thread. It runs ingest and `burn_loop` unchanged, with its
+- `worker.blood`: the app's workers share one catalog writer across four copies, queue edits,
+  optical reads and burns. Each runs its job with its
   own `std.sys.Stdio` layer (progress and log lines go to a shared `Board`) and `Operator.Window`
   (prompts wait for the window's Continue or Stop). Practice mode is a separate home and the
   fake burner.
@@ -80,7 +81,7 @@ Layout (all `namespace spoon` except `src/gui/`):
   Settings window's tabs and rows. It knows nothing of `App` or `Msg`; change the look here.
 - `app.blood`, `app_view.blood`, `browse.blood`: the window's state and updates, its drawing,
   and the catalog queries for browsing. The window's timed catalog refresh runs on a reader thread
-  (`catalog_reader`, asked through `Refresh`), so a big catalog never stalls the window. `gui/main.blood` (`spoon.gui.main`) starts both threads.
+  (`catalog_reader`, asked through `Refresh`). Keep label lookups on `label_reader` so a big search cannot delay printing. `gui/main.blood` (`spoon.gui.main`) starts the app.
   `mac/` holds Info.plist and the icon.
 
 Every long step reports progress through `Progress` (`progress.blood`); keep it that way, and keep

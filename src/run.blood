@@ -154,6 +154,10 @@ pub struct BurnReport {
 /// before the next one starts, so running it again after a crash continues where it stopped.
 /// Only one burn loop runs per spoon home at a time.
 pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+    // The burner needs both the optical drive and the queue. Reading an existing
+    // disc needs only the first; moving staged files needs only the second.
+    let optical = take_lock(h, "optical")?
+    defer std.sys.Fs.Lock.release(move optical)
     let lock = take_lock(h, "burn")?
     defer std.sys.Fs.Lock.release(move lock)
     burn_locked(h, o)?

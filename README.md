@@ -60,7 +60,8 @@ drag Spoon to Applications. It is signed and notarized.
   release's checksum and replaces it, keeping the trusted host key and Spoon's access as they
   are. Agents before 0.0.34 cannot update themselves, so run the install command once more on
   those. A drive Spoon left mounted there, such as after a dropped connection, has an Unmount
-  button; neither works while a copy reads from the companion. Drives Spoon cannot archive
+  button. Unmount waits for copies from that volume, and Update waits for all copies from
+  that companion. Drives Spoon cannot archive
   wait behind View unreadable drives at the bottom of the list.
 - **Phone progress page**, at the bottom of Archive, lets a phone on the same home network
   follow along: each job's step, percent and time left, the file or disc it is on, whether
@@ -187,7 +188,9 @@ spoon rename Super_Duper_2008 Super_Duper_2008.1  # give a drive a new label
 Renaming a drive moves its catalog entry, its staging folder, and the folder its files get on
 discs not made yet. Discs already made keep the old name in their own `INVENTORY.tsv` and
 catalog copy, which cannot change; Spoon's catalog finds their files under the new name, and
-checking and restoring them work as before. A rename waits until nothing is copying or burning.
+checking and restoring them work as before. You can rename a drive or skip deleted files
+while other drives copy. Finish or pause work on that drive first. These changes also wait
+for the disc queue because different drives can share the same staged file.
 
 ### Search
 
@@ -243,7 +246,9 @@ only to insert a blank disc, and posts a macOS notification when it does. It sho
 with time left, and says when a step has made no progress for a minute. Stop it by typing `q`
 at a prompt, or with Ctrl-C; run it again to continue. Ctrl-C during a burn stops spoon but
 not the burn: the next run waits for the drive and checks that disc. Only one `burn` and one
-`ingest` run at a time, but an `ingest` can run while a `burn` does.
+`ingest` run at a time from the command line, but an `ingest` can run while a `burn` does.
+The app can copy four drives while it checks or restores a disc and edits the catalog.
+Checking, restoring and burning take turns using the optical drive.
 
 Keep the original until you have a second copy. After the last verification, export the
 catalog to a different device. Each disc's snapshot predates its own verification and any
