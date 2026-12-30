@@ -147,11 +147,43 @@ pub fn link_target(link: str) -> Option<(bool, str)> {
 /// The catalog ids of the drives with files on the disc `label`.
 pub fn drives_on_disc(label: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let ids: Vec<i64> = []
-    for r in sql"""
-SELECT DISTINCT f.drive_id AS drive_id, 0 AS n FROM pieces p JOIN files f ON f.content_id = p.content_id
-WHERE p.disc_id = (SELECT id FROM discs WHERE label = $label)
-""".query_as<DriveUnread>()? { ids.push(r.drive_id) }
+    let found = sql"SELECT id FROM discs WHERE label = $label".query_as<PieceId>()?
+    if found.is_empty() { return ids }
+    let per_drive = files_on_disc(found[0].id)?
+    for r in sql"SELECT id, label FROM drives ORDER BY label".query_as<DriveName>()? {
+        if per_drive.contains(r.id) { ids.push(r.id) }
+    }
     ids
+}
+
+/// How many files from each drive have bytes on disc `disc_id`, by drive id.
+///
+/// bsqlite holds one side of a join between a disc's pieces and the files table in memory,
+/// even for a page of pieces, which on a catalog of millions of files passes its 128 MiB
+/// limit. So this reads every piece in id order, keeping the disc's contents in a set, then
+/// every file in id order, counting those that use one: two scans by row id, a page at a time.
+priv fn files_on_disc(disc_id: i64) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let on_disc: Set<i64> = Set.new()
+    let after: i64 = 0
+    loop {
+        // By row id alone: through the disc's index the engine reads a big disc whole.
+        let page = sql"SELECT id, disc_id, content_id FROM pieces WHERE id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PieceContent>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        for p in page { if p.disc_id == disc_id { let _ = on_disc.insert(p.content_id) } }
+    }
+    let per_drive: Map<i64, i64> = Map.new()
+    if on_disc.len() == 0 { return per_drive }
+    let fa: i64 = 0
+    loop {
+        let page = sql"SELECT id, drive_id, content_id FROM files WHERE id > $fa ORDER BY id LIMIT $PAGE_ROWS".query_as<FileDrive>()?
+        if page.is_empty() { break }
+        fa = page[page.len() - 1].id
+        for f in page {
+            if on_disc.contains(f.content_id) { per_drive.insert(f.drive_id, (per_drive.lookup(f.drive_id) ?? 0) + 1) }
+        }
+    }
+    per_drive
 }
 
 /// A spoon:// link opened since the last call, or empty.
@@ -217,22 +249,7 @@ pub fn label_text_for(label: str) -> Option<LabelText> needs { sql.Db } fails { 
     let discs = sql"SELECT id, label, state, used, COALESCE(verified_at, burned_at, created_at) AS at FROM discs WHERE label = $label".query_as<DiscHead>()?
     if discs.is_empty() { return .None }
     let d = discs[0].clone()
-    let id = d.id
-    // A disc of small files holds millions of them, and bsqlite keeps a DISTINCT's or GROUP
-    // BY's working rows in memory, past its 128 MiB limit for a whole disc. So count a page of
-    // pieces at a time. Each part of a split file fills most of a disc, so no file has two
-    // pieces on one disc and none counts twice.
-    let per_drive: Map<i64, i64> = Map.new()
-    let after: i64 = 0
-    loop {
-        let page = sql"SELECT id FROM pieces WHERE disc_id = $id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PieceId>()?
-        if page.is_empty() { break }
-        let last = page[page.len() - 1].id
-        for c in sql"SELECT f.drive_id AS drive_id, count(*) AS n FROM pieces p JOIN files f ON f.content_id = p.content_id WHERE p.disc_id = $id AND p.id > $after AND p.id <= $last GROUP BY f.drive_id".query_as<DriveCount>()? {
-            per_drive.insert(c.drive_id, (per_drive.lookup(c.drive_id) ?? 0) + c.n)
-        }
-        after = last
-    }
+    let per_drive = files_on_disc(d.id)?
     let files: i64 = 0
     let names: Vec<str> = []
     for r in sql"SELECT id, label FROM drives ORDER BY label".query_as<DriveName>()? {
@@ -247,7 +264,9 @@ pub fn label_text_for(label: str) -> Option<LabelText> needs { sql.Db } fails { 
 @derive(sql.Row)
 priv struct DiscHead { id: i64, label: str, state: str, used: i64, at: str }
 @derive(sql.Row)
-priv struct DriveCount { drive_id: i64, n: i64 }
+priv struct PieceContent { id: i64, disc_id: i64, content_id: i64 }
+@derive(sql.Row)
+priv struct FileDrive { id: i64, drive_id: i64, content_id: i64 }
 @derive(sql.Row)
 priv struct DriveName { id: i64, label: str }
 @derive(sql.Row)
