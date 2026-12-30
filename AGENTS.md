@@ -13,14 +13,24 @@ Layout (all `namespace spoon` except `src/gui/`):
   the scan keeps each Mac's newest complete backup whole and adds from older backups only
   folders and files no newer backup shares (same inode; for files also size and date).
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
-  bsqlite caps one query's result at 128 MiB, so read big tables in pages (`PAGE_ROWS`). It also
-  fails (`Error.Internal`) to join or count an FTS5 word matching about a million paths, so
-  search falls back to a scan for such words (`search_by_scan`). Older catalogs get file types
+  bsqlite holds all a statement reads in memory and fails it (`Error.Internal`) past 128 MiB,
+  so read big tables in pages (`PAGE_ROWS`) and never join, group or sort them in SQL (see
+  `lookup.blood`). An FTS5 word matching about a million paths fails the same way, so search
+  falls back to a scan for such words (`match_scan`). Older catalogs get file types
   from `TypeFill`, which the worker runs while idle. Staged copies and images are recorded by
   full path; `adopt_moved_home` re-points them after the Spoon folder moves, before a copy,
   burn or rename uses them. `left_out` holds one row per file a copy left out (picks, accepted
   failures, skip rules other than the startup-disk `@when` ones), for `skipped:yes` searches;
   nothing staged, packed or burned reads it.
+- `lookup.blood`: how Spoon brings the catalog's big tables together in its own code: contents
+  and pieces by id (`contents_by_id`, `pieces_by_content`, `held_of`), a disc's pieces a page
+  at a time (`pieces_page`). Its header says why and gives the rule: a statement reads one big
+  table, by row id or one index, a page or an id range at a time. Follow it for new queries.
+- `scale_tests.blood`: every catalog job against a catalog of millions of files that
+  `scripts/scale-catalog.py` builds (4.2 GB by default). Skipped unless `SPOON_SCALE_HOME`
+  names its folder. Run it after changing any statement on `files`, `contents` or `pieces`:
+  the engine's limit depends on table size, so the other tests cannot catch a statement that
+  fails on a real catalog.
 - `query.blood`: the typed search syntax (`parse_query`, `Query.text`), file types by extension,
   size and date ranges, and the advanced search's form (`SearchForm`, `form_of`). Pure; tested
   directly.

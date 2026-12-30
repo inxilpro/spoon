@@ -1,0 +1,215 @@
+namespace spoon
+
+// Every catalog job, run against a catalog the size of a real one. The catalog engine fails a
+// statement that needs more than 128 MiB (see lookup.blood), and whether one does depends on
+// how big the tables are, so the tests with a few files in memory cannot catch it.
+//
+//     scripts/scale-catalog.py /tmp/spoon-scale
+//     SPOON_SCALE_HOME=/tmp/spoon-scale blood test src/scale_tests.blood --release --timeout 6000
+//
+// Without SPOON_SCALE_HOME both tests pass without doing anything. The script writes the
+// catalog and `expected.tsv`, the answers SQLite gives; the tests compare Spoon's with them
+// and write how long each step took to `scale.log` beside the catalog. The second test
+// changes a copy of the catalog (`changed.sqlite`), so both can run again without rebuilding.
+
+/// The scale catalog's home, the answers expected of it, and the log of its steps.
+priv struct Scale {
+    root: str,
+    want: Map<str, str>,
+    log: str,
+    text: str = "",
+    at: u64 = 0,
+}
+
+priv fn scale_home(log: str) -> Option<Scale> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let .Some(root) = std.sys.Env.var("SPOON_SCALE_HOME") else { return .None }
+    let want: Map<str, str> = Map.new()
+    for line in std.sys.Fs.read_text("$root/expected.tsv")?.split("\n") {
+        let cut = line.find("\t") ?? std.u64.MAX
+        if cut == std.u64.MAX { continue }
+        let key: str = line[..cut]
+        let value: str = line[cut + 1..]
+        let _ = want.insert(key.clone(), value.clone())
+    }
+    .Some(Scale { root: root.clone(), want, log: "$root/$log" })
+}
+
+priv fn Scale.text_of(s: Scale, key: str) -> str { s.want.lookup(key) ?? "missing from expected.tsv: $key" }
+
+priv fn Scale.n(s: Scale, key: str) -> i64 {
+    let n: Option<i64> = try std.num.parse_i64(s.text_of(key))
+    n ?? -1
+}
+
+/// Notes that `step` is done and how long it took since the step before.
+priv fn Scale.done(mut s: Scale, step: str) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if s.at != 0 { s.text = "${s.text}$step\t${(now - s.at) / 1_000_000} ms\n" }
+    s.at = now
+    let _ = try std.sys.write_text(s.log, s.text)
+}
+
+priv fn count_where(table: str, filter: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.unsafe_raw(table)} WHERE ${sql.unsafe_raw(filter)}".scalar<i64>()?
+}
+
+test "a catalog of millions of files answers every question Spoon asks it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FileMeta.None } {
+        let .Some(s) = scale_home("scale.log")? else { return }
+        let h = Home { root: s.root.clone() }
+        let big = s.text_of("big_drive")
+        provide { sql.sqlite.Open(h.catalog(), .{}) } {
+            migrate()?
+            s.done("start")
+            let t = totals()?
+            assert t.files == s.n("files") && t.contents == s.n("contents") && t.queued == s.n("queued") && t.verified == s.n("verified")
+            s.done("totals")
+            let ov = overview()?
+            assert ov.drives.len().to_i64() == t.drives && ov.discs.len() == 3
+            s.done("overview")
+            let big_id = find_drive(big)?.get()?.id
+
+            // What a second copy of a drive starts from.
+            let known = known_files(1)?
+            assert known.len().to_i64() == s.n("files_drive_1")
+            let sample = known.lookup(s.text_of("sample_path")).get()?
+            assert sample.size == s.n("sample_size") && sample.sha256 == s.text_of("sample_sha256") && sample.state == "verified" && sample.stage_path == ""
+            s.done("known_files, a small drive")
+            assert known_files(big_id)?.len().to_i64() == s.n("files_big_drive")
+            s.done("known_files, the big drive")
+
+            // What building, burning, checking and labelling a disc read.
+            let pieces = pieces_of(2)?
+            assert pieces.len().to_i64() == s.n("pieces_disc_2")
+            for p in pieces { assert p.content_size == p.length && p.content_sha256.len() == 64 }
+            s.done("pieces_of")
+            std.sys.Fs.make_dir_all("${s.root}/inventory")?
+            write_inventory("${s.root}/inventory/INVENTORY.tsv", "DISC-0002")?
+            let lines: i64 = 0
+            for b in std.sys.Fs.read("${s.root}/inventory/INVENTORY.tsv")? { if b == '\n' { lines += 1 } }
+            assert lines == s.n("files_on_disc_2") + 1
+            s.done("write_inventory")
+            for name in ["DISC-0001", "DISC-0002", big.clone()] { assert !label_text_for(name)?.get()?.lines.is_empty() }
+            assert drives_on_disc("DISC-0002")?.len().to_i64() == s.n("drives_on_disc_2")
+            s.done("labels")
+            assert queued_items()?.len().to_i64() == s.n("queued")
+            s.done("queued_items")
+            assert waits_for_disc(big)?
+            assert occurrences(sample.content_id)?.len() == 2
+            let back = restore_page(1, s.text_of("sample_path"), 0, 0)?
+            assert back.len() == 1 && back[0].label == "DISC-0001" && back[0].sha256 == s.text_of("sample_sha256")
+            s.done("restore_page")
+
+            // Browsing and searching.
+            let root = list_folder(big_id, "", true)?
+            assert root.folders.len() == 1 && root.folders[0].files == s.n("files_big_drive")
+            s.done("list_folder, a drive's root")
+            let folder = s.text_of("folder")
+            assert list_folder(big_id, folder, true)?.files.len().to_i64() == s.n("files_in_folder")
+            let app = "Users/someone/Library/Application Support/com.example.app/"
+            assert folders_by_page(big_id, app)? == list_folder(big_id, app, true)?.folders
+            s.done("list_folder, folders")
+            let found = search("item-${s.n("sample_file")}", 300)?
+            assert found.len() == 1 && found[0].path == s.text_of("sample_path") && found[0].discs == "DISC-0001" && found[0].state == "verified"
+            for text in ["jpg", "someone", "jpg OR plist", "size:>1mb", "skipped:yes cache", "skipped:only skipped-17", "disc:DISC-0002 OR type:video", "drive:$big jpg"] {
+                assert search(text, 300)?.len() == 300
+                s.done("search $text")
+            }
+            for (text, key) in [("disc:DISC-0002", "files_on_disc_2"), ("drive:HDD-001 ext:mov", "mov_on_drive_1")] {
+                let tree = match_tree(text, |_n| true)?
+                assert tree.complete && tree.files == s.n(key)
+                s.done("match_tree $text")
+            }
+            let both = match_tree("disc:DISC-0001 OR disc:DISC-0002 drive:HDD-001", |_n| true)?
+            assert both.complete && both.files == s.n("drive_1_on_discs_1_2")
+            s.done("match_tree, two discs")
+
+            // Skip Deleted: every staged copy of the big drive is gone.
+            let gone = skip_unstaged(h, big, false, [])?
+            assert gone.skipped.len().to_i64() == s.n("staged_big_drive") && gone.kept.is_empty()
+            s.done("skip_unstaged, looking")
+        }
+    }
+}
+
+test "a catalog of millions of files takes every change Spoon makes to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FileMeta.None, Source.Local, Operator.Auto } {
+        let .Some(s) = scale_home("scale-changes.log")? else { return }
+        let h = Home { root: s.root.clone() }
+        let big = s.text_of("big_drive")
+        let file = "${s.root}/changed.sqlite"
+        for old in [file.clone(), "$file-wal", "$file-shm"] { if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? } }
+        let _ = std.sys.Fs.copy_file(h.catalog(), file)?
+        provide { sql.sqlite.Open(file, .{}) } {
+            migrate()?
+            s.done("start")
+            let big_id = find_drive(big)?.get()?.id
+            assert close_done_drives()?.is_empty()
+            s.done("close_done_drives")
+
+            // The end of a pass forgets the accepted failures it copied after all.
+            finish_pass(big_id, 0)?
+            assert count_where("left_out", "drive_id = $big_id AND kind = 'failed'")? == s.n("failures_big_drive") - s.n("copied_failures")
+            s.done("finish_pass")
+            reopen_drive(big_id)?
+            finish_pass(big_id, 3)?
+            assert accept_failures(big)?.to_i64() == s.n("problems_big_drive")
+            assert count_where("left_out", "drive_id = $big_id AND kind = 'failed'")? == s.n("unread_paths_big_drive")
+            assert find_drive(big)?.get()?.state == "staged"
+            s.done("accept_failures")
+
+            // A burned disc reads back, a planned one goes back in the queue, a verified one is lost.
+            let settled = settle(2)?
+            assert settled.stage_files.is_empty() && settled.drives_done.is_empty()
+            assert totals()?.verified == s.n("verified") + s.n("pieces_disc_2") && totals()?.discs_verified == 2
+            assert count_where("pieces", "verified = 1")? == s.n("pieces_disc_1") + s.n("pieces_disc_2")
+            s.done("settle")
+            assert requeue_disc("DISC-0003")?.to_i64() == s.n("bytes_disc_3")
+            assert totals()?.queued == s.n("queued") + s.n("pieces_disc_3")
+            s.done("requeue_disc")
+            let lost = lose_disc("DISC-0001", "scale test")?
+            assert lost.files == s.n("files_on_disc_1") && lost.kept == 0 && lost.drives.len().to_i64() == s.n("drives_on_disc_1")
+            assert totals()?.verified == s.n("pieces_disc_2") && count_where("contents", "state = 'lost'")? == s.n("pieces_disc_1")
+            s.done("lose_disc")
+            assert make_disc_paths_safe()? == 0
+            s.done("make_disc_paths_safe")
+
+            // Renaming the big drive files its waiting files under the new name.
+            let renamed = rename_drive(h, big, "Renamed_2012")?
+            assert renamed.files == s.n("files_big_drive") && renamed.discs.is_empty()
+            assert count_where("contents", "substr(disc_path, 1, 13) = 'Renamed_2012/'")? == s.n("queued_big_drive")
+            assert !waits_for_disc(big)?
+            s.done("rename_drive")
+
+            // Skip Deleted takes the drive's files, all gone from staging, out of the catalog.
+            let before = totals()?
+            let gone = skip_unstaged(h, "Renamed_2012", true, [])?
+            assert gone.skipped.len().to_i64() == s.n("staged_big_drive") && gone.kept.is_empty()
+            let after = totals()?
+            assert after.files == before.files - s.n("files_big_drive") && after.contents == before.contents - s.n("queued_big_drive")
+            assert count_where("files", "drive_id = $big_id")? == 0
+            assert known_files(big_id)?.is_empty()
+            s.done("skip_unstaged")
+
+            // Planning discs places queued files, each once.
+            let planned = plan_discs(100_000_000_000, 1_000_000_000, true)?
+            assert planned > 0
+            assert count_where("pieces", "disc_id NOT IN (1, 2)")? == after.queued - totals()?.queued
+            s.done("plan_discs")
+
+            // A new drive is copied in, and a second pass finds nothing to do.
+            let source = "${s.root}/source"
+            std.sys.Fs.make_dir_all("$source/Photos")?
+            std.sys.Fs.write("$source/Photos/a.jpg", b"scale photo a")?
+            std.sys.Fs.write("$source/Photos/b.jpg", b"scale photo b")?
+            std.sys.Fs.write("$source/notes.txt", b"scale notes")?
+            let first = ingest(h, source, "HDD-SCALE")?
+            assert first.copied == 3 && first.failed == 0
+            let again = ingest(h, source, "HDD-SCALE")?
+            assert again.copied == 0 && again.already == 3
+            assert totals()?.files == after.files + 3
+            assert search("drive:HDD-SCALE", 10)?.len() == 3
+            s.done("ingest")
+        }
+    }
+}
