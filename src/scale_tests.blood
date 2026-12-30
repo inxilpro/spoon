@@ -115,14 +115,12 @@ test "a catalog of millions of files answers every question Spoon asks it" {
                 assert search(text, 300)?.len() == 300
                 s.done("search $text")
             }
-            for (text, key) in [("disc:DISC-0002", "files_on_disc_2"), ("drive:HDD-001 ext:mov", "mov_on_drive_1")] {
+            // The filtered tree counts every match, up to `TREE_MAX` of them.
+            for (text, key) in [("disc:DISC-0002", "files_on_disc_2"), ("drive:HDD-001 ext:mov", "mov_on_drive_1"), ("disc:DISC-0001 OR disc:DISC-0002 drive:HDD-001", "drive_1_on_discs_1_2")] {
                 let tree = match_tree(text, |_n| true)?
-                assert tree.complete && tree.files == s.n(key)
+                if s.n(key) > TREE_MAX { assert !tree.complete && tree.files >= TREE_MAX } else { assert tree.complete && tree.files == s.n(key) }
                 s.done("match_tree $text")
             }
-            let both = match_tree("disc:DISC-0001 OR disc:DISC-0002 drive:HDD-001", |_n| true)?
-            assert both.complete && both.files == s.n("drive_1_on_discs_1_2")
-            s.done("match_tree, two discs")
 
             // Skip Deleted: every staged copy of the big drive is gone.
             let gone = skip_unstaged(h, big, false, [])?
