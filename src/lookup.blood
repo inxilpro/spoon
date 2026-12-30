@@ -1,0 +1,192 @@
+namespace spoon
+
+// How Spoon combines the catalog's big tables: in its own code, never in SQL.
+//
+// The catalog engine (bsqlite) keeps everything a statement needs in memory, under one
+// 128 MiB limit, and fails the statement past it. Three of its habits make any statement
+// that touches two big tables, or groups, sorts or dedupes one, unsafe on a real catalog:
+//
+// - It guesses a table's rows from the top two pages of its b-tree, as if the tree had
+//   three levels. A table past about 650 MB has four, and its guess drops to a few tens of
+//   thousands of rows. A join then takes the multi-million-row table for the small side and
+//   loads all of it into a hash table.
+// - A count or EXISTS subquery that refers to the outer row becomes a GROUP BY, or a set, of
+//   the whole inner table (at about 280 bytes a group), unless the outer LIMIT is under 4097.
+// - GROUP BY, DISTINCT, ORDER BY in anything but index order, and IN (SELECT ...) hold all
+//   their rows in memory, and an IN list never uses an index.
+//
+// So a statement reads one big table (`files`, `contents`, `pieces`, `xattrs`, `left_out`
+// and the two full-text tables), by row id or through one index, a page or an id range at a
+// time, and the functions here bring the tables together. `drives` and `discs` are small and
+// may be joined to a big table that an indexed `=` already narrows to a few rows.
+// `scale_tests.blood` runs every catalog job against a catalog of millions of files.
+
+/// One content, as the catalog holds it (`stage_path` empty when it has none).
+@derive(sql.Row, Eq, Show)
+pub struct ContentRow {
+    pub id: i64,
+    pub sha256: str,
+    pub blake3: str,
+    pub size: i64,
+    pub stage_path: str,
+    pub disc_path: str,
+    pub state: str,
+}
+
+/// The contents with these ids, read as id ranges (see `id_runs`).
+pub fn contents_by_id(ids: [i64]) -> Map<i64, ContentRow> needs { sql.Db } fails { sql.Error } {
+    let want: Set<i64> = Set.new()
+    for i in ids { want.insert(i) }
+    let out: Map<i64, ContentRow> = Map.new()
+    for (lo, hi) in id_runs(ids) {
+        let rows = sql"SELECT id, sha256, blake3, size, COALESCE(stage_path, '') AS stage_path, disc_path, state FROM contents WHERE id BETWEEN $lo AND $hi".query_as<ContentRow>()?
+        for r in move rows {
+            if want.contains(r.id) { let _ = out.insert(r.id, move r) }
+        }
+    }
+    out
+}
+
+/// One piece of a content on a disc.
+@derive(sql.Row, Eq, Show)
+pub struct PieceOn {
+    pub id: i64,
+    pub disc_id: i64,
+    pub content_id: i64,
+    pub part: i64,
+    pub parts: i64,
+    pub offset: i64,
+    pub length: i64,
+    pub disc_path: str,
+    pub sha256: str,
+    pub verified: i64,
+}
+
+/// The pieces of the contents with these ids, each content's in the order they were planned,
+/// read as content id ranges through the index on `pieces.content_id`.
+pub fn pieces_by_content(ids: [i64]) -> Map<i64, Vec<PieceOn>> needs { sql.Db } fails { sql.Error } {
+    let want: Set<i64> = Set.new()
+    for i in ids { want.insert(i) }
+    let found: Vec<PieceOn> = []
+    for (lo, hi) in id_runs(ids) {
+        let rows = sql"SELECT id, disc_id, content_id, part, parts, offset, length, disc_path, sha256, verified FROM pieces INDEXED BY pieces_content WHERE content_id BETWEEN $lo AND $hi".query_as<PieceOn>()?
+        for r in move rows { if want.contains(r.content_id) { found.push(move r) } }
+    }
+    found.sort_by { a, b => a.id.cmp(b.id) }
+    let out: Map<i64, Vec<PieceOn>> = Map.new()
+    for p in move found {
+        let cid = p.content_id
+        let list: Vec<PieceOn> = out.remove(cid) ?? []
+        list.push(move p)
+        let _ = out.insert(cid, move list)
+    }
+    out
+}
+
+/// The next page of the pieces on `discs` after piece `after`, in id order. A disc's pieces
+/// were planned together, so the walk through the table in id order finds them in a run.
+pub fn pieces_page(discs: [i64], after: i64) -> Vec<PieceOn> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, disc_id, content_id, part, parts, offset, length, disc_path, sha256, verified FROM pieces NOT INDEXED WHERE disc_id IN ${sql.list(discs)} AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PieceOn>()?
+}
+
+/// How many files hold each of the contents with these ids, read as content id ranges through
+/// the index on `files.content_id`. A content no file holds has no entry.
+pub fn uses_of(ids: [i64]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
+    let want: Set<i64> = Set.new()
+    for i in ids { want.insert(i) }
+    let out: Map<i64, i64> = Map.new()
+    for (lo, hi) in id_runs(ids) {
+        for r in sql"SELECT id, content_id FROM files INDEXED BY files_content WHERE content_id BETWEEN $lo AND $hi".query_as<FileContent>()? {
+            if want.contains(r.content_id) { let _ = out.insert(r.content_id, (out.lookup(r.content_id) ?? 0) + 1) }
+        }
+    }
+    out
+}
+
+/// A disc's label and state.
+@derive(sql.Row, Eq, Show)
+pub struct DiscName {
+    pub id: i64,
+    pub label: str,
+    pub state: str,
+}
+
+/// Every disc by id. There are a few hundred at most.
+pub fn disc_names() -> Map<i64, DiscName> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, DiscName> = Map.new()
+    let rows = sql"SELECT id, label, state FROM discs".query_as<DiscName>()?
+    for d in move rows { let _ = out.insert(d.id, move d) }
+    out
+}
+
+@derive(sql.Row)
+priv struct DriveLabel { id: i64, label: str }
+
+/// Every drive's label by id.
+pub fn drive_labels() -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, str> = Map.new()
+    for d in sql"SELECT id, label FROM drives".query_as<DriveLabel>()? { let _ = out.insert(d.id, d.label.clone()) }
+    out
+}
+
+/// Where a content's bytes are: its state, the discs (not coasters) that hold pieces of it,
+/// and its staged copy while it has one.
+@derive(Eq, Show)
+pub struct Held {
+    pub state: str,
+    pub discs: str,
+    pub stage: str,
+}
+
+/// Where the bytes of the contents with these ids are. A content the catalog does not hold
+/// has no entry.
+pub fn held_of(ids: [i64]) -> Map<i64, Held> needs { sql.Db } fails { sql.Error } {
+    let contents = contents_by_id(ids)?
+    let pieces = pieces_by_content(ids)?
+    let discs = disc_names()?
+    let out: Map<i64, Held> = Map.new()
+    for c in contents.values_view() {
+        let labels: Vec<str> = []
+        for p in pieces.lookup(c.id) ?? [] {
+            let .Some(d) = discs.lookup(p.disc_id) else { continue }
+            if d.state == "coaster" || labels.contains(d.label) { continue }
+            labels.push(d.label.clone())
+        }
+        let _ = out.insert(c.id, Held { state: c.state.clone(), discs: std.text.join(labels, ","), stage: c.stage_path.clone() })
+    }
+    out
+}
+
+test "contents and pieces come back by id, whatever lies between the ids asked for" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql"INSERT INTO discs(id, label, state, capacity, created_at) VALUES(1, 'DISC-0001', 'verified', 9, ''), (2, 'DISC-0002', 'coaster', 9, ''), (3, 'DISC-0003', 'burned', 9, '')".exec()?
+        for i in 1i64..=120 {
+            let state = if i % 2 == 0 { "verified" } else { "queued" }
+            let stage = "/staging/$i"
+            let _ = sql"INSERT INTO contents(id, sha256, blake3, size, stage_path, disc_path, state) VALUES($i, ${"sha$i"}, '', $i, ${if i % 2 == 0 { sql.null() } else { sql.text(stage) }}, ${"d/$i"}, $state)".exec()?
+        }
+        // Content 80 is split over a good disc, a coaster and a burned disc; 3 is on the coaster alone.
+        let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path, verified) VALUES(3, 80, 2, 2, 40, 40, 'd/80.2', 0), (1, 80, 1, 2, 0, 40, 'd/80.1', 1), (2, 80, 1, 2, 0, 40, 'd/80.1', 0), (2, 3, 0, 1, 0, 3, 'd/3', 0), (1, 80, 1, 2, 0, 40, 'again', 1)".exec()?
+        let got = contents_by_id([80, 3, 119, 3, 500])?
+        assert got.len() == 3
+        assert got.lookup(3).get()?.stage_path == "/staging/3" && got.lookup(3).get()?.state == "queued"
+        assert got.lookup(80).get()?.stage_path == "" && got.lookup(80).get()?.size == 80 && got.lookup(80).get()?.sha256 == "sha80"
+        assert got.lookup(119).get()?.disc_path == "d/119"
+        assert contents_by_id([])?.is_empty()
+        let pieces = pieces_by_content([3, 80, 81])?
+        assert pieces.len() == 2
+        let of80 = pieces.lookup(80).get()?
+        assert of80.len() == 4 && of80[0].disc_id == 3 && of80[1].disc_id == 1 && of80[1].verified == 1 && of80[0].offset == 40
+        let held = held_of([80, 3, 5, 500])?
+        assert held.len() == 3
+        assert held.lookup(80).get()? == Held { state: "verified", discs: "DISC-0003,DISC-0001", stage: "" }
+        assert held.lookup(3).get()? == Held { state: "queued", discs: "", stage: "/staging/3" }
+        assert held.lookup(5).get()?.discs == ""
+        let _ = sql"INSERT INTO drives(id, label, source, state, added_at) VALUES(1, 'HDD-001', '/v', 'staged', '')".exec()?
+        let _ = sql"INSERT INTO files(drive_id, path, size, mtime_ns, content_id) VALUES(1, 'a', 7, 0, 7), (1, 'b', 7, 0, 7), (1, 'c', 9, 0, 9)".exec()?
+        let uses = uses_of([7, 8, 9, 7])?
+        assert uses.len() == 2 && uses.lookup(7) == .Some(2) && uses.lookup(9) == .Some(1)
+        assert drive_labels()?.lookup(1).get()? == "HDD-001"
+    }
+}

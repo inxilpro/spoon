@@ -1210,13 +1210,14 @@ priv fn flush(drive_id: i64, label: str, mut pending: Vec<Pending>) -> u64 needs
 /// archive, so it stays a failure until the person accepts the loss.
 priv fn with_gone_failures(drive_id: i64, sc: Scan) -> Vec<Skip> needs { sql.Db } fails { sql.Error } {
     let out = sc.skipped.clone()
-    // Interrupted passes can leave more than one report for the same path.
-    let earlier = sql"""
-SELECT path, kind, reason, files, bytes FROM skipped WHERE id IN (
-  SELECT max(id) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable')
-    AND reason NOT LIKE 'not archived:%' GROUP BY path
-)
-""".query_as<SkipRow>()?
+    // Interrupted passes can leave more than one report for the same path: the last one counts.
+    let last: Map<str, u64> = Map.new()
+    let reports = unread_reports(drive_id)?
+    for i in 0..reports.len() { let _ = last.insert(reports[i].path.clone(), i) }
+    let earlier: Vec<SkipRow> = []
+    for i in 0..reports.len() {
+        if last.lookup(reports[i].path) == .Some(i) { earlier.push(reports[i].clone()) }
+    }
     if earlier.is_empty() { return out }
     let here: Set<str> = Set.new()
     for e in sc.files { here.insert(e.rel.clone()) }

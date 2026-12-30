@@ -76,12 +76,28 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
             // Files not yet placed on any disc go in a folder with the new name. A file on a
             // disc being made, or split with parts already on discs, keeps its folder, so its
             // parts stay together.
-            let _ = sql"""
-UPDATE contents SET disc_path = $to || '/' || substr(disc_path, length($old_folder) + 1)
-WHERE state = 'queued' AND substr(disc_path, 1, length($old_folder)) = $old_folder
-  AND NOT EXISTS (SELECT 1 FROM requeued r WHERE r.content_id = contents.id)
-  AND NOT EXISTS (SELECT 1 FROM pieces p JOIN discs dc ON dc.id = p.disc_id WHERE p.content_id = contents.id AND dc.state <> 'coaster')
-""".exec()?
+            let waiting: Set<i64> = Set.new()
+            for r in sql"SELECT id, content_id FROM requeued".query_as<FileContent>()? { let _ = waiting.insert(r.content_id) }
+            let discs = disc_names()?
+            let after: i64 = 0
+            loop {
+                let page = sql"SELECT id, disc_path FROM contents WHERE state = 'queued' AND id > $after AND substr(disc_path, 1, length($old_folder)) = $old_folder ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
+                if page.is_empty() { break }
+                after = page[page.len() - 1].id
+                let ids: Vec<i64> = []
+                for c in page { ids.push(c.id) }
+                let pieces = pieces_by_content(ids)?
+                for c in page {
+                    if waiting.contains(c.id) { continue }
+                    let placed = false
+                    for p in pieces.lookup(c.id) ?? [] {
+                        if discs.lookup(p.disc_id) is .Some(d) && d.state != "coaster" { placed = true }
+                    }
+                    if placed { continue }
+                    let (cid, path) = (c.id, "$to/${c.disc_path[old_folder.len()..]}")
+                    let _ = sql"UPDATE contents SET disc_path = $path WHERE id = $cid".exec()?
+                }
+            }
             // `finish_renames` reads this back if Spoon stops before the folder moves.
             log_event("rename", "$old\t$to")?
         }
@@ -92,19 +108,17 @@ WHERE state = 'queued' AND substr(disc_path, 1, length($old_folder)) = $old_fold
     }
     sql.Db.commit(tx)?
     if std.sys.Fs.exists(old_dir)? { move_staging(old_dir, new_dir)? }
-    // A page of the drive's files at a time: bsqlite keeps a DISTINCT over a big drive's
-    // files in memory, past its 128 MiB limit.
+    // The discs holding any of the drive's files, a page of its files at a time.
     let on: Set<i64> = Set.new()
     let after: i64 = 0
     loop {
         let page = sql"SELECT id, content_id FROM files WHERE drive_id = $id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<FileContent>()?
         if page.is_empty() { break }
         after = page[page.len() - 1].id
-        // One file at a time: the engine scans every piece for an IN list or a join here,
-        // and a lookup by content uses the index.
-        for f in page {
-            let cid = f.content_id
-            for r in sql"SELECT disc_id FROM pieces WHERE content_id = $cid".query_as<OnDisc>()? { let _ = on.insert(r.disc_id) }
+        let ids: Vec<i64> = []
+        for f in page { ids.push(f.content_id) }
+        for list in pieces_by_content(ids)?.values_view() {
+            for p in list { let _ = on.insert(p.disc_id) }
         }
     }
     let discs: Vec<str> = []
@@ -116,8 +130,6 @@ WHERE state = 'queued' AND substr(disc_path, 1, length($old_folder)) = $old_fold
 
 @derive(sql.Row)
 priv struct FileContent { id: i64, content_id: i64 }
-@derive(sql.Row)
-priv struct OnDisc { disc_id: i64 }
 
 /// What a rename did, in words.
 pub fn renamed_text(r: Renamed) -> str {

@@ -21,8 +21,9 @@ pub struct UnstagedReport {
     pub kept: Vec<Unstaged>,
 }
 
-@derive(sql.Row)
-priv struct UnstagedRow { id: i64, path: str, size: i64, mtime_ns: i64, content_id: i64, state: str, stage_path: str, uses: i64, pieces: i64, waiting: i64 }
+/// A file whose staged copy is gone, with its content and what else depends on that content:
+/// the files that share it, its pieces on discs, and whether part of it waits for a disc.
+priv struct UnstagedRow { id: i64, path: str, size: i64, mtime_ns: i64, content_id: i64, state: str, stage_path: str, uses: i64, pieces: i64, waiting: bool }
 
 /// Looks in the staging folder of the drive labelled `label` for the files the person deleted
 /// there after the copy. With `accept`, each one that is only waiting for a disc becomes a
@@ -54,26 +55,37 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
     let meter = Progress.start("check $label's staging", d.files.to_u64(), false)
     meter.files_total = d.files.to_u64()
     let checked: u64 = 0
+    let waiting: Set<i64> = Set.new()
+    for r in sql"SELECT id, content_id FROM requeued".query_as<FileContent>()? { let _ = waiting.insert(r.content_id) }
     loop {
-        let page = sql"""
-SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.id AS content_id, c.state AS state,
-  c.stage_path AS stage_path,
-  (SELECT count(*) FROM files o WHERE o.content_id = c.id) AS uses,
-  (SELECT count(*) FROM pieces p WHERE p.content_id = c.id) AS pieces,
-  (SELECT count(*) FROM requeued r WHERE r.content_id = c.id) AS waiting
-FROM files f JOIN contents c ON c.id = f.content_id
-WHERE f.drive_id = $did AND f.id > $after AND c.stage_path IS NOT NULL
-  AND substr(c.stage_path, 1, length($root)) = $root
-ORDER BY f.id LIMIT $PAGE_ROWS
-""".query_as<UnstagedRow>()?
+        let page = sql"SELECT id, path, size, mtime_ns, content_id FROM files WHERE drive_id = $did AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<FilePage>()?
         if page.is_empty() { break }
         after = page[page.len() - 1].id
+        let ids: Vec<i64> = []
+        for r in page { ids.push(r.content_id) }
+        let contents = contents_by_id(ids)?
+        let missing: Vec<UnstagedRow> = []
         for r in move page {
+            let .Some(c) = contents.lookup(r.content_id) else { continue }
+            if !c.stage_path.starts_with(root) { continue }
             checked += 1
-            if !(std.sys.Fs.exists(r.stage_path) ?? true) { gone.push(move r) }
+            if !(std.sys.Fs.exists(c.stage_path) ?? true) {
+                missing.push(UnstagedRow { id: r.id, path: r.path, size: r.size, mtime_ns: r.mtime_ns, content_id: r.content_id, state: c.state.clone(), stage_path: c.stage_path.clone(), uses: 0, pieces: 0, waiting: waiting.contains(r.content_id) })
+            }
             if checked % 500 == 0 {
                 meter.files_done = checked
                 meter.set(checked)
+            }
+        }
+        if !missing.is_empty() {
+            let these: Vec<i64> = []
+            for m in missing { these.push(m.content_id) }
+            let uses = uses_of(these)?
+            let pieces = pieces_by_content(these)?
+            for m in move missing {
+                m.uses = uses.lookup(m.content_id) ?? 0
+                m.pieces = if pieces.lookup(m.content_id) is .Some(list) { list.len().to_i64() } else { 0 }
+                gone.push(move m)
             }
         }
         meter.files_done = checked
@@ -82,9 +94,9 @@ ORDER BY f.id LIMIT $PAGE_ROWS
     }
     meter.finish("${fmt_count(checked)} staged files checked, ${fmt_count(gone.len())} gone")
     for r in gone {
-        let why = if r.state == "queued" && r.pieces == 0 && r.waiting == 0 {
+        let why = if r.state == "queued" && r.pieces == 0 && !r.waiting {
             if r.uses > 1 { "the same bytes are recorded for another file, which still needs them" } else { "" }
-        } else if r.state == "packed" && r.waiting == 0 && !part_verified(r.content_id)? {
+        } else if r.state == "packed" && !r.waiting && !part_verified(r.content_id)? {
             "it is planned for a disc that is not burned yet. Put that disc back in the queue, then check again"
         } else {
             "part of it is on a verified disc already, so it stays archived"
@@ -116,6 +128,13 @@ ORDER BY f.id LIMIT $PAGE_ROWS
     let accepted: Set<str> = Set.new()
     for u in out.skipped { accepted.insert(u.path.clone()) }
     let marks = unstaged_marks(did, out.skipped)?
+    // Looked up once: `skipped` has no index, and a drive has hundreds of thousands of files.
+    let problems: Set<str> = Set.new()
+    for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind IN ('damaged', 'failed')".query_as<SkipRow>()? { let _ = problems.insert(r.path.clone()) }
+    // Taking a file out of the catalog changes a dozen indexes; a folder of thousands takes a while.
+    let skipping = Progress.start("skip the files deleted from $label's staging", accepted.len(), false)
+    skipping.files_total = accepted.len()
+    let taken: u64 = 0
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     let done = try {
         provide { sql.InTx(tx) } {
@@ -129,9 +148,14 @@ ORDER BY f.id LIMIT $PAGE_ROWS
                 let _ = sql"DELETE FROM files_fts WHERE rowid = $fid".exec()?
                 let _ = sql"DELETE FROM files WHERE id = $fid".exec()?
                 let _ = sql"DELETE FROM contents WHERE id = $cid".exec()?
-                let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND kind IN ('damaged', 'failed')".exec()?
+                if problems.contains(p) { let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND kind IN ('damaged', 'failed')".exec()? }
                 let _ = sql"UPDATE drives SET files = files - 1, bytes = bytes - $n WHERE id = $did".exec()?
                 add_left_out(did, p, n, r.mtime_ns, SkipKind.Picked.text())?
+                taken += 1
+                if taken % 500 == 0 {
+                    skipping.files_done = taken
+                    skipping.set(taken)
+                }
             }
             for m in marks {
                 let at = m.path.clone()
@@ -143,9 +167,11 @@ ORDER BY f.id LIMIT $PAGE_ROWS
     }
     if done is .Err(e) {
         let _ = try sql.Db.rollback(tx)
+        skipping.finish("stopped; nothing was skipped")
         fail e
     }
     sql.Db.commit(tx)?
+    skipping.finish("${fmt_count(taken)} files skipped")
     log_event("drive", "skipped ${out.skipped.len()} files deleted from ${d.label}'s staging")?
     out
 }

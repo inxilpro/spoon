@@ -268,23 +268,23 @@ pub fn known_files(drive_id: i64) -> Map<str, Known> needs { sql.Db } fails { sq
     let m: Map<str, Known> = Map.new()
     let after: i64 = 0
     loop {
-        let page = sql"""
-SELECT f.id AS id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.id AS content_id, c.sha256 AS sha256,
-  COALESCE(c.stage_path, '') AS stage_path, c.state AS state
-FROM files f JOIN contents c ON c.id = f.content_id WHERE f.drive_id = $drive_id AND f.id > $after
-ORDER BY f.id LIMIT $PAGE_ROWS
-""".query_as<KnownPage>()?
+        let page = sql"SELECT id, path, size, mtime_ns, content_id FROM files WHERE drive_id = $drive_id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<FilePage>()?
         if page.is_empty() { break }
         after = page[page.len() - 1].id
+        let ids: Vec<i64> = []
+        for r in page { ids.push(r.content_id) }
+        let contents = contents_by_id(ids)?
         for r in move page {
-            let _ = m.insert(r.path.clone(), Known { path: r.path, size: r.size, mtime_ns: r.mtime_ns, content_id: r.content_id, sha256: r.sha256, stage_path: r.stage_path, state: r.state })
+            let .Some(c) = contents.lookup(r.content_id) else { continue }
+            let _ = m.insert(r.path.clone(), Known { path: r.path, size: r.size, mtime_ns: r.mtime_ns, content_id: r.content_id, sha256: c.sha256.clone(), stage_path: c.stage_path.clone(), state: c.state.clone() })
         }
     }
     m
 }
 
+/// One file of a page of a drive's files, read in id order.
 @derive(sql.Row)
-priv struct KnownPage { id: i64, path: str, size: i64, mtime_ns: i64, content_id: i64, sha256: str, stage_path: str, state: str }
+priv struct FilePage { id: i64, path: str, size: i64, mtime_ns: i64, content_id: i64 }
 
 @derive(sql.Row, Show)
 priv struct IdRow { id: i64 }
@@ -540,18 +540,55 @@ pub fn record_skip(drive_id: i64, path: str, kind: SkipKind, reason: str, files:
 /// again retries them; `accept_failures` stages it without them.
 pub fn finish_pass(drive_id: i64, failed: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let _ = sql"UPDATE drives SET pass_done = 1 WHERE id = $drive_id".exec()?
-    // An accepted failure this pass copied after all is archived, not left out.
-    let _ = sql"""
-INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', l.id, l.path FROM left_out l
-WHERE l.drive_id = $drive_id AND l.kind = 'failed' AND EXISTS (SELECT 1 FROM files f WHERE f.drive_id = $drive_id AND f.path = l.path)
-""".exec()?
-    let _ = sql"DELETE FROM left_out WHERE drive_id = $drive_id AND kind = 'failed' AND EXISTS (SELECT 1 FROM files f WHERE f.drive_id = $drive_id AND f.path = left_out.path)".exec()?
+    drop_copied_failures(drive_id)?
     if failed > 0 {
         log_event("drive", "pass over drive $drive_id finished with $failed failures")?
         return
     }
     let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $drive_id AND state = 'ingesting'".exec()?
     log_event("drive", "staged drive $drive_id")?
+}
+
+@derive(sql.Row)
+priv struct LeftOutAt { id: i64, path: str }
+
+/// An accepted failure a later pass copied after all is archived, not left out: forgets each
+/// file left out of `drive_id` as unreadable that the drive's files now include.
+priv fn drop_copied_failures(drive_id: i64) needs { sql.Db } fails { sql.Error } {
+    let after: i64 = 0
+    loop {
+        let page = sql"SELECT id, path FROM left_out WHERE drive_id = $drive_id AND kind = 'failed' AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<LeftOutAt>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        for r in page {
+            let (rid, path) = (r.id, r.path.clone())
+            if sql"SELECT count(*) FROM files WHERE drive_id = $drive_id AND path = $path".scalar<i64>()? == 0 { continue }
+            let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) VALUES('delete', $rid, $path)".exec()?
+            let _ = sql"DELETE FROM left_out WHERE id = $rid".exec()?
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct UnreadAt { id: i64, path: str, kind: str, reason: str, files: i64, bytes: i64 }
+
+/// What earlier passes over `drive_id` could not read, oldest report first. Interrupted passes
+/// can leave more than one report for a path. Losses recorded after the copy (`not archived:`)
+/// are not among them.
+pub fn unread_reports(drive_id: i64) -> Vec<SkipRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<SkipRow> = []
+    let after: i64 = 0
+    loop {
+        let page = sql"""
+SELECT id, path, kind, reason, files, bytes FROM skipped
+WHERE drive_id = $drive_id AND id > $after AND kind IN ('failed', 'unreadable') AND reason NOT LIKE 'not archived:%'
+ORDER BY id LIMIT $PAGE_ROWS
+""".query_as<UnreadAt>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        for r in move page { out.push(SkipRow { path: r.path, kind: r.kind, reason: r.reason, files: r.files, bytes: r.bytes }) }
+    }
+    out
 }
 
 /// What the person chose to leave out of a drive on its last pass, and what they kept inside it.
@@ -583,12 +620,21 @@ pub fn accept_failures(label: str) -> u64 needs { sql.Db, std.sys.Clock } fails 
     // What could not be read is left out of the archive; a search for skipped files finds it.
     let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', id, path FROM left_out WHERE drive_id = $did AND kind = 'failed'".exec()?
     let _ = sql"DELETE FROM left_out WHERE drive_id = $did AND kind = 'failed'".exec()?
-    for r in sql"""
-SELECT path, max(kind) AS kind, max(reason) AS reason, max(files) AS files, max(bytes) AS bytes FROM skipped s WHERE drive_id = $did AND kind IN ('failed', 'unreadable')
-  AND reason NOT LIKE 'not archived:%' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.drive_id = $did AND f.path = s.path)
-GROUP BY path
-""".query_as<SkipRow>()? {
-        add_left_out(did, r.path, r.bytes, 0, "failed")?
+    // One entry a path, with the most bytes any report of it gave.
+    let bytes: Map<str, i64> = Map.new()
+    let paths: Vec<str> = []
+    for r in unread_reports(did)? {
+        match bytes.lookup(r.path) {
+            .Some(b) => if r.bytes > b { let _ = bytes.insert(r.path.clone(), r.bytes) },
+            .None => {
+                paths.push(r.path.clone())
+                let _ = bytes.insert(r.path.clone(), r.bytes)
+            },
+        }
+    }
+    for path in paths {
+        if sql"SELECT count(*) FROM files WHERE drive_id = $did AND path = $path".scalar<i64>()? > 0 { continue }
+        add_left_out(did, path, bytes.lookup(path) ?? 0, 0, "failed")?
     }
     let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $did".exec()?
     log_event("drive", "staged $label accepting $n items that could not be read")?
@@ -662,10 +708,8 @@ pub fn search(text: str, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Er
     search_query(parse_query(text)?, limit)?
 }
 
-/// The query picks the first `limit` matching files in the order they were recorded, through
-/// the indexes on `files`, and joins only those; sorting every match by drive and path first
-/// takes seconds on a catalog of millions. Name words that must all match drive the query
-/// through the full-text index, and so does a disc of its own.
+/// The first `limit` matching files in the order `match_page` reads them, sorted by drive and
+/// path; sorting every match first takes seconds on a catalog of millions.
 ///
 /// With `skipped:yes` the files left out of drives' copies (`left_out`) are searched too, and
 /// with `skipped:only` just them. Their hits have a `skip:` state, so nothing shows them as
@@ -686,19 +730,36 @@ pub fn search_query(q: Query, limit: i64) -> Vec<Hit> needs { sql.Db } fails { s
 
 /// One search of `files`, or with `left_out` of the files left out of drives' copies.
 priv fn search_in(q: Query, limit: i64, left_out: bool) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
-    let plan = search_plan(q, false, left_out)?
-    let table = if left_out { "left_out" } else { "files" }
-    if plan.words.is_empty() { return hits_where(sql.unsafe_raw("$table f"), plan.joins, plan.conds, limit, left_out)? }
-    let m = fts_match(plan.words)
-    let with_match = plan.conds.clone()
-    let fts = sql.unsafe_raw("${table}_fts")
-    with_match.push(sql"$fts MATCH $m")
-    let direct = try hits_where(sql.unsafe_raw("${table}_fts JOIN $table f ON f.id = ${table}_fts.rowid"), plan.joins, with_match, limit, left_out)
-    match move direct {
-        .Ok(hits) => return hits,
-        .Err(e) => if e != sql.Error.Internal { fail e },
+    let rows: Vec<MatchRow> = []
+    let after: i64 = 0
+    loop {
+        let (page, next) = match_page(q, left_out, after)?
+        for r in move page { if rows.len().to_i64() < limit { rows.push(move r) } }
+        if next == 0 || rows.len().to_i64() >= limit { break }
+        after = next
     }
-    search_by_scan(q, limit, left_out)?
+    hits_of(rows, left_out)?
+}
+
+/// The matches as hits, each with its drive and where its bytes are, by drive and path. Files
+/// left out of drives' copies have no bytes anywhere: their state says why they were left out.
+priv fn hits_of(rows: [MatchRow], left_out: bool) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    let drives = drive_labels()?
+    let ids: Vec<i64> = []
+    if !left_out { for r in rows { ids.push(r.content_id) } }
+    let held = held_of(ids)?
+    let hits: Vec<Hit> = []
+    for r in rows {
+        let .Some(drive) = drives.lookup(r.drive_id) else { continue }
+        if left_out {
+            hits.push(Hit { id: r.id, drive: drive.clone(), path: r.path.clone(), size: r.size, mtime_ns: r.mtime_ns, state: "skip:${r.kind}", discs: "", stage: "" })
+            continue
+        }
+        let .Some(w) = held.lookup(r.content_id) else { continue }
+        hits.push(Hit { id: r.id, drive: drive.clone(), path: r.path.clone(), size: r.size, mtime_ns: r.mtime_ns, state: w.state.clone(), discs: w.discs.clone(), stage: w.stage.clone() })
+    }
+    hits.sort_by { a, b => if a.drive != b.drive { a.drive.cmp(b.drive) } else { a.path.cmp(b.path) } }
+    hits
 }
 
 /// One file a search matched, for sorting the matches into folders (see `MatchTree`).
@@ -708,7 +769,22 @@ pub struct MatchRow {
     pub drive_id: i64,
     pub path: str,
     pub size: i64,
+    pub mtime_ns: i64,
+    /// 0 for a file left out of its drive's copy.
     pub content_id: i64,
+    /// Why a file was left out of its drive's copy (see `left_out`), or empty.
+    pub kind: str,
+    /// Which of the search's groups checked in Spoon the file meets by their other terms (see
+    /// `SearchPlan.either`), a bit each.
+    pub alt: i64,
+}
+
+/// The columns of a `MatchRow`, from `files f` or `left_out f`.
+priv fn match_cols(left_out: bool, alt: sql.Query) -> sql.Query {
+    if left_out {
+        return sql"f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, 0 AS content_id, f.kind AS kind, $alt AS alt"
+    }
+    sql"f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.content_id AS content_id, '' AS kind, $alt AS alt"
 }
 
 @derive(sql.Row)
@@ -719,20 +795,23 @@ pub const MATCH_PAGE: i64 = 5000
 
 /// The next page of files matching `q` after `after`, from `files`, or with `left_out` from
 /// the files left out of drives' copies. Returns the matches and the key to continue after
-/// (a piece id when the search names a disc of its own, a file id otherwise), or 0 when the
-/// pass is done.
+/// (a piece id when the search has a group of discs alone, a file id otherwise), or 0 when
+/// the pass is done.
 ///
 /// The engine plans with fixed rules, so each page is written to be cheap whatever the
 /// catalog holds: it uses no index to look up more than 131,072 rows (past that it reads the
 /// whole table), no IN list (which never uses an index), and no join of the two big tables.
-/// A disc pages through its pieces in id order, and a name word through the full-text
-/// index's row ids; either then reads its files in short id ranges (see `id_runs`).
+/// Discs page through their pieces in id order, and a name word through the full-text
+/// index's row ids; either then reads its files in short id ranges (see `id_runs`). Discs
+/// named beside other things (`disc:DISC-0001 OR type:video`) are looked up for the rows
+/// each page reads (`meeting`), never as a set of everything on the disc.
 pub fn match_page(q: Query, left_out: bool, after: i64) -> (Vec<MatchRow>, i64) needs { sql.Db } fails { sql.Error, BadQuery } {
-    let disc: i64 = 0
+    let discs: Vec<i64> = []
     let rest: Vec<Vec<Term>> = []
     for g in q.conditions().groups {
-        if g.len() == 1 && g[0].field == Field.Disc && !left_out && disc == 0 {
-            disc = disc_id(g[0].value)?
+        let alone = !g.is_empty() && g.all { t => t.field == Field.Disc }
+        if alone && !left_out && discs.is_empty() {
+            for t in g { discs.push(disc_id(t.value)?) }
             continue
         }
         rest.push(g.clone())
@@ -740,55 +819,106 @@ pub fn match_page(q: Query, left_out: bool, after: i64) -> (Vec<MatchRow>, i64) 
     let r = Query { groups: rest }
     let max = MATCH_PAGE
     let table = if left_out { "left_out" } else { "files" }
-    if disc != 0 {
-        // A disc's pieces were planned together, so a walk in id order finds them in a run.
-        let keys = sql"SELECT id AS key, content_id AS val FROM pieces NOT INDEXED WHERE disc_id = $disc AND id > $after ORDER BY key LIMIT $max".query_as<KeyRow>()?
-        let next = if keys.len().to_i64() < max { 0 } else { keys[keys.len() - 1].key }
+    if !discs.is_empty() {
+        let keys = pieces_page(discs, after)?
+        let next = if keys.len().to_i64() < PAGE_ROWS { 0 } else { keys[keys.len() - 1].id }
         let plan = search_plan(r, true, false)?
+        // A file with several pieces on these discs is read for the first of them only.
+        let ids: Vec<i64> = []
+        for k in keys { ids.push(k.content_id) }
+        let pieces = pieces_by_content(ids)?
         let wanted: Vec<i64> = []
-        for k in keys { wanted.push(k.val) }
-        let rows = rows_in_runs(wanted, plan.joins, plan.conds, true)?
-        return (words_only(rows, plan.words), next)
+        for k in keys {
+            let first = true
+            for p in pieces.lookup(k.content_id) ?? [] { if p.id < k.id && discs.contains(p.disc_id) { first = false } }
+            if first { wanted.push(k.content_id) }
+        }
+        let rows = rows_in_runs(wanted, plan, true)?
+        return (meeting(words_only(rows, plan.words), plan.either)?, next)
     }
     let plan = search_plan(r, false, left_out)?
+    let cols = match_cols(left_out, plan.alt.clone())
     if plan.words.is_empty() {
         let conds = plan.conds.clone()
         conds.push(sql"f.id > $after")
         let filter = sql.where_all(conds)
         let from = sql.unsafe_raw("$table f")
-        let joins = plan.joins
-        let content = sql.unsafe_raw(if left_out { "0" } else { "f.content_id" })
-        let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, $content AS content_id FROM $from $joins $filter ORDER BY f.id LIMIT $max".query_as<MatchRow>()?
-        let next = if rows.len().to_i64() < max { 0 } else { rows[rows.len() - 1].id }
-        return (rows, next)
+        // Name words in an OR are looked up as sets of row ids, which a word in millions of
+        // paths makes too big for the engine; the scan below matches them with LIKE.
+        let found = try sql"SELECT $cols FROM $from $filter ORDER BY f.id LIMIT $max".query_as<MatchRow>()
+        match move found {
+            .Ok(rows) => {
+                let next = if rows.len().to_i64() < max { 0 } else { rows[rows.len() - 1].id }
+                return (meeting(rows, plan.either)?, next)
+            },
+            .Err(e) => if e != sql.Error.Internal { fail e },
+        }
+        return match_scan(r, left_out, after)?
     }
-    // The full-text index gives the matching row ids a page at a time; the rest of the search
-    // is checked on the rows read for them. A word in too many paths for the engine falls
-    // back to reading every row in id order.
+    // The full-text index gives the row ids that have every name word, a page at a time; the
+    // rest of the search is checked on the rows read for them. A word in too many paths for
+    // the engine falls back to reading every row in id order.
     let fts = sql.unsafe_raw("${table}_fts")
     let m = fts_match(plan.words)
     let found = try sql"SELECT rowid AS key, rowid AS val FROM $fts WHERE $fts MATCH $m AND rowid > $after ORDER BY key LIMIT $max".query_as<KeyRow>()
-    let like = search_plan(r, true, left_out)?
     match move found {
         .Ok(keys) => {
+            let others: Vec<Vec<Term>> = []
+            for g in r.groups { if !(g.len() == 1 && g[0].field == Field.Name) { others.push(g.clone()) } }
+            let like = search_plan(Query { groups: others }, true, left_out)?
             let next = if keys.len().to_i64() < max { 0 } else { keys[keys.len() - 1].key }
             let wanted: Vec<i64> = []
             for k in keys { wanted.push(k.val) }
-            let conds: Vec<sql.Query> = []
-            for c in like.conds { conds.push(c.clone()) }
-            let rows = if left_out { left_in_runs(wanted, conds)? } else { rows_in_runs(wanted, like.joins, conds, false)? }
-            return (rows, next)
+            let rows = if left_out { left_in_runs(wanted, like)? } else { rows_in_runs(wanted, like, false)? }
+            return (meeting(rows, like.either)?, next)
         },
         .Err(e) => if e != sql.Error.Internal { fail e },
     }
+    match_scan(r, left_out, after)?
+}
+
+/// A page of matches read without the full-text index: the files in id order, with the name
+/// words matched by LIKE and then checked as words. For a word in more paths than the engine
+/// can hold, which is in most paths anyway.
+priv fn match_scan(q: Query, left_out: bool, after: i64) -> (Vec<MatchRow>, i64) needs { sql.Db } fails { sql.Error, BadQuery } {
+    let like = search_plan(q, true, left_out)?
     let conds = like.conds.clone()
     conds.push(sql"f.id > $after")
     let filter = sql.where_all(conds)
-    let from = sql.unsafe_raw("$table f NOT INDEXED")
-    let content = sql.unsafe_raw(if left_out { "0" } else { "f.content_id" })
-    let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, $content AS content_id FROM $from $filter ORDER BY f.id LIMIT $max".query_as<MatchRow>()?
+    let from = sql.unsafe_raw(if left_out { "left_out f NOT INDEXED" } else { "files f NOT INDEXED" })
+    let cols = match_cols(left_out, like.alt.clone())
+    let max = MATCH_PAGE
+    let rows = sql"SELECT $cols FROM $from $filter ORDER BY f.id LIMIT $max".query_as<MatchRow>()?
     let next = if rows.len().to_i64() < max { 0 } else { rows[rows.len() - 1].id }
-    (words_only(rows, like.words), next)
+    (meeting(words_only(rows, like.words), like.either)?, next)
+}
+
+/// The rows that meet every group checked in Spoon (see `SearchPlan.either`): a row meets one
+/// by its other terms (its `alt` bit), by one of the group's names, or by a piece of its
+/// content on one of the group's discs.
+priv fn meeting(move rows: Vec<MatchRow>, either: [Either]) -> Vec<MatchRow> needs { sql.Db } fails { sql.Error } {
+    if either.is_empty() { return rows }
+    let ids: Vec<i64> = []
+    if (either.any { e => !e.discs.is_empty() }) { for r in rows { ids.push(r.content_id) } }
+    let pieces = pieces_by_content(ids)?
+    let out: Vec<MatchRow> = []
+    for r in move rows {
+        let all = true
+        let bits = r.alt
+        for e in either {
+            let met = bits % 2 == 1
+            bits = bits / 2
+            if met { continue }
+            let found = false
+            for name in e.names { if has_name(r.path, name) { found = true } }
+            if !found && !e.discs.is_empty() {
+                for p in pieces.lookup(r.content_id) ?? [] { if e.discs.contains(p.disc_id) { found = true } }
+            }
+            if !found { all = false }
+        }
+        if all { out.push(move r) }
+    }
+    out
 }
 
 /// Sorted ids split into runs of near neighbours: each is read as one id range, and the rows
@@ -819,13 +949,14 @@ priv const RUN_GAP: i64 = 32
 priv const RUN_SPAN: i64 = 20000
 
 /// The files with these ids (or with `by_content`, these content ids) that meet `conds`.
-priv fn rows_in_runs(ids: [i64], joins: sql.Query, conds: [sql.Query], by_content: bool) -> Vec<MatchRow> needs { sql.Db } fails { sql.Error } {
+priv fn rows_in_runs(ids: [i64], plan: SearchPlan, by_content: bool) -> Vec<MatchRow> needs { sql.Db } fails { sql.Error } {
     let want: Set<i64> = Set.new()
     for i in ids { want.insert(i) }
     let out: Vec<MatchRow> = []
+    let cols = match_cols(false, plan.alt.clone())
     for (lo, hi) in id_runs(ids) {
         let these: Vec<sql.Query> = []
-        for c in conds { these.push(c.clone()) }
+        for c in plan.conds { these.push(c.clone()) }
         let from = if by_content {
             these.push(sql"f.content_id BETWEEN $lo AND $hi")
             sql.frag("files f INDEXED BY files_content")
@@ -834,7 +965,7 @@ priv fn rows_in_runs(ids: [i64], joins: sql.Query, conds: [sql.Query], by_conten
             sql.frag("files f NOT INDEXED")
         }
         let filter = sql.where_all(these)
-        let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.content_id AS content_id FROM $from $joins $filter".query_as<MatchRow>()?
+        let rows = sql"SELECT $cols FROM $from $filter".query_as<MatchRow>()?
         for r in move rows {
             if want.contains(if by_content { r.content_id } else { r.id }) { out.push(move r) }
         }
@@ -843,151 +974,147 @@ priv fn rows_in_runs(ids: [i64], joins: sql.Query, conds: [sql.Query], by_conten
 }
 
 /// The left-out files with these ids that meet `conds`.
-priv fn left_in_runs(ids: [i64], conds: [sql.Query]) -> Vec<MatchRow> needs { sql.Db } fails { sql.Error } {
+priv fn left_in_runs(ids: [i64], plan: SearchPlan) -> Vec<MatchRow> needs { sql.Db } fails { sql.Error } {
     let want: Set<i64> = Set.new()
     for i in ids { want.insert(i) }
     let out: Vec<MatchRow> = []
+    let cols = match_cols(true, plan.alt.clone())
     for (lo, hi) in id_runs(ids) {
         let these: Vec<sql.Query> = []
-        for c in conds { these.push(c.clone()) }
+        for c in plan.conds { these.push(c.clone()) }
         these.push(sql"f.id BETWEEN $lo AND $hi")
         let filter = sql.where_all(these)
-        let rows = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, 0 AS content_id FROM left_out f NOT INDEXED $filter".query_as<MatchRow>()?
+        let rows = sql"SELECT $cols FROM left_out f NOT INDEXED $filter".query_as<MatchRow>()?
         for r in move rows { if want.contains(r.id) { out.push(move r) } }
     }
     out
 }
 
-/// The rows whose paths have every word, for reads that matched words with LIKE.
-priv fn words_only(move rows: Vec<MatchRow>, words: [str]) -> Vec<MatchRow> {
-    if words.is_empty() { return rows }
+/// The rows whose paths have every name, for reads that matched names with LIKE.
+priv fn words_only(move rows: Vec<MatchRow>, names: [str]) -> Vec<MatchRow> {
+    if names.is_empty() { return rows }
     let out: Vec<MatchRow> = []
     for r in move rows {
         let all = true
-        for w in words { if !starts_a_word(r.path, w) { all = false } }
+        for n in names { if !has_name(r.path, n) { all = false } }
         if all { out.push(move r) }
     }
     out
 }
 
-/// The engine cannot join a word that matches about a million paths (and paging through its
-/// matches rereads them from the start). Such a word is in most paths anyway, so this reads
-/// the files in order, through the indexes the other terms use, and checks each path for the
-/// words here.
-priv fn search_by_scan(q: Query, limit: i64, left_out: bool) -> Vec<Hit> needs { sql.Db } fails { sql.Error, BadQuery } {
-    let like = search_plan(q, true, left_out)?
-    let table = sql.unsafe_raw(if left_out { "left_out f" } else { "files f" })
-    let hits: Vec<Hit> = []
-    let after: i64 = 0
-    loop {
-        let these = like.conds.clone()
-        these.push(sql"f.id > $after")
-        let page = hits_where(table, like.joins, these, LIKE_PAGE, left_out)?
-        if page.is_empty() { break }
-        for h in move page {
-            if h.id > after { after = h.id }
-            let all = true
-            for w in like.words { if !starts_a_word(h.path, w) { all = false } }
-            if all { hits.push(move h) }
-        }
-        if hits.len().to_i64() >= limit { break }
-    }
-    hits.sort_by { a, b => a.id.cmp(b.id) }
-    if hits.len().to_i64() > limit { hits.truncate(limit.to_u64()) }
-    hits.sort_by { a, b => if a.drive != b.drive { a.drive.cmp(b.drive) } else { a.path.cmp(b.path) } }
-    hits
+/// A group of a search that SQL cannot decide for a row: the row meets it by its other terms
+/// (a bit of `MatchRow.alt`), by one of `names` (see `has_name`), or by a piece of its content
+/// on one of `discs`.
+priv struct Either {
+    names: Vec<str>,
+    discs: Vec<i64>,
 }
 
-/// Files a search that cannot use the full-text index reads at a time.
-priv const LIKE_PAGE: i64 = 5000
-
-/// A search as joins and conditions on `files f`, and the name words every file must have.
-/// With `like`, names are matched with LIKE instead of the full-text index; the words then
-/// still need `starts_a_word`.
+/// A search as conditions on `files f`, and the names (words or quoted phrases) every file
+/// must have. With `like`, names are matched with LIKE instead of the full-text index; LIKE
+/// finds a name anywhere in a path, so the rows then still need `has_name`.
+///
+/// A group that names a disc is never a condition: SQL cannot say "on one of these discs"
+/// without a set of everything on them. With `like`, neither is a group with a name beside
+/// other things, beyond the LIKE that narrows the rows. Such groups are in `either`, `alt`
+/// gives each row a bit per group, set when the row meets the group's other terms, and
+/// `meeting` checks the rest.
 priv struct SearchPlan {
     words: Vec<str>,
-    joins: sql.Query,
     conds: Vec<sql.Query>,
+    either: Vec<Either>,
+    alt: sql.Query,
 }
 
 priv fn search_plan(q: Query, like: bool, left_out: bool) -> SearchPlan needs { sql.Db } fails { sql.Error, BadQuery } {
     let words: Vec<str> = []
-    let joins = sql.frag("")
-    let n_joins: u64 = 0
     let conds: Vec<sql.Query> = []
+    let either: Vec<Either> = []
+    let alt = sql.frag("0")
+    let bit: i64 = 1
     for g in q.groups {
         if g.len() == 1 && g[0].field == Field.Name {
-            if like {
-                for w in g[0].value.split(" ") {
-                    if w.trim().is_empty() { continue }
-                    words.push(w.trim().clone())
-                    conds.push(name_like(w.trim()))
-                }
-            } else {
-                words.push(g[0].value.clone())
-            }
-            continue
-        }
-        if g.len() == 1 && g[0].field == Field.Disc && !left_out {
-            let id = disc_id(g[0].value)?
-            let dp = sql.unsafe_raw("dp$n_joins")
-            joins = sql"$joins JOIN (SELECT DISTINCT content_id FROM pieces WHERE disc_id = $id) $dp ON $dp.content_id = f.content_id"
-            n_joins += 1
+            words.push(g[0].value.clone())
+            if like { conds.push(name_like(g[0].value)) }
             continue
         }
         let ors: Vec<sql.Query> = []
-        for t in g { ors.push(if like && t.field == Field.Name { name_like(t.value) } else { term_sql(t, left_out)? }) }
-        conds.push(sql.or_all(ors))
+        let names: Vec<str> = []
+        let discs: Vec<i64> = []
+        for t in g {
+            if t.field == Field.Disc && !left_out {
+                discs.push(disc_id(t.value)?)
+            } else if t.field == Field.Name && like {
+                names.push(t.value.clone())
+            } else {
+                ors.push(term_sql(t, left_out)?)
+            }
+        }
+        if names.is_empty() && discs.is_empty() {
+            conds.push(sql.or_all(ors))
+            continue
+        }
+        if either.len() >= 30 { fail BadQuery { reason: "That search has OR in too many places." } }
+        if !ors.is_empty() { alt = sql"$alt + (CASE WHEN ${sql.or_all(ors)} THEN $bit ELSE 0 END)" }
+        if discs.is_empty() {
+            // Narrows the rows read; `meeting` then checks the names as words.
+            let loose = ors.clone()
+            for n in names { loose.push(name_like(n)) }
+            conds.push(sql.or_all(loose))
+        }
+        either.push(Either { names, discs })
+        bit = bit * 2
     }
-    SearchPlan { words, joins, conds }
+    SearchPlan { words, conds, either, alt }
 }
 
-/// Paths that hold `word` anywhere, ignoring ASCII case.
-priv fn name_like(word: str) -> sql.Query {
-    let pat = "%${word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
-    sql"f.path LIKE $pat ESCAPE '\\'"
+/// Paths that hold each word of `name` somewhere, ignoring ASCII case: every path `has_name`
+/// accepts, and more.
+priv fn name_like(name: str) -> sql.Query {
+    let all: Vec<sql.Query> = []
+    for w in words_of(name) {
+        // A word has no `%` or `_` to escape.
+        let pat = "%$w%"
+        all.push(sql"f.path LIKE $pat")
+    }
+    if all.is_empty() { return sql.frag("1 = 1") }
+    sql.and_all(all)
 }
 
-/// Whether a word of `path` starts with `word`, ignoring ASCII case, as the full-text index
-/// matches it. Words are runs of letters and digits; any non-ASCII byte counts as a letter.
-pub fn starts_a_word(path: str, word: str) -> bool {
-    let p = ascii_lower(path)
-    let w = ascii_lower(word)
-    if w.is_empty() { return true }
-    let at: u64 = 0
-    loop {
-        let i = p.find_from(w, at) ?? std.u64.MAX
-        if i == std.u64.MAX { return false }
-        if i == 0 || !word_byte(p.byte(i - 1)) { return true }
-        at = i + 1
+/// The words of `s`, lowered: runs of letters and digits (see `word_byte`).
+priv fn words_of(s: str) -> Vec<str> {
+    let low = ascii_lower(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..low.len() + 1 {
+        if i < low.len() && word_byte(low.byte(i)) { continue }
+        if i > start {
+            let w: str = low[start..i]
+            out.push(w.clone())
+        }
+        start = i + 1
     }
+    out
+}
+
+/// Whether `path` has `name` as the full-text index matches it: the name's words in a row,
+/// the last of them as the start of a word. `IMG_1234` finds `IMG-1234.JPG`, and `note`
+/// finds `notes.txt` but not `footnote.txt`.
+pub fn has_name(path: str, name: str) -> bool {
+    let want = words_of(name)
+    if want.is_empty() { return true }
+    let have = words_of(path)
+    if have.len() < want.len() { return false }
+    let last = want.len() - 1
+    for at in 0..have.len() - last {
+        let all = have[at + last].starts_with(want[last])
+        for j in 0..last { if have[at + j] != want[j] { all = false } }
+        if all { return true }
+    }
+    false
 }
 
 priv fn word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80 }
-
-/// The first `limit` files of `from` that meet every condition, with where their bytes are.
-/// With `left_out`, `from` is the files left out of drives' copies, which have no bytes
-/// anywhere: their state says why they were left out.
-priv fn hits_where(from: sql.Query, joins: sql.Query, conds: [sql.Query], limit: i64, left_out: bool) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
-    let filter = sql.where_all(conds)
-    if left_out {
-        return sql"""
-SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, 'skip:' || f.kind AS state, '' AS discs, '' AS stage
-FROM (SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.kind AS kind FROM $from $joins $filter ORDER BY f.id LIMIT $limit) f
-JOIN drives d ON d.id = f.drive_id ORDER BY d.label, f.path
-""".query_as<Hit>()?
-    }
-    let picked = sql"SELECT f.id AS id, f.drive_id AS drive_id, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, f.content_id AS content_id FROM $from $joins $filter ORDER BY f.id LIMIT $limit"
-    sql"""
-SELECT f.id AS id, d.label AS drive, f.path AS path, f.size AS size, f.mtime_ns AS mtime_ns, c.state AS state,
-  COALESCE(group_concat(DISTINCT dc.label), '') AS discs, COALESCE(c.stage_path, '') AS stage
-FROM ($picked) f
-JOIN drives d ON d.id = f.drive_id JOIN contents c ON c.id = f.content_id
-LEFT JOIN pieces p ON p.content_id = c.id
-LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
-GROUP BY f.id ORDER BY d.label, f.path
-""".query_as<Hit>()?
-}
 
 /// The drive labelled `label`, and the partitions named after it (`HDD-007` gives HDD-007.1,
 /// HDD-007.2, … but not HDD-0071).
@@ -1024,10 +1151,8 @@ priv fn term_sql(t: Term, left_out: bool) -> sql.Query needs { sql.Db } fails { 
             let ids = drive_ids(t.value)?
             sql"f.drive_id IN ${sql.list(ids)}"
         },
-        .Disc => {
-            let id = disc_id(t.value)?
-            sql"f.content_id IN (SELECT content_id FROM pieces WHERE disc_id = $id)"
-        },
+        // `search_plan` looks discs up beside the rows a page reads; only `left_out` gets here.
+        .Disc => sql.frag("0 = 1"),
         .Kind => sql"f.ext IN ${sql.list(exts_for_kind(t.value))}",
         .Ext => {
             let e = t.value.clone()
@@ -1250,13 +1375,13 @@ test "searches filter by drive, disc, type, size and dates, with OR" {
             let a: Vec<str> = []
             for h in search(text, 50)? { a.push(h.path.clone()) }
             let b: Vec<str> = []
-            for h in search_by_scan(parse_query(text)?, 50, false)? { b.push(h.path.clone()) }
-            assert a == b
+            let (rows, next) = match_scan(parse_query(text)?, false, 0)?
+            for h in hits_of(rows, false)? { b.push(h.path.clone()) }
+            assert a == b && next == 0
         }
-        assert search_by_scan(parse_query("beach")?, 1, false)?.len() == 1
-        assert starts_a_word("Photos/2019/IMG_1.JPG", "img")
-        assert !starts_a_word("Photos/profile.txt", "file")
-        assert starts_a_word("a/b_file.txt", "file")
+        assert search("beach", 1)?.len() == 1
+        assert has_name("Photos/2019/IMG_1.JPG", "img") && has_name("Photos/2019/IMG_1.JPG", "IMG-1") && has_name("a/b_file.txt", "file")
+        assert !has_name("Photos/profile.txt", "file") && !has_name("Photos/1/IMG.JPG", "img_1") && !has_name("a/img.txt", "img txt b")
         let tape = search("tape", 5)?
         assert tape[0].discs == "DISC-0001"
         assert tape[0].mtime_ns == y2015
@@ -1265,6 +1390,15 @@ test "searches filter by drive, disc, type, size and dates, with OR" {
         let nodisc: Option<Vec<Hit>> = try search("disc:DISC-0009", 5)
         assert nodisc.is_none()
         assert search("   ", 5)?.is_empty()
+        // Discs beside other things, and a file with pieces on two of the discs asked for.
+        let _ = sql"INSERT INTO discs(label, state, capacity, created_at) VALUES('DISC-0002', 'burned', 1, 'x')".exec()?
+        let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path) SELECT 2, content_id, 2, 2, 0, size, 'x' FROM files WHERE path LIKE 'Video/%' OR path LIKE 'Photos/beach.JPG'".exec()?
+        assert hit_paths("disc:DISC-0001 OR disc:DISC-0002")? == ["HDD-001/Notes/todo.md", "HDD-001/Photos/beach.JPG", "HDD-002/Video/tape.mov"]
+        assert hit_paths("disc:DISC-0001 disc:DISC-0002")? == ["HDD-002/Video/tape.mov"]
+        assert hit_paths("disc:DISC-0002 OR notes")? == ["HDD-001/Notes/old.txt", "HDD-001/Notes/todo.md", "HDD-001/Photos/beach.JPG", "HDD-002/Video/tape.mov"]
+        assert hit_paths("disc:DISC-0001 OR type:image disc:DISC-0002 OR size:<150")? == ["HDD-001/Photos/beach.JPG", "HDD-002/Video/tape.mov"]
+        assert hit_paths("beach disc:DISC-0002 OR type:video")? == ["HDD-001/Photos/beach.JPG"]
+        assert hit_paths("skipped:yes disc:DISC-0002 OR ext:md")? == ["HDD-001/Notes/todo.md", "HDD-001/Photos/beach.JPG", "HDD-002/Video/tape.mov"]
         // A physical drive's name finds its partitions, and only them.
         for (label, path) in [("HDD-007.1", "System/a.txt"), ("HDD-007.12", "Photos/b.txt"), ("HDD-0071", "Other/c.txt"), ("HDD-007.01", "Odd/d.txt")] {
             let d = begin_drive(label, "/Volumes/$label", no_volume_id(), "")?
@@ -1273,6 +1407,34 @@ test "searches filter by drive, disc, type, size and dates, with OR" {
         assert hit_paths("drive:hdd-007 ext:txt")? == ["HDD-007.1/System/a.txt", "HDD-007.12/Photos/b.txt"]
         assert hit_paths("drive:HDD-007.12")? == ["HDD-007.12/Photos/b.txt"]
         assert hit_paths("drive:HDD-0071")? == ["HDD-0071/Other/c.txt"]
+    }
+}
+
+test "a name finds the same files through the index, a disc's pieces and a scan" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let a = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
+        for p in ["Photos/IMG-1234.JPG", "Photos/IMG_1234.JPG", "Old/1234/IMG.txt", "beach/footnotes.txt", "beach/notes.txt", "Video/beach.mov"] {
+            let _ = record_file(a.id, p, 10, 0, plain_file(), hash_bytes(std.bytes.of_str(p)), "/s/$p", "HDD-001/$p")?
+        }
+        let _ = sql"INSERT INTO discs(label, state, capacity, created_at) VALUES('DISC-0001', 'verified', 1, 'x')".exec()?
+        let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path) SELECT 1, content_id, 0, 1, 0, size, 'x' FROM files".exec()?
+        // Punctuation in a name separates words, whatever the path has between them; a name
+        // beside OR matches at the start of a word, as a name alone does.
+        let cases: Vec<(str, Vec<str>)> = [
+            ("IMG_1234", ["HDD-001/Photos/IMG-1234.JPG", "HDD-001/Photos/IMG_1234.JPG"]),
+            ("beach notes OR type:video", ["HDD-001/Video/beach.mov", "HDD-001/beach/notes.txt"]),
+            ("notes OR 1234", ["HDD-001/Old/1234/IMG.txt", "HDD-001/Photos/IMG-1234.JPG", "HDD-001/Photos/IMG_1234.JPG", "HDD-001/beach/notes.txt"]),
+            ("photos note OR img", ["HDD-001/Photos/IMG-1234.JPG", "HDD-001/Photos/IMG_1234.JPG"]),
+        ]
+        for (text, want) in cases {
+            assert hit_paths(text)? == want
+            assert hit_paths("disc:DISC-0001 $text")? == want
+            let scanned: Vec<str> = []
+            let (rows, next) = match_scan(parse_query(text)?, false, 0)?
+            for h in hits_of(rows, false)? { scanned.push("${h.drive}/${h.path}") }
+            assert scanned == want && next == 0
+        }
     }
 }
 

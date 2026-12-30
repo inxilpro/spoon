@@ -86,27 +86,53 @@ priv struct RestorePiece {
     target: u64, label: str, disc_path: str, offset: u64, length: u64, sha256: str,
 }
 
+@derive(sql.Row)
+priv struct RestoreFile { id: i64, path: str, mtime_ns: i64, content_id: i64, size: i64 }
+
 /// Page by original files, not joined rows: even a split file at the end
 /// of a page comes with all its ranges. Coasters never participate.
+///
+/// Each file gets a row per verified piece of its verified content on a verified disc, in
+/// offset order, or one row without a disc when it has none. The pieces and contents are
+/// looked up apart from the files (see lookup.blood).
 priv fn restore_page(did: i64, path: str, folder: i64, after: i64) -> Vec<RestoreRow> needs { sql.Db } fails { sql.Error } {
-    sql"""
-WITH selected AS (
-  SELECT id, path, mtime_ns, content_id, size FROM files
-  WHERE drive_id = $did AND id > $after AND
-    (path = $path OR ($folder = 1 AND substr(path, 1, length($path)) = $path))
-  ORDER BY id LIMIT $PAGE_ROWS
-)
-SELECT f.id, f.path, f.mtime_ns, f.content_id, f.size, COALESCE(c.sha256, '') AS sha256,
-  COALESCE(d.label, '') AS label, COALESCE(p.disc_path, '') AS disc_path,
-  COALESCE(p.offset, 0) AS offset, COALESCE(p.length, 0) AS length,
-  CASE WHEN p.part = 0 THEN c.sha256 ELSE COALESCE(p.sha256, '') END AS piece_sha
-FROM selected f
-LEFT JOIN contents c ON c.id = f.content_id AND c.state = 'verified' AND c.size = f.size
-LEFT JOIN pieces p ON p.content_id = c.id AND p.verified = 1
-  AND p.disc_id IN (SELECT id FROM discs WHERE state = 'verified')
-LEFT JOIN discs d ON d.id = p.disc_id
-ORDER BY f.id, p.offset
-""".query_as<RestoreRow>()?
+    let files = sql"""
+SELECT id, path, mtime_ns, content_id, size FROM files
+WHERE drive_id = $did AND id > $after AND
+  (path = $path OR ($folder = 1 AND substr(path, 1, length($path)) = $path))
+ORDER BY id LIMIT $PAGE_ROWS
+""".query_as<RestoreFile>()?
+    let ids: Vec<i64> = []
+    for f in files { ids.push(f.content_id) }
+    let contents = contents_by_id(ids)?
+    let pieces = pieces_by_content(ids)?
+    let discs = disc_names()?
+    let out: Vec<RestoreRow> = []
+    for f in files {
+        let none = RestoreRow { id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, content_id: f.content_id, size: f.size, sha256: "", label: "", disc_path: "", offset: 0, length: 0, piece_sha: "" }
+        let .Some(c) = contents.lookup(f.content_id) else { out.push(none); continue }
+        if c.state != "verified" || c.size != f.size { out.push(none); continue }
+        let on: Vec<RestoreRow> = []
+        for p in pieces.lookup(c.id) ?? [] {
+            if p.verified != 1 { continue }
+            let .Some(d) = discs.lookup(p.disc_id) else { continue }
+            if d.state != "verified" { continue }
+            on.push(RestoreRow {
+                id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, content_id: f.content_id, size: f.size, sha256: c.sha256.clone(),
+                label: d.label.clone(), disc_path: p.disc_path.clone(), offset: p.offset, length: p.length,
+                piece_sha: if p.part == 0 { c.sha256.clone() } else { p.sha256.clone() },
+            })
+        }
+        if on.is_empty() {
+            none.sha256 = c.sha256.clone()
+            out.push(none)
+            continue
+        }
+        // `pieces_by_content` gives a content's pieces in the order they were planned.
+        on.sort_by { a, b => a.offset.cmp(b.offset) }
+        for r in move on { out.push(move r) }
+    }
+    out
 }
 
 /// A part can be cut again without changing its part number. Only offsets

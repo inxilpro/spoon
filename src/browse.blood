@@ -79,6 +79,27 @@ pub struct FileRow {
 @derive(sql.Row)
 priv struct IdFileRow { id: i64, name: str, size: i64, state: str, discs: str, stage: str }
 
+@derive(sql.Row)
+priv struct WaitingDrive { id: i64, label: str, source: str }
+
+/// A file picked for a listing, before its content says where its bytes are.
+@derive(sql.Row)
+priv struct PickedFile { id: i64, name: str, size: i64, content_id: i64 }
+
+/// The listing rows of `picked`, in its order. A file's content is looked up apart from the
+/// pick (see lookup.blood).
+priv fn file_rows(picked: [PickedFile]) -> Vec<FileRow> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for f in picked { ids.push(f.content_id) }
+    let held = held_of(ids)?
+    let out: Vec<FileRow> = []
+    for f in picked {
+        let .Some(w) = held.lookup(f.content_id) else { continue }
+        out.push(FileRow { name: f.name.clone(), size: f.size, state: w.state.clone(), discs: w.discs.clone(), stage: w.stage.clone() })
+    }
+    out
+}
+
 @derive(sql.Row, Eq, Show)
 pub struct SkippedRow {
     pub path: str,
@@ -150,13 +171,14 @@ FROM discs ORDER BY id DESC
     let next = next_disc()?
     let pending = match next { .Some(d) => d.label.clone(), .None => "" }
     let pending_state = match next { .Some(d) => d.state.clone(), .None => "" }
-    let waiting = sql"""
-SELECT d.id AS id, d.label AS label, d.source AS source, count(*) AS problems
-FROM drives d JOIN skipped s ON s.drive_id = d.id
-WHERE d.state = 'ingesting' AND d.pass_done = 1 AND s.kind IN ('failed', 'unreadable', 'damaged')
-GROUP BY d.id ORDER BY d.label
-""".query_as<Unread>()?
     let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable', 'damaged') GROUP BY drive_id".query_as<DriveUnread>()?
+    // Drives whose copy finished a pass with items it could not read.
+    let waiting: Vec<Unread> = []
+    for d in sql"SELECT id, label, source FROM drives WHERE state = 'ingesting' AND pass_done = 1 ORDER BY label".query_as<WaitingDrive>()? {
+        for u in unread {
+            if u.drive_id == d.id && u.n > 0 { waiting.push(Unread { id: d.id, label: d.label.clone(), source: d.source.clone(), problems: u.n }) }
+        }
+    }
     let picked = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind = 'picked' GROUP BY drive_id".query_as<DriveUnread>()?
     let recent = sql"""
 SELECT d.label AS label, d.state AS state, d.files AS files, d.bytes AS bytes,
@@ -187,8 +209,9 @@ priv fn char_len(s: str) -> i64 {
 
 /// The folders query groups the files table directly: the engine keeps every row of a derived
 /// table, and the paths under a drive's root pass its 128 MiB limit at about a million files.
-/// The files query picks the folder's files through the (drive_id, path) index first and joins
-/// only those; joining first makes the engine scan every content row.
+/// It keeps every group too, so a folder with more folders inside it than the engine can hold
+/// is counted by `folders_by_page` instead. The files query picks the folder's files through
+/// the (drive_id, path) index, and `file_rows` looks up where their bytes are (see lookup.blood).
 /// With `ignored` false, the items skip rules and notes left out are counted but not listed;
 /// what the person left out always shows.
 pub fn list_folder(drive_id: i64, prefix: str, ignored: bool) -> Listing needs { sql.Db } fails { sql.Error } {
@@ -196,23 +219,22 @@ pub fn list_folder(drive_id: i64, prefix: str, ignored: bool) -> Listing needs {
     let all: i64 = if ignored { 1 } else { 0 }
     let from = char_len(prefix) + 1
     let max = LIST_MAX
-    let folders = sql"""
+    let grouped = try sql"""
 SELECT substr(path, $from, instr(substr(path, $from), '/') - 1) AS name, count(*) AS files, sum(size) AS bytes
 FROM files
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') > 0
 GROUP BY name ORDER BY name LIMIT $max
-""".query_as<FolderRow>()?
-    let files = sql"""
-SELECT substr(f.path, $from) AS name, f.size AS size, c.state AS state,
-  COALESCE(group_concat(DISTINCT dc.label), '') AS discs, COALESCE(c.stage_path, '') AS stage
-FROM (SELECT id, path, size, content_id FROM files
-  WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
-  ORDER BY path LIMIT $max) f
-JOIN contents c ON c.id = f.content_id
-LEFT JOIN pieces p ON p.content_id = c.id
-LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
-GROUP BY f.id ORDER BY f.path
-""".query_as<FileRow>()?
+""".query_as<FolderRow>()
+    let folders: Vec<FolderRow> = match move grouped {
+        .Ok(rows) => rows,
+        .Err(e) => if e == sql.Error.Internal { folders_by_page(drive_id, prefix)? } else { fail e },
+    }
+    let picked = sql"""
+SELECT id, substr(path, $from) AS name, size, content_id FROM files
+WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
+ORDER BY path LIMIT $max
+""".query_as<PickedFile>()?
+    let files = file_rows(picked)?
     let skipped = sql"""
 SELECT path, kind, reason, files, bytes FROM skipped
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
@@ -226,6 +248,37 @@ WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged') ORDER
     let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged', 'picked', 'kept')".scalar<i64>()?
     let unread_mark = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable', 'damaged')".scalar<i64>()?
     Listing { folders, files, skipped, unread, ignored, unread_mark }
+}
+
+/// `list_folder`'s folders counted in Spoon, from the paths under `prefix` read a page at a
+/// time in path order. The engine holds every group of a GROUP BY in memory, and a folder
+/// with some hundreds of thousands of folders directly inside it passes its limit.
+priv fn folders_by_page(drive_id: i64, prefix: str) -> Vec<FolderRow> needs { sql.Db } fails { sql.Error } {
+    let (lo, hi) = prefix_range(prefix)
+    let out: Vec<FolderRow> = []
+    let after = lo
+    loop {
+        // No file's path is the folder's own, so `>` leaves nothing out of the first page.
+        let page = sql"SELECT drive_id, path, size FROM files WHERE drive_id = $drive_id AND path > $after AND path < $hi ORDER BY path LIMIT $PAGE_ROWS".query_as<FileOf>()?
+        for f in page {
+            let rest: str = f.path[prefix.len()..]
+            let cut = rest.find("/") ?? std.u64.MAX
+            if cut == std.u64.MAX { continue }
+            let name: str = rest[..cut]
+            // A folder's paths share `name/`, so they come together.
+            if !out.is_empty() && out[out.len() - 1].name == name {
+                out[out.len() - 1].files += 1
+                out[out.len() - 1].bytes += f.size
+            } else {
+                out.push(FolderRow { name: name.clone(), files: 1, bytes: f.size })
+            }
+        }
+        if page.len().to_i64() < PAGE_ROWS { break }
+        after = page[page.len() - 1].path.clone()
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    if out.len().to_i64() > LIST_MAX { out.truncate(LIST_MAX.to_u64()) }
+    out
 }
 
 /// A search shows the drive tree filtered to its matches instead of a flat list once it finds
@@ -347,20 +400,12 @@ pub fn MatchTree.listing(t: MatchTree, drive_id: i64, prefix: str) -> Listing ne
     let ids = t.here.lookup(key) ?? []
     let want: Set<i64> = Set.new()
     for i in ids { want.insert(i) }
+    let picked: Vec<PickedFile> = []
     for (lo, hi) in id_runs(ids) {
-        let rows = sql"""
-SELECT f.id AS id, substr(f.path, $from) AS name, f.size AS size, c.state AS state,
-  COALESCE(group_concat(DISTINCT dc.label), '') AS discs, COALESCE(c.stage_path, '') AS stage
-FROM (SELECT id, path, size, content_id FROM files NOT INDEXED WHERE id BETWEEN $lo AND $hi) f
-JOIN contents c ON c.id = f.content_id
-LEFT JOIN pieces p ON p.content_id = c.id
-LEFT JOIN discs dc ON dc.id = p.disc_id AND dc.state <> 'coaster'
-GROUP BY f.id
-""".query_as<IdFileRow>()?
-        for r in rows {
-            if want.contains(r.id) { out.files.push(FileRow { name: r.name.clone(), size: r.size, state: r.state.clone(), discs: r.discs.clone(), stage: r.stage.clone() }) }
-        }
+        let rows = sql"SELECT id, substr(path, $from) AS name, size, content_id FROM files NOT INDEXED WHERE id BETWEEN $lo AND $hi".query_as<PickedFile>()?
+        for r in move rows { if want.contains(r.id) { picked.push(move r) } }
     }
+    out.files = file_rows(picked)?
     let left = t.here_left.lookup(key) ?? []
     let skipped: Set<i64> = Set.new()
     for i in left { skipped.insert(i) }
@@ -447,6 +492,10 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
         assert zoe.files.len() == 1
         assert zoe.files[0].name == "é.txt"
         assert zoe.folders[0].name == "sub"
+        // Counting the folders from pages of paths gives what the engine's grouping gives.
+        for prefix in ["", "Photos/", "Zoë/", "Photos/2019/"] {
+            assert folders_by_page(d.id, prefix)? == list_folder(d.id, prefix, false)?.folders
+        }
     }
 }
 

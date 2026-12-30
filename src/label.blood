@@ -158,10 +158,11 @@ pub fn drives_on_disc(label: str) -> Vec<i64> needs { sql.Db } fails { sql.Error
 
 /// How many files from each drive have bytes on disc `disc_id`, by drive id.
 ///
-/// bsqlite holds one side of a join between a disc's pieces and the files table in memory,
-/// even for a page of pieces, which on a catalog of millions of files passes its 128 MiB
-/// limit. So this reads every piece in id order, keeping the disc's contents in a set, then
-/// every file in id order, counting those that use one: two scans by row id, a page at a time.
+/// The catalog engine holds one side of a join between a disc's pieces and the files table in
+/// memory, even for a page of pieces, which on a catalog of millions of files passes its
+/// 128 MiB limit (see lookup.blood). So this reads every piece in id order, keeping the
+/// disc's contents in a set, then every file in id order, counting those that use one: two
+/// scans by row id, a page at a time.
 priv fn files_on_disc(disc_id: i64) -> Map<i64, i64> needs { sql.Db } fails { sql.Error } {
     let on_disc: Set<i64> = Set.new()
     let after: i64 = 0

@@ -36,8 +36,9 @@ pub fn disc_label(id: i64) -> str {
     "DISC-$pad$n"
 }
 
-/// Rows per query when reading a big table. bsqlite caps one query's result at 128 MiB, which a
-/// disc's worth of small files with long paths can pass.
+/// Rows per query when reading a big table. The catalog engine holds all a statement reads in
+/// memory and fails past 128 MiB (see lookup.blood), which a disc's worth of small files with
+/// long paths can pass.
 pub const PAGE_ROWS: i64 = 5000
 
 pub fn queued_items() -> Vec<Item> needs { sql.Db } fails { sql.Error } {
@@ -222,16 +223,20 @@ pub fn pieces_of(disc_id: i64) -> Vec<PieceRow> needs { sql.Db } fails { sql.Err
     let out: Vec<PieceRow> = []
     let after: i64 = 0
     loop {
-        let page = sql"""
-SELECT p.id, p.content_id, p.part, p.parts, p.offset, p.length, p.disc_path, p.sha256,
-  c.sha256 AS content_sha256, c.blake3 AS content_blake3, c.size AS content_size,
-  COALESCE(c.stage_path, '') AS stage_path
-FROM pieces p JOIN contents c ON c.id = p.content_id
-WHERE p.disc_id = $disc_id AND p.id > $after ORDER BY p.id LIMIT $PAGE_ROWS
-""".query_as<PieceRow>()?
+        let page = pieces_page([disc_id], after)?
         if page.is_empty() { break }
         after = page[page.len() - 1].id
-        for p in move page { out.push(p) }
+        let ids: Vec<i64> = []
+        for p in page { ids.push(p.content_id) }
+        let contents = contents_by_id(ids)?
+        for p in move page {
+            let .Some(c) = contents.lookup(p.content_id) else { continue }
+            out.push(PieceRow {
+                id: p.id, content_id: p.content_id, part: p.part, parts: p.parts, offset: p.offset, length: p.length,
+                disc_path: p.disc_path, sha256: p.sha256, content_sha256: c.sha256.clone(), content_blake3: c.blake3.clone(),
+                content_size: c.size, stage_path: c.stage_path.clone(),
+            })
+        }
     }
     out.sort_by { a, b => a.disc_path.cmp(b.disc_path) }
     out
@@ -319,20 +324,50 @@ pub fn covers(ranges: [Range], size: i64) -> bool {
 priv struct LabelRow { id: i64, label: str }
 
 /// Marks every staged drive whose files are all on verified discs as backed up; returns their
-/// labels.
+/// labels. The check and the close are one transaction, so Archive Again cannot reopen a
+/// drive in between.
 pub fn close_done_drives() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let done = try { provide { sql.InTx(tx) } { close_drives_in_tx()? } }
+    match move done {
+        .Err(e) => {
+            let _ = try sql.Db.rollback(tx)
+            fail e
+        },
+        .Ok(labels) => {
+            sql.Db.commit(tx)?
+            labels
+        },
+    }
+}
+
+/// `close_done_drives` inside the caller's transaction.
+priv fn close_drives_in_tx() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now_text()
-    // Check and close in one statement so Archive Again cannot reopen a drive in between.
-    let drives = sql"""
-UPDATE drives SET state = 'backed_up', done_at = $at
-WHERE state = 'staged' AND NOT EXISTS (
-  SELECT 1 FROM files f JOIN contents c ON c.id = f.content_id
-  WHERE f.drive_id = drives.id AND c.state NOT IN ('verified', 'lost')
-) RETURNING id, label
-""".query_as<LabelRow>()?
     let labels: Vec<str> = []
-    for d in drives { labels.push(d.label.clone()) }
+    for d in sql"SELECT id, label FROM drives WHERE state = 'staged' ORDER BY id".query_as<LabelRow>()? {
+        if !all_archived(d.id)? { continue }
+        let id = d.id
+        let _ = sql"UPDATE drives SET state = 'backed_up', done_at = $at WHERE id = $id AND state = 'staged'".exec()?
+        labels.push(d.label.clone())
+    }
     labels
+}
+
+/// Whether every file of a drive has its bytes on verified discs, or lost for good. Reads the
+/// drive's files a page at a time and stops at the first one still waiting.
+priv fn all_archived(drive_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let after: i64 = 0
+    loop {
+        let page = sql"SELECT id, content_id FROM files WHERE drive_id = $drive_id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<FileContent>()?
+        if page.is_empty() { return true }
+        after = page[page.len() - 1].id
+        let ids: Vec<i64> = []
+        for f in page { ids.push(f.content_id) }
+        for c in contents_by_id(ids)?.values_view() {
+            if c.state != "verified" && c.state != "lost" { return false }
+        }
+    }
 }
 
 /// Records a disc as verified: its pieces, then every content whose parts are all on verified
@@ -361,7 +396,7 @@ pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { s
                 let _ = sql"UPDATE contents SET state = 'verified', stage_path = NULL WHERE id = $cid".exec()?
                 if !r.stage_path.is_empty() { files.push(r.stage_path.clone()) }
             }
-            Settled { stage_files: files, drives_done: close_done_drives()? }
+            Settled { stage_files: files, drives_done: close_drives_in_tx()? }
         }
     }
     match move done {
@@ -628,25 +663,21 @@ pub fn lose_disc(label: str, note: str) -> LostDisc needs { sql.Db, std.sys.Cloc
     out
 }
 
-/// One page of the catalog's pieces in id order after `after`: those on disc `disc_id`, with
-/// their contents, and the last piece id read (0 once there are none left).
-///
-/// No joins: on a catalog of millions of files bsqlite can hold one side of a join of pieces
-/// to contents or files in memory, past its 128 MiB limit, even for one page. So this reads
-/// the pieces by row id alone and looks each content up by its id.
+/// One page of disc `disc_id`'s pieces in id order after `after`, with their contents, and
+/// the last piece id read (0 once there are none left).
 priv fn disc_contents(disc_id: i64, after: i64) -> DiscPage needs { sql.Db } fails { sql.Error } {
     let out = DiscPage { rows: [], last: 0 }
-    let pieces = sql"SELECT id, disc_id, content_id, part, parts, offset, length, disc_path FROM pieces WHERE id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PieceAt>()?
+    let pieces = pieces_page([disc_id], after)?
     if pieces.is_empty() { return out }
     out.last = pieces[pieces.len() - 1].id
-    for p in pieces {
-        if p.disc_id != disc_id { continue }
-        let cid = p.content_id
-        let found = sql"SELECT state, size, COALESCE(stage_path, '') AS stage_path FROM contents WHERE id = $cid".query_opt<ContentAt>()?
-        let .Some(c) = found else { continue }
+    let ids: Vec<i64> = []
+    for p in pieces { ids.push(p.content_id) }
+    let contents = contents_by_id(ids)?
+    for p in move pieces {
+        let .Some(c) = contents.lookup(p.content_id) else { continue }
         out.rows.push(DiscContent {
-            piece_id: p.id, part: p.part, parts: p.parts, offset: p.offset, length: p.length, disc_path: p.disc_path.clone(),
-            content_id: cid, state: c.state.clone(), size: c.size, stage_path: c.stage_path.clone(),
+            piece_id: p.id, part: p.part, parts: p.parts, offset: p.offset, length: p.length, disc_path: p.disc_path,
+            content_id: p.content_id, state: c.state.clone(), size: c.size, stage_path: c.stage_path.clone(),
         })
     }
     out
@@ -654,10 +685,6 @@ priv fn disc_contents(disc_id: i64, after: i64) -> DiscPage needs { sql.Db } fai
 
 priv struct DiscPage { rows: Vec<DiscContent>, last: i64 }
 priv struct DiscContent { piece_id: i64, part: i64, parts: i64, offset: i64, length: i64, disc_path: str, content_id: i64, state: str, size: i64, stage_path: str }
-@derive(sql.Row)
-priv struct PieceAt { id: i64, disc_id: i64, content_id: i64, part: i64, parts: i64, offset: i64, length: i64, disc_path: str }
-@derive(sql.Row)
-priv struct ContentAt { state: str, size: i64, stage_path: str }
 
 /// What marking a disc lost did, for the person: which drives to connect again.
 pub fn lost_text(l: LostDisc) -> str {
