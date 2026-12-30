@@ -348,9 +348,9 @@ pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { s
             let after: i64 = 0
             loop {
                 let page = disc_contents(disc_id, after)?
-                if page.is_empty() { break }
-                after = page[page.len() - 1].piece_id
-                for r in move page { if r.state == "packed" { candidates.push(r) } }
+                if page.last == 0 { break }
+                after = page.last
+                for r in move page.rows { if r.state == "packed" { candidates.push(r) } }
             }
             let files: Vec<str> = []
             for r in candidates {
@@ -405,11 +405,14 @@ SELECT content_id, part, parts, offset, length, disc_path FROM pieces WHERE disc
     let after: i64 = 0
     loop {
         let page = disc_contents(disc_id, after)?
-        if page.is_empty() { break }
-        after = page[page.len() - 1].piece_id
-        let whole: Vec<i64> = []
-        for p in page { if p.part == 0 && p.state == "packed" { whole.push(p.content_id) } }
-        if !whole.is_empty() { let _ = sql"UPDATE contents SET state = 'queued' WHERE state = 'packed' AND id IN ${sql.list(whole)}".exec()? }
+        if page.last == 0 { break }
+        after = page.last
+        // One content at a time: the engine scans every content for an IN list.
+        for p in page.rows {
+            if p.part != 0 || p.state != "packed" { continue }
+            let cid = p.content_id
+            let _ = sql"UPDATE contents SET state = 'queued' WHERE id = $cid AND state = 'packed'".exec()?
+        }
     }
 }
 
@@ -578,19 +581,20 @@ pub fn lose_disc(label: str, note: str) -> LostDisc needs { sql.Db, std.sys.Cloc
         provide { sql.InTx(tx) } {
             let _ = sql"UPDATE discs SET state = 'coaster', note = $note WHERE id = $did".exec()?
             let _ = sql"UPDATE pieces SET verified = 0 WHERE disc_id = $did".exec()?
-            out.waiting = sql"SELECT count(*) FROM pieces p JOIN contents c ON c.id = p.content_id WHERE p.disc_id = $did AND p.part > 0 AND c.state = 'packed'".scalar<i64>()?
-            let _ = sql"""
-INSERT INTO requeued(content_id, part, parts, offset, length, disc_path)
-SELECT p.content_id, p.part, p.parts, p.offset, p.length, p.disc_path FROM pieces p JOIN contents c ON c.id = p.content_id
-WHERE p.disc_id = $did AND p.part > 0 AND c.state = 'packed'
-""".exec()?
             let drives: Set<i64> = Set.new()
             let after: i64 = 0
             loop {
                 let page = disc_contents(did, after)?
-                if page.is_empty() { break }
-                after = page[page.len() - 1].piece_id
-                for c in page {
+                if page.last == 0 { break }
+                after = page.last
+                for c in page.rows {
+                    // A part of a file still being burned waits for a later disc.
+                    if c.part > 0 && c.state == "packed" {
+                        let (cid, part, parts, off, len, path) = (c.content_id, c.part, c.parts, c.offset, c.length, c.disc_path.clone())
+                        let _ = sql"INSERT INTO requeued(content_id, part, parts, offset, length, disc_path) VALUES($cid, $part, $parts, $off, $len, $path)".exec()?
+                        out.waiting += 1
+                        continue
+                    }
                     if c.state != "verified" { continue }
                     let cid = c.content_id
                     let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified' ORDER BY p.offset".query_as<Range>()?
@@ -624,26 +628,36 @@ WHERE p.disc_id = $did AND p.part > 0 AND c.state = 'packed'
     out
 }
 
-/// One page of a disc's pieces, in piece order after `after`, with their contents. A disc of
-/// small files holds millions of them, and bsqlite keeps the set an `IN (SELECT …)` or
-/// `DISTINCT` builds in memory, past its 128 MiB limit for a whole disc; a page stays small.
-/// Each part of a split file fills most of a disc, so no content has two pieces on one disc.
-/// The page's piece ids come first: joined to contents with a LIMIT, the engine reads the
-/// rest of the disc before it stops, which takes seconds a page on a big one.
-priv fn disc_contents(disc_id: i64, after: i64) -> Vec<DiscContent> needs { sql.Db } fails { sql.Error } {
-    let ids = sql"SELECT id FROM pieces WHERE disc_id = $disc_id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<IdOnly>()?
-    if ids.is_empty() { return [] }
-    let last = ids[ids.len() - 1].id
-    sql"""
-SELECT p.id AS piece_id, p.part AS part, c.id AS content_id, c.state AS state, c.size AS size,
-  COALESCE(c.stage_path, '') AS stage_path
-FROM pieces p JOIN contents c ON c.id = p.content_id
-WHERE p.disc_id = $disc_id AND p.id > $after AND p.id <= $last ORDER BY p.id
-""".query_as<DiscContent>()?
+/// One page of the catalog's pieces in id order after `after`: those on disc `disc_id`, with
+/// their contents, and the last piece id read (0 once there are none left).
+///
+/// No joins: on a catalog of millions of files bsqlite can hold one side of a join of pieces
+/// to contents or files in memory, past its 128 MiB limit, even for one page. So this reads
+/// the pieces by row id alone and looks each content up by its id.
+priv fn disc_contents(disc_id: i64, after: i64) -> DiscPage needs { sql.Db } fails { sql.Error } {
+    let out = DiscPage { rows: [], last: 0 }
+    let pieces = sql"SELECT id, disc_id, content_id, part, parts, offset, length, disc_path FROM pieces WHERE id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PieceAt>()?
+    if pieces.is_empty() { return out }
+    out.last = pieces[pieces.len() - 1].id
+    for p in pieces {
+        if p.disc_id != disc_id { continue }
+        let cid = p.content_id
+        let found = sql"SELECT state, size, COALESCE(stage_path, '') AS stage_path FROM contents WHERE id = $cid".query_opt<ContentAt>()?
+        let .Some(c) = found else { continue }
+        out.rows.push(DiscContent {
+            piece_id: p.id, part: p.part, parts: p.parts, offset: p.offset, length: p.length, disc_path: p.disc_path.clone(),
+            content_id: cid, state: c.state.clone(), size: c.size, stage_path: c.stage_path.clone(),
+        })
+    }
+    out
 }
 
+priv struct DiscPage { rows: Vec<DiscContent>, last: i64 }
+priv struct DiscContent { piece_id: i64, part: i64, parts: i64, offset: i64, length: i64, disc_path: str, content_id: i64, state: str, size: i64, stage_path: str }
 @derive(sql.Row)
-priv struct DiscContent { piece_id: i64, part: i64, content_id: i64, state: str, size: i64, stage_path: str }
+priv struct PieceAt { id: i64, disc_id: i64, content_id: i64, part: i64, parts: i64, offset: i64, length: i64, disc_path: str }
+@derive(sql.Row)
+priv struct ContentAt { state: str, size: i64, stage_path: str }
 
 /// What marking a disc lost did, for the person: which drives to connect again.
 pub fn lost_text(l: LostDisc) -> str {

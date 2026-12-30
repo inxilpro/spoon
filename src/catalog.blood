@@ -931,9 +931,7 @@ priv fn search_plan(q: Query, like: bool, left_out: bool) -> SearchPlan needs { 
         if g.len() == 1 && g[0].field == Field.Disc && !left_out {
             let id = disc_id(g[0].value)?
             let dp = sql.unsafe_raw("dp$n_joins")
-            // No DISTINCT: a content has one piece on a disc, and bsqlite keeps a DISTINCT
-            // over a whole disc's pieces in memory, past its 128 MiB limit.
-            joins = sql"$joins JOIN pieces $dp ON $dp.content_id = f.content_id AND $dp.disc_id = $id"
+            joins = sql"$joins JOIN (SELECT DISTINCT content_id FROM pieces WHERE disc_id = $id) $dp ON $dp.content_id = f.content_id"
             n_joins += 1
             continue
         }
