@@ -21,9 +21,23 @@ static atomic_int g_open_settings = 0;
 @interface SpoonMenuTarget : NSObject
 - (void)toggleIgnored:(NSMenuItem *)sender;
 - (void)openSettings:(NSMenuItem *)sender;
+- (void)passToSystem:(NSMenuItem *)sender;
 @end
 
 @implementation SpoonMenuTarget
+// pkg/ui takes key presses off the event queue itself and offers a Command chord only to the
+// app's own menus, so the Apple menu's shortcuts (Lock Screen, Control-Command-Q) never reach
+// AppKit while Spoon is in front. A hidden item claims the chord and hands the key press to
+// AppKit, which runs the Apple menu's item. The item gives the chord up while AppKit looks,
+// or AppKit would find it again.
+- (void)passToSystem:(NSMenuItem *)sender {
+    NSEvent *e = NSApp.currentEvent;
+    if (e == nil || e.type != NSEventTypeKeyDown) return;
+    NSString *key = sender.keyEquivalent;
+    sender.keyEquivalent = @"";
+    [NSApp sendEvent:e];
+    sender.keyEquivalent = key;
+}
 - (void)openSettings:(NSMenuItem *)sender {
     (void)sender;
     atomic_store(&g_open_settings, 1);
@@ -211,6 +225,15 @@ static void add_items(int attempts_left) {
         settings.target = g_menu_target;
         [app_menu insertItem:settings atIndex:2];
         [app_menu insertItem:[NSMenuItem separatorItem] atIndex:3];
+    }
+
+    if ([app_menu indexOfItemWithTitle:@"Lock Screen"] < 0) {
+        NSMenuItem *lock = [[NSMenuItem alloc] initWithTitle:@"Lock Screen" action:@selector(passToSystem:) keyEquivalent:@"q"];
+        lock.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+        lock.target = g_menu_target;
+        lock.hidden = YES;
+        lock.allowsKeyEquivalentWhenHidden = YES;
+        [app_menu addItem:lock];
     }
 
     NSMenu *view = nil;
