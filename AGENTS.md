@@ -92,4 +92,6 @@ Layout (all `namespace spoon` except `src/gui/`):
 
 Every long step reports progress through `Progress` (`progress.blood`); keep it that way, and keep
 the stall notice. Do not commit real catalogs, drive serials, or personal paths; this repository
-is public. Releases: `Documentation/RELEASING.md`.
+is public. Every push to `main` ships as the next version, so push only finished, checked work,
+straight to `main` without a pull request, and never edit version lines or push tags; see
+`Documentation/RELEASING.md`.

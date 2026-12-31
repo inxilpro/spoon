@@ -1,5 +1,7 @@
 # CI: type-check, run the tests, and build an ad hoc signed spoon binary and Spoon.app.
 #
+# Runs on pull requests, and from release.yml on every push to main, where it gates the release.
+#
 # Runner image: Blood needs macOS 15+ on Apple silicon and Clang 16+, which `macos-26` provides.
 # The Blood compiler version comes from `toolchain` in package.blood; keep release.yml identical.
 # https://github.com/actions/runner-images#available-images
@@ -7,9 +9,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   build:

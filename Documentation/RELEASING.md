@@ -1,19 +1,34 @@
 # Releasing spoon
 
-Releases are cut by pushing a `vX.Y.Z` tag that matches `version` in `package.blood` and in
-`src/main.blood`, `AGENT_VERSION` in `src/agent.blood`, and `VERSION` in
-`scripts/install-companion.sh`; the release stops before building if the first three differ. `.github/workflows/release.yml` type-checks and tests the Blood source (skipped when CI already
-passed on the tagged commit), builds `spoon` with `scripts/build.sh` and Spoon.app with
-`scripts/build-app.sh`, signs both with the Developer ID certificate (hardened
-runtime, secure timestamp), notarizes both at once, staples the app, signs a Sparkle appcast,
-and publishes everything to the GitHub Release for that tag.
+Every push to `main` is a release. Finish the feature, check it on a Mac, rebase on
+`origin/main` and push; about 10 minutes later the update is in the Sparkle feed. There are no
+pull requests, version bumps or tags to make by hand.
 
-The quickest release: put the version bump in the pull request, check and test on a Mac,
-let the pull request's CI pass, push main, and tag it. The release run then skips the tests.
+Before pushing, run on a Mac (a Mac satellite in an Amp thread): `blood check`, `blood test src/`,
+and, after changing any statement on `files`, `contents` or `pieces`, the scale tests at the top
+of `src/scale_tests.blood`. Have a review subagent read the diff of changes to the catalog,
+copies or burns. When git refuses the push because another thread pushed first, rebase and run
+the quick checks again. If `main` then fails CI, nothing ships until a fix lands; fix it forward.
 
-```sh
-git tag v0.1.0 && git push origin v0.1.0
-```
+Never edit the version lines or push a `v*` tag: the release workflow owns both. It picks the
+next version (the newest `vX.Y.Z` tag plus one patch) and writes it with
+`scripts/set-version.sh` into `version` in `package.blood` and in `src/main.blood`,
+`AGENT_VERSION` in `src/agent.blood`, and `VERSION` in `scripts/install-companion.sh`. Pushes
+that change only Markdown or `Documentation/` do not release.
+
+`.github/workflows/release.yml` runs one push at a time; pushes that arrive during a run ship
+together in the next one. It runs CI (`ci.yml`) beside the builds: it builds `spoon` with
+`scripts/build.sh` and Spoon.app with `scripts/build-app.sh`, signs both with the Developer ID
+certificate (hardened runtime, secure timestamp), notarizes both at once, staples the app and
+signs a Sparkle appcast. Only when CI passes does it tag the stamped commit, publish everything
+to the GitHub Release for that tag, and push the stamp to `main` as `Release X.Y.Z`; rebase
+over it like any other commit. A run that fails CI or a build publishes nothing and uses up no
+version; rerun its failed jobs once GitHub or the fix is ready.
+
+Sparkle never offers an older version, so a broken release is undone by pushing the fix (or a
+revert); the older DMGs stay on the releases page for a manual reinstall, which an older Spoon
+refuses once the catalog has migrated past it. To start stable releases (1.0), the flow will
+change: see the release flow proposal in the Spoon Space.
 
 Each release carries `Spoon-X.Y.Z.dmg` (the app, in a signed, notarized and stapled DMG),
 `Spoon-X.Y.Z.zip` and `appcast.xml` (what Sparkle installs updates from),

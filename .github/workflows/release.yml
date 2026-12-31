@@ -1,8 +1,14 @@
-# Release: triggered by pushing a tag like v1.2.3.
+# Release: every push to main that changes more than documentation ships as the next version.
 #
-# Skips the type-check and tests when CI already passed on the tagged commit, then builds two
-# things, both signed with the Developer ID certificate imported from secrets (hardened runtime
-# on) and notarized:
+# One run at a time (a push that arrives during a run waits, and later pushes replace it, so
+# they ship together). `version` picks the newest vX.Y.Z tag plus one patch. CI (ci.yml) runs
+# beside the builds and gates the release: nothing is tagged or published unless it passes.
+# The builds stamp the version with scripts/set-version.sh, so feature commits never edit it.
+# `publish` tags the stamped commit, publishes the release, and puts the stamp on main. Pushes
+# made with GITHUB_TOKEN start no workflow, so that commit does not release again.
+#
+# The release builds two things, both signed with the Developer ID certificate imported from
+# secrets (hardened runtime on) and notarized:
 #   - the spoon command-line binary (scripts/build.sh), as a zip. A bare binary cannot be
 #     stapled; Gatekeeper checks its notarization ticket online the first time it runs.
 #   - Spoon.app (scripts/build-app.sh, with Sparkle embedded), stapled, in a signed, notarized
@@ -10,8 +16,8 @@
 # All go to the GitHub Release for the tag.
 #
 # A second job builds spoon-agent, the companion for a Linux machine, on Debian, and a third
-# attaches it and scripts/install-companion.sh to the release once the Mac job has made it. The
-# Mac job does not wait for them, so a failed Linux build never holds back a Mac update.
+# attaches it and scripts/install-companion.sh to the release once it is published. The Mac
+# release does not wait for it, so a failed Linux build never holds back a Mac update.
 #
 # Required repository secrets (see Documentation/RELEASING.md):
 #   MACOS_CERTIFICATE_P12       base64-encoded Developer ID Application .p12
@@ -29,47 +35,56 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "Documentation/**"
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
-  checks: read
 
 env:
   ASSET_BASENAME: spoon-macos-arm64
   APP_NAME: Spoon
 
 jobs:
+  version:
+    name: Pick the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LAST=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref' \
+            | sed -nE 's#^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)
+          IFS=. read -r MAJOR MINOR PATCH <<< "${LAST:-0.0.0}"
+          VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
+          echo "Last release v${LAST:-none}; this one is v$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   release:
-    name: Build, notarize, and publish
+    name: Build and notarize
+    needs: version
     runs-on: macos-26
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Derive version from tag
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag '$GITHUB_REF_NAME' is not of the form vX.Y.Z"
-            exit 1
-          fi
-          PACKAGE_VERSION=$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
-          if [[ "$PACKAGE_VERSION" != "$VERSION" ]]; then
-            echo "::error::Tag is $VERSION but package.blood says $PACKAGE_VERSION"
-            exit 1
-          fi
-          if ! grep -q "version: \"$VERSION\"" src/main.blood; then
-            echo "::error::Tag is $VERSION but the @cli.Command version in src/main.blood differs"
-            exit 1
-          fi
-          # The app shows a command that downloads this version's companion.
-          if ! grep -q "AGENT_VERSION: str = \"$VERSION\"" src/agent.blood; then
-            echo "::error::Tag is $VERSION but AGENT_VERSION in src/agent.blood differs"
-            exit 1
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Stamp the version
+        run: scripts/set-version.sh "$VERSION"
 
       # A wrong feed URL would publish an appcast the shipped app never reads, and that only
       # shows up after users are stranded.
@@ -92,22 +107,6 @@ jobs:
       # package.lock pins the Blood packages; a fresh checkout must download them first.
       - name: Fetch Blood packages
         run: blood pkg fetch
-
-      # The tag is the release trigger, so gate on the checks: when CI already passed on this
-      # exact commit (it runs on every pull request), running them again only costs time.
-      - name: Type-check and test, unless CI passed this commit
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PASSED=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
-            --jq '[.check_runs[] | select(.name == "Check, test and build (ad hoc signed)" and .conclusion == "success")] | length')
-          if [[ "$PASSED" -gt 0 ]]; then
-            echo "CI already passed on $GITHUB_SHA"
-          else
-            blood --version
-            blood check
-            blood test src/
-          fi
 
       - name: Import Developer ID certificate
         env:
@@ -261,20 +260,15 @@ jobs:
           cp "$RUNNER_TEMP/artifacts/$APP_NAME-$VERSION.zip" "$UPDATES/"
           printf '%s\n' "$SPARKLE_PRIVATE_KEY" | "$GENERATE_APPCAST" \
             --ed-key-file - \
-            --download-url-prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/" \
+            --download-url-prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/" \
             "$UPDATES"
           grep -q 'sparkle:edSignature=' "$UPDATES/appcast.xml"
           cp "$UPDATES/appcast.xml" "$RUNNER_TEMP/artifacts/appcast.xml"
 
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ART="$RUNNER_TEMP/artifacts"
-          ASSETS=("$ART/$APP_NAME-$VERSION.dmg" "$ART/$APP_NAME.dmg" "$ART/$APP_NAME-$VERSION.zip"
-            "$ART/$ASSET_BASENAME-$VERSION.zip" "$ART/$ASSET_BASENAME.zip" "$ART/SHA256SUMS.txt")
-          if [[ -f "$ART/appcast.xml" ]]; then ASSETS+=("$ART/appcast.xml"); fi
-          gh release create "$GITHUB_REF_NAME" --title "spoon $VERSION" --generate-notes "${ASSETS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-release
+          path: ${{ runner.temp }}/artifacts/
 
       - name: Remove temporary keychain and API key
         if: always()
@@ -283,12 +277,63 @@ jobs:
           security list-keychains -d user -s login.keychain-db
           rm -f "$RUNNER_TEMP"/AuthKey_*.p8
 
+  # Tags the stamped commit, publishes the release (the newest, so the feed URL now serves its
+  # appcast), and puts the stamp on main. A thread that pushed during this run only moved main
+  # ahead, so the stamp goes on top of it; the stamp wins its four lines.
+  publish:
+    name: Tag and publish
+    needs: [version, ci, release]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Tag the stamped commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/set-version.sh "$VERSION"
+          git commit -qam "Release $VERSION"
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-release
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Create GitHub Release
+        run: |
+          ART="$RUNNER_TEMP/artifacts"
+          ASSETS=("$ART/$APP_NAME-$VERSION.dmg" "$ART/$APP_NAME.dmg" "$ART/$APP_NAME-$VERSION.zip"
+            "$ART/$ASSET_BASENAME-$VERSION.zip" "$ART/$ASSET_BASENAME.zip" "$ART/SHA256SUMS.txt")
+          if [[ -f "$ART/appcast.xml" ]]; then ASSETS+=("$ART/appcast.xml"); fi
+          gh release create "v$VERSION" --verify-tag --title "spoon $VERSION" --generate-notes "${ASSETS[@]}"
+
+      - name: Put the version on main
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            git fetch origin main
+            git rebase -X theirs origin/main
+          done
+          echo "::error::Could not push the version to main; the next release stamps it again"
+          exit 1
+
   agent:
     name: Build spoon-agent for Linux
+    needs: version
     runs-on: ubuntu-latest
     # Debian 13's glibc is newer than the agent needs: it asks for GLIBC_2.34 at most, so it
     # also runs on Debian 12 and Ubuntu 22.04.
     container: debian:13
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Install build tools
         run: |
@@ -298,12 +343,8 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Check versions
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          grep -q "AGENT_VERSION: str = \"$VERSION\"" src/agent.blood
-          grep -q "^VERSION=\"$VERSION\"" scripts/install-companion.sh
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Stamp the version
+        run: scripts/set-version.sh "$VERSION"
 
       - name: Install Blood
         run: |
@@ -333,8 +374,10 @@ jobs:
 
   attach-agent:
     name: Attach spoon-agent to the release
-    needs: [release, agent]
+    needs: [version, publish, agent]
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -345,6 +388,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
             out/spoon-agent-linux-x86_64 out/spoon-agent-linux-x86_64.sha256 out/install-companion.sh \
             out/spoon-rescue out/spoon-rescue.sha256
