@@ -125,7 +125,7 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             }
 
             // Skip Deleted: every staged copy of the big drive is gone.
-            let gone = skip_unstaged(h, big, false, [])?
+            let gone = skip_unstaged(h, big, false, [], false)?
             assert gone.skipped.len().to_i64() == s.n("staged_big_drive") && gone.kept.is_empty()
             s.done("skip_unstaged, looking")
         }
@@ -183,7 +183,7 @@ test "a catalog of millions of files takes every change Spoon makes to it" {
 
             // Skip Deleted takes the drive's files, all gone from staging, out of the catalog.
             let before = totals()?
-            let gone = skip_unstaged(h, "Renamed_2012", true, [])?
+            let gone = skip_unstaged(h, "Renamed_2012", true, [], false)?
             assert gone.skipped.len().to_i64() == s.n("staged_big_drive") && gone.kept.is_empty()
             let after = totals()?
             assert after.files == before.files - s.n("files_big_drive") && after.contents == before.contents - s.n("queued_big_drive")

@@ -103,6 +103,31 @@ pub fn uses_of(ids: [i64]) -> Map<i64, i64> needs { sql.Db } fails { sql.Error }
     out
 }
 
+/// A file holding a content, as `holders_of` reads it.
+@derive(sql.Row, Eq, Show)
+pub struct HolderFile {
+    pub id: i64,
+    pub drive_id: i64,
+    pub path: str,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub content_id: i64,
+}
+
+/// Every file holding the content `content_id`, in id order, read a page at a time through
+/// the index on `files.content_id`: one content (such as the empty file) can have millions.
+pub fn holders_of(content_id: i64) -> Vec<HolderFile> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<HolderFile> = []
+    let after: i64 = 0
+    loop {
+        let page = sql"SELECT id, drive_id, path, size, mtime_ns, content_id FROM files INDEXED BY files_content WHERE content_id = $content_id AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<HolderFile>()?
+        if page.is_empty() { break }
+        after = page[page.len() - 1].id
+        for r in move page { out.push(move r) }
+    }
+    out
+}
+
 /// A disc's label and state.
 @derive(sql.Row, Eq, Show)
 pub struct DiscName {
@@ -187,6 +212,8 @@ test "contents and pieces come back by id, whatever lies between the ids asked f
         let _ = sql"INSERT INTO files(drive_id, path, size, mtime_ns, content_id) VALUES(1, 'a', 7, 0, 7), (1, 'b', 7, 0, 7), (1, 'c', 9, 0, 9)".exec()?
         let uses = uses_of([7, 8, 9, 7])?
         assert uses.len() == 2 && uses.lookup(7) == .Some(2) && uses.lookup(9) == .Some(1)
+        let of7 = holders_of(7)?
+        assert of7.len() == 2 && of7[0].path == "a" && of7[1].path == "b" && of7[1].drive_id == 1 && of7[1].size == 7
         assert drive_labels()?.lookup(1).get()? == "HDD-001"
     }
 }

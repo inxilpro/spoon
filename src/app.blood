@@ -276,7 +276,8 @@ pub enum Msg {
     UnstageCancel,
     UnstageShow(str),
     UnstageFind(str),
-    UnstageGo(str),
+    /// Skip what the card lists for this drive; with true, also the files it lists for all drives.
+    UnstageGo(str, bool),
     /// Turn the pick step on or off for the next archive.
     Choose,
     Start,
@@ -530,16 +531,17 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             let folder = std.path.join(home_for(a.practice).staging(), label)
             let _ = try run_tool("/usr/bin/open", [folder])
         },
-        .UnstageGo(label) => {
-            // Only the drive named on the card on screen.
+        .UnstageGo(label, everywhere) => {
+            // Only the drive named on the card on screen, and only the files it lists.
             let confirmed = !label.is_empty() && a.unstage == label
             let paths: Vec<str> = []
             if a.copies.len() > 0 && a.copies[0].unstaged is .Some(r) && r.label == label {
-                for u in r.skipped { paths.push(u.path.clone()) }
+                for u in r.skipped { paths.push(unstaged_key(u.drive, u.path)) }
+                if everywhere { for u in r.everywhere { paths.push(unstaged_key(u.drive, u.path)) } }
             }
             if !confirmed || paths.is_empty() || a.staging_busy(label) { return }
             a.unstage = ""
-            a.start_other(copies, Job.SkipDeleted { label, paths })
+            a.start_other(copies, Job.SkipDeleted { label, paths, everywhere })
         },
         .RenameTo(from, to) => {
             a.label_note = a.rename_check(from, to)

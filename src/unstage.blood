@@ -6,24 +6,44 @@ namespace spoon
 pub struct Unstaged {
     pub path: str,
     pub size: i64,
-    /// Empty when the file can be skipped; otherwise why it stays in the archive's plans.
+    /// Empty when the file can be skipped; otherwise why it stays in the archive's plans, or
+    /// what else holds its bytes.
     pub why: str,
+    /// The drive of a file that holds a gone file's bytes; empty for the drive being checked.
+    pub drive: str = "",
 }
+
+/// How a listed file is named in `skip_unstaged`'s `only`: its path, after its drive's label
+/// when `drive` is set.
+pub fn unstaged_key(drive: str, path: str) -> str { if drive.is_empty() { path.clone() } else { "$drive\t$path" } }
+
+/// A listed file as the person reads it: its path, after its drive's label when it is on
+/// another drive.
+pub fn unstaged_name(u: Unstaged) -> str { if u.drive.is_empty() { u.path.clone() } else { "${u.drive}/${u.path}" } }
 
 /// What `skip_unstaged` found, and with `accept`, did.
 @derive(Eq, Show)
 pub struct UnstagedReport {
     pub label: str,
-    /// Files that are skipped now (or would be, without `accept`).
+    /// Files that are skipped now (or would be, without `accept`), with `drive` set on files
+    /// of other drives skipped with them.
     pub skipped: Vec<Unstaged>,
     pub skipped_bytes: i64,
+    /// Gone files whose bytes files on other drives hold too, then those files (`drive` set). Spoon staged those bytes once, and that copy is gone, so no file holding
+    /// them can be burned; they are skipped only all together, with `everywhere`.
+    pub everywhere: Vec<Unstaged> = [],
+    pub everywhere_bytes: i64 = 0,
     /// Files whose staged copy is gone but which cannot be skipped, with why.
     pub kept: Vec<Unstaged>,
 }
 
-/// A file whose staged copy is gone, with its content and what else depends on that content:
-/// the files that share it, its pieces on discs, and whether part of it waits for a disc.
-priv struct UnstagedRow { id: i64, path: str, size: i64, mtime_ns: i64, content_id: i64, state: str, stage_path: str, uses: i64, pieces: i64, waiting: bool }
+/// A file whose staged copy is gone (or another file holding the same bytes), with its content
+/// and what else depends on that content: its pieces on discs, and whether part of it waits
+/// for a disc. `drive` is empty for the drive being checked.
+priv struct UnstagedRow { id: i64, drive_id: i64, drive: str, path: str, size: i64, mtime_ns: i64, content_id: i64, state: str, stage_path: str, pieces: i64, waiting: bool }
+
+@derive(sql.Row)
+priv struct DriveState { id: i64, label: str, state: str }
 
 /// Looks in the staging folder of the drive labelled `label` for the files the person deleted
 /// there after the copy. With `accept`, each one that is only waiting for a disc becomes a
@@ -31,9 +51,14 @@ priv struct UnstagedRow { id: i64, path: str, size: i64, mtime_ns: i64, content_
 /// bytes' place in the queue go, a search for skipped files finds it, and archiving the drive
 /// again keeps it out. Nothing with bytes on a disc, planned or burned, changes: verified
 /// files have no staged copy left, and files on a disc not yet burned or partly on discs are
-/// reported instead. Other drives can keep copying. With `only` (the paths the
-/// person saw listed), files deleted since are listed but not skipped.
-pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> UnstagedReport needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+/// reported instead. Other drives can keep copying. With `only` (the `unstaged_key`s of the
+/// files the person saw listed), files deleted since are listed but not skipped.
+///
+/// Spoon stages each set of bytes once, so every file holding a gone file's bytes lost its
+/// staged copy with it. Bytes are skipped whole, with every file holding them: those on this
+/// drive alone are skipped together, and those that files on other drives hold too only with
+/// `everywhere`, which skips those files as well, as picks on their own drives.
+pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str], everywhere: bool) -> UnstagedReport needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
     let burn = rename_lock(h, "burn", "Spoon is working on the disc queue. Check $label's staging once that finishes.")?
     defer std.sys.Fs.Lock.release(move burn)
     let mine = rename_lock(h, drive_lock(label), "Spoon is working on $label. Check its staging once that finishes.")?
@@ -48,6 +73,9 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
     let root = "${std.path.join(h.staging(), d.label)}/"
     let out = UnstagedReport { label: d.label.clone(), skipped: [], skipped_bytes: 0, kept: [] }
     let gone: Vec<UnstagedRow> = []
+    // Every file holding the bytes of a gone file, for bytes more than one file holds.
+    let sharing: Map<i64, Vec<HolderFile>> = Map.new()
+    let counted: Set<i64> = Set.new()
     let after: i64 = 0
     // Checking a staged copy is one file system call, but a drive has hundreds of thousands.
     let meter = Progress.start("check $label's staging", d.files.to_u64(), false)
@@ -68,7 +96,7 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
             if !c.stage_path.starts_with(root) { continue }
             checked += 1
             if !(std.sys.Fs.exists(c.stage_path) ?? true) {
-                missing.push(UnstagedRow { id: r.id, path: r.path, size: r.size, mtime_ns: r.mtime_ns, content_id: r.content_id, state: c.state.clone(), stage_path: c.stage_path.clone(), uses: 0, pieces: 0, waiting: waiting.contains(r.content_id) })
+                missing.push(UnstagedRow { id: r.id, drive_id: did, drive: "", path: r.path, size: r.size, mtime_ns: r.mtime_ns, content_id: r.content_id, state: c.state.clone(), stage_path: c.stage_path.clone(), pieces: 0, waiting: waiting.contains(r.content_id) })
             }
             if checked % 500 == 0 {
                 meter.files_done = checked
@@ -77,11 +105,17 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
         }
         if !missing.is_empty() {
             let these: Vec<i64> = []
-            for m in missing { these.push(m.content_id) }
-            let uses = uses_of(these)?
+            let fresh: Vec<i64> = []
+            for m in missing {
+                these.push(m.content_id)
+                if counted.insert(m.content_id) { fresh.push(m.content_id) }
+            }
+            let uses = uses_of(fresh)?
+            for cid in fresh {
+                if (uses.lookup(cid) ?? 0) > 1 { let _ = sharing.insert(cid, holders_of(cid)?) }
+            }
             let pieces = pieces_by_content(these)?
             for m in move missing {
-                m.uses = uses.lookup(m.content_id) ?? 0
                 m.pieces = if pieces.lookup(m.content_id) is .Some(list) { list.len().to_i64() } else { 0 }
                 gone.push(move m)
             }
@@ -91,80 +125,221 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
         meter.set(checked)
     }
     meter.finish("${fmt_count(checked)} staged files checked, ${fmt_count(gone.len())} gone")
+    // The other files holding a gone file's bytes: files on other drives that deduplicated
+    // against its staged copy. They lost their only staged copy with it.
+    let here: Set<i64> = Set.new()
+    for r in gone { let _ = here.insert(r.id) }
+    let drives: Map<i64, DriveState> = Map.new()
+    if !sharing.is_empty() {
+        for x in move sql"SELECT id, label, state FROM drives".query_as<DriveState>()? { let _ = drives.insert(x.id, move x) }
+    }
+    let others: Map<i64, Vec<UnstagedRow>> = Map.new()
     for r in gone {
-        let why = if r.state == "queued" && r.pieces == 0 && !r.waiting {
-            if r.uses > 1 { "the same bytes are recorded for another file, which still needs them" } else { "" }
+        if others.contains(r.content_id) { continue }
+        let .Some(list) = sharing.lookup(r.content_id) else { continue }
+        let rest: Vec<UnstagedRow> = []
+        for f in list {
+            if here.contains(f.id) { continue }
+            let on = if drives.lookup(f.drive_id) is .Some(x) { x.label.clone() } else { "drive ${f.drive_id}" }
+            rest.push(UnstagedRow { id: f.id, drive_id: f.drive_id, drive: on, path: f.path.clone(), size: f.size, mtime_ns: f.mtime_ns, content_id: f.content_id, state: r.state.clone(), stage_path: r.stage_path.clone(), pieces: r.pieces, waiting: r.waiting })
+        }
+        if !rest.is_empty() { let _ = others.insert(r.content_id, rest) }
+    }
+    let wide: Set<i64> = Set.new()
+    let theirs: Vec<Unstaged> = []
+    for r in gone {
+        let open = r.state == "queued" && r.pieces == 0 && !r.waiting
+        let rest: Vec<UnstagedRow> = others.lookup(r.content_id) ?? []
+        if open && rest.is_empty() {
+            out.skipped_bytes += r.size
+            out.skipped.push(Unstaged { path: r.path.clone(), size: r.size, why: "" })
+            continue
+        }
+        let copying = ""
+        for o in rest {
+            if copying.is_empty() && drives.lookup(o.drive_id) is .Some(x) && x.state == "ingesting" { copying = x.label.clone() }
+        }
+        if open && copying.is_empty() {
+            out.everywhere_bytes += r.size
+            let staged: str = r.stage_path[root.len()..]
+            let copy = if staged == r.path { "this file's" } else { "$staged's" }
+            out.everywhere.push(Unstaged { path: r.path.clone(), size: r.size, why: "${held_by(rest)}, which has no staged copy either: Spoon staged these bytes once, as ${copy} copy here, and it is gone" })
+            if wide.insert(r.content_id) {
+                for o in rest {
+                    out.everywhere_bytes += o.size
+                    theirs.push(Unstaged { path: o.path.clone(), size: o.size, drive: o.drive.clone(), why: "it holds the same bytes as ${d.label}/${r.path}, and their one staged copy is gone" })
+                }
+            }
+            continue
+        }
+        let why = if open {
+            "${held_by(rest)}, which still needs them, and $copying is still being copied"
         } else if r.state == "packed" && !r.waiting && !part_verified(r.content_id)? {
             "it is planned for a disc that is not burned yet. Put that disc back in the queue, then check again"
         } else {
             "part of it is on a verified disc already, so it stays archived"
         }
-        let u = Unstaged { path: r.path.clone(), size: r.size, why: why.clone() }
-        if why.is_empty() {
-            out.skipped_bytes += r.size
-            out.skipped.push(u)
-        } else {
-            out.kept.push(u)
-        }
+        out.kept.push(Unstaged { path: r.path.clone(), size: r.size, why })
     }
     out.skipped.sort_by { a, b => a.path.cmp(b.path) }
     out.kept.sort_by { a, b => a.path.cmp(b.path) }
-    if !accept || out.skipped.is_empty() { return out }
-    if !only.is_empty() {
-        let shown: Set<str> = Set.new()
-        for p in only { shown.insert(p.clone()) }
-        let all = std.mem.replace(mut out.skipped, [])
-        out.skipped_bytes = 0
-        for u in move all {
-            if shown.contains(u.path) {
-                out.skipped_bytes += u.size
-                out.skipped.push(u)
-            }
-        }
-        if out.skipped.is_empty() { return out }
+    // This drive's files first, then the other drives' files holding the same bytes.
+    out.everywhere.sort_by { a, b => a.path.cmp(b.path) }
+    theirs.sort_by { a, b => unstaged_name(a).cmp(unstaged_name(b)) }
+    for u in move theirs { out.everywhere.push(move u) }
+    if !accept { return out }
+    let chosen = std.mem.replace(mut out.skipped, [])
+    out.skipped_bytes = 0
+    if everywhere {
+        for u in move std.mem.replace(mut out.everywhere, []) { chosen.push(move u) }
+        out.everywhere_bytes = 0
     }
-    let accepted: Set<str> = Set.new()
-    for u in out.skipped { accepted.insert(u.path.clone()) }
-    let marks = unstaged_marks(did, out.skipped)?
-    // Looked up once: `skipped` has no index, and a drive has hundreds of thousands of files.
+    if chosen.is_empty() { return out }
+    let shown: Set<str> = Set.new()
+    for p in only { let _ = shown.insert(p.clone()) }
+    let picked: Set<str> = Set.new()
+    for u in chosen {
+        let k = unstaged_key(u.drive, u.path)
+        if only.is_empty() || shown.contains(k) { let _ = picked.insert(k) }
+    }
+    // Bytes are skipped whole: a file only with every other file holding them.
+    let rows = std.mem.replace(mut gone, [])
+    if everywhere {
+        for cid in wide.items_view() {
+            let list: Vec<UnstagedRow> = others.remove(cid) ?? []
+            for o in move list { rows.push(move o) }
+        }
+    }
+    let holders: Map<i64, i64> = Map.new()
+    let chose: Map<i64, i64> = Map.new()
+    for r in rows {
+        let cid = r.content_id
+        let _ = holders.insert(cid, (holders.lookup(cid) ?? 0) + 1)
+        if picked.contains(unstaged_key(r.drive, r.path)) { let _ = chose.insert(cid, (chose.lookup(cid) ?? 0) + 1) }
+    }
+    let taking: Vec<UnstagedRow> = []
+    let keys: Set<str> = Set.new()
+    for r in move rows {
+        let k = unstaged_key(r.drive, r.path)
+        if picked.contains(k) && chose.lookup(r.content_id) == holders.lookup(r.content_id) {
+            let _ = keys.insert(k)
+            taking.push(move r)
+        }
+    }
+    for u in move chosen {
+        let k = unstaged_key(u.drive, u.path)
+        if keys.contains(k) {
+            out.skipped_bytes += u.size
+            out.skipped.push(move u)
+        } else if picked.contains(k) {
+            u.why = "it holds the same bytes as a file that was not in the list you confirmed. Check staging again"
+            out.kept.push(move u)
+        }
+    }
+    if taking.is_empty() { return out }
+    // Other drives whose files go with these bytes are locked too, against their copies and renames.
+    let locks: Vec<str> = []
+    for r in taking {
+        if !r.drive.is_empty() && r.drive.lower() != d.label.lower() && !locks.contains(r.drive) { locks.push(r.drive.clone()) }
+    }
+    let _ = take_out(h, d.label, did, taking, locks, 0)?
+    let mine = keys_here(taking)
+    let elsewhere = taking.len() - mine
+    log_event("drive", "skipped $mine files deleted from ${d.label}'s staging${if elsewhere == 0 { "" } else { " and $elsewhere files on other drives holding the same bytes" }}")?
+    out
+}
+
+/// How many of `rows` are on the drive being checked.
+priv fn keys_here(rows: [UnstagedRow]) -> u64 {
+    let n: u64 = 0
+    for r in rows { if r.drive.is_empty() { n += 1 } }
+    n
+}
+
+/// The other files holding a gone file's bytes, for its reason.
+priv fn held_by(rest: [UnstagedRow]) -> str {
+    let more = if rest.len() > 1 { " (and ${count((rest.len() - 1).to_i64(), "other file")})" } else { "" }
+    "the same bytes are recorded for ${rest[0].drive}/${rest[0].path}$more"
+}
+
+/// Takes `rows` out of the catalog as files the person skipped, each on its own drive, once
+/// the drives in `locks` from `i` on are locked too. Returns how many it took.
+priv fn take_out(h: Home, label: str, did: i64, rows: [UnstagedRow], locks: [str], i: u64) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+    if i < locks.len() {
+        let other = locks[i].clone()
+        let lock = rename_lock(h, drive_lock(other), "Spoon is working on $other. Nothing was skipped. Skip on all drives once that finishes.")?
+        defer std.sys.Fs.Lock.release(move lock)
+        if find_drive(other)? is .Some(o) && o.state == "ingesting" {
+            fail Stop { reason: "$other is still being copied. Nothing was skipped. Skip on all drives once its copy finishes." }
+        }
+        return take_out(h, label, did, rows, locks, i + 1)?
+    }
+    // Each drive's files, the pick marks for them, and its copy problems among them.
+    let files: Map<i64, Vec<Unstaged>> = Map.new()
+    for r in rows {
+        let list: Vec<Unstaged> = files.remove(r.drive_id) ?? []
+        list.push(Unstaged { path: r.path.clone(), size: r.size, why: "" })
+        let _ = files.insert(r.drive_id, move list)
+    }
+    let marks: Map<i64, Vec<SkipRow>> = Map.new()
+    // Each drive's copy problems, as "drive id<TAB>path".
     let problems: Set<str> = Set.new()
-    for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind IN ('damaged', 'failed')".query_as<SkipRow>()? { let _ = problems.insert(r.path.clone()) }
+    for id in files.keys_view() {
+        let on = id
+        let why = if on == did { "deleted from staging after the copy" } else { "its bytes were deleted from $label's staging after the copy" }
+        let list: Vec<Unstaged> = files.lookup(on) ?? []
+        list.sort_by { a, b => a.path.cmp(b.path) }
+        let _ = marks.insert(on, unstaged_marks(on, list, why, on == did)?)
+        // Looked up once: `skipped` has no index, and a drive has hundreds of thousands of files.
+        for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $on AND kind IN ('damaged', 'failed')".query_as<SkipRow>()? { let _ = problems.insert("$on\t${r.path}") }
+    }
+    let left: Map<i64, i64> = Map.new()
+    for r in rows { let _ = left.insert(r.content_id, (left.lookup(r.content_id) ?? 0) + 1) }
+    let rechecked: Set<i64> = Set.new()
     // Taking a file out of the catalog changes a dozen indexes; a folder of thousands takes a while.
-    let skipping = Progress.start("skip the files deleted from $label's staging", accepted.len(), false)
-    skipping.files_total = accepted.len()
+    let skipping = Progress.start("skip the files deleted from $label's staging", rows.len(), false)
+    skipping.files_total = rows.len()
     let taken: u64 = 0
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     try {
         provide { sql.InTx(tx) } {
-            for r in gone {
-                if !accepted.contains(r.path) { continue }
+            for r in rows {
                 let fid = r.id
                 let cid = r.content_id
-                // Another drive may have deduplicated against this row during the scan.
-                // Roll back the whole choice, including folder marks, if it is now shared.
-                if sql"SELECT count(*) FROM files WHERE content_id = $cid".scalar<i64>()? != 1 || (std.sys.Fs.exists(r.stage_path) ?? true) {
-                    fail Stop { reason: "${r.path} changed or is now shared with another file. Nothing was skipped. Check staging again." }
+                let on = r.drive_id
+                // Another drive may have deduplicated against these bytes during the scan, or
+                // their staged copy come back. Roll back the whole choice, including folder
+                // marks, if so.
+                if rechecked.insert(cid) {
+                    if sql"SELECT count(*) FROM files WHERE content_id = $cid".scalar<i64>()? != (left.lookup(cid) ?? 0) || (std.sys.Fs.exists(r.stage_path) ?? true) {
+                        fail Stop { reason: "${r.path} changed or is now shared with another file. Nothing was skipped. Check staging again." }
+                    }
                 }
                 let p = r.path.clone()
                 let n = r.size
                 let _ = sql"DELETE FROM xattrs WHERE file_id = $fid".exec()?
                 let _ = sql"DELETE FROM files_fts WHERE rowid = $fid".exec()?
                 let _ = sql"DELETE FROM files WHERE id = $fid".exec()?
-                let _ = sql"DELETE FROM contents WHERE id = $cid".exec()?
-                if problems.contains(p) { let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND kind IN ('damaged', 'failed')".exec()? }
-                let _ = sql"UPDATE drives SET files = files - 1, bytes = bytes - $n WHERE id = $did".exec()?
-                add_left_out(did, p, n, r.mtime_ns, SkipKind.Picked.text())?
+                let rest = (left.lookup(cid) ?? 1) - 1
+                let _ = left.insert(cid, rest)
+                if rest == 0 { let _ = sql"DELETE FROM contents WHERE id = $cid".exec()? }
+                if problems.contains("$on\t$p") { let _ = sql"DELETE FROM skipped WHERE drive_id = $on AND path = $p AND kind IN ('damaged', 'failed')".exec()? }
+                let _ = sql"UPDATE drives SET files = files - 1, bytes = bytes - $n WHERE id = $on".exec()?
+                add_left_out(on, p, n, r.mtime_ns, SkipKind.Picked.text())?
                 taken += 1
                 if taken % 500 == 0 {
                     skipping.files_done = taken
                     skipping.set(taken)
                 }
             }
-            for m in marks {
-                let at = m.path.clone()
-                let under = "${m.path}/%"
-                let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind IN ('picked', 'kept') AND (path = $at OR path LIKE $under)".exec()?
-                record_skip(did, m.path, .Picked, m.reason, m.files.to_u64(), m.bytes.to_u64())?
+            for id in marks.keys_view() {
+                let on = id
+                for m in marks.lookup(on) ?? [] {
+                    let at = m.path.clone()
+                    let under = "${m.path}/%"
+                    let _ = sql"DELETE FROM skipped WHERE drive_id = $on AND kind IN ('picked', 'kept') AND (path = $at OR path LIKE $under)".exec()?
+                    record_skip(on, m.path, .Picked, m.reason, m.files.to_u64(), m.bytes.to_u64())?
+                }
             }
         }
     } catch {
@@ -181,8 +356,7 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str]) -> Unstaged
     }
     sql.Db.commit(tx)?
     skipping.finish("${fmt_count(taken)} files skipped")
-    log_event("drive", "skipped ${out.skipped.len()} files deleted from ${d.label}'s staging")?
-    out
+    taken
 }
 
 priv fn part_verified(content_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
@@ -192,12 +366,15 @@ priv fn part_verified(content_id: i64) -> bool needs { sql.Db } fails { sql.Erro
 /// The pick marks for files deleted from staging: a folder whose every catalogued file is
 /// gone is marked once (the highest such folder, never the drive itself), so a deleted folder
 /// is one item the person skipped. Earlier marks inside a new mark fold into it.
-priv fn unstaged_marks(drive_id: i64, files: [Unstaged]) -> Vec<SkipRow> needs { sql.Db } fails { sql.Error } {
+/// Without `folders` each file is marked alone: on a drive where the person deleted nothing,
+/// a folder mark would also leave out files added to that folder later.
+priv fn unstaged_marks(drive_id: i64, files: [Unstaged], reason: str, folders: bool) -> Vec<SkipRow> needs { sql.Db } fails { sql.Error } {
     let removed: Set<str> = Set.new()
     for f in files { removed.insert(f.path.clone()) }
     let total: Map<str, u64> = Map.new()
     let gone: Map<str, u64> = Map.new()
-    for path in known_files(drive_id)?.keys_view() {
+    let known: Map<str, Known> = if folders { known_files(drive_id)? } else { Map.new() }
+    for path in known.keys_view() {
         let out = removed.contains(path)
         for dir in folders_of(path) {
             total.insert(dir.clone(), (total.lookup(dir) ?? 0) + 1)
@@ -221,7 +398,7 @@ priv fn unstaged_marks(drive_id: i64, files: [Unstaged]) -> Vec<SkipRow> needs {
             },
             .None => {
                 order.push(mark.clone())
-                at.insert(mark.clone(), SkipRow { path: mark.clone(), kind: SkipKind.Picked.text(), reason: "deleted from staging after the copy", files: 1, bytes: f.size })
+                at.insert(mark.clone(), SkipRow { path: mark.clone(), kind: SkipKind.Picked.text(), reason: reason.clone(), files: 1, bytes: f.size })
             },
         }
     }
@@ -249,18 +426,26 @@ priv fn folders_of(path: str) -> Vec<str> {
     out
 }
 
-/// What checking a drive's staging found, in a sentence or two.
+/// What checking a drive's staging found, in a few sentences.
 pub fn unstaged_text(r: UnstagedReport, accepted: bool) -> str {
     let n = r.skipped.len().to_i64()
+    let mine = n
+    for u in r.skipped { if !u.drive.is_empty() { mine -= 1 } }
+    let also = if mine == n { "" } else { " and ${count(n - mine, "file")} on other drives holding the same bytes" }
     let head = if n == 0 {
-        "No files are missing from ${r.label}'s staging folder."
+        if r.everywhere.is_empty() && r.kept.is_empty() { "No files are missing from ${r.label}'s staging folder." } else { "No file missing from ${r.label}'s staging folder can be skipped on its own." }
     } else if accepted {
-        "${count(n, "file")} deleted from ${r.label}'s staging (${fmt_bytes(r.skipped_bytes.to_u64())}) are now skipped: they will not be burned, and a search for skipped files finds them."
+        "${count(mine, "file")} deleted from ${r.label}'s staging$also (${fmt_bytes(r.skipped_bytes.to_u64())}) are now skipped: they will not be burned, and a search for skipped files finds them."
     } else {
         "${count(n, "file")} deleted from ${r.label}'s staging (${fmt_bytes(r.skipped_bytes.to_u64())}) can be skipped."
     }
-    if r.kept.is_empty() { return head }
-    "$head ${count(r.kept.len().to_i64(), "other file")} missing from staging cannot be skipped; the first: ${r.kept[0].path} (${r.kept[0].why})."
+    let wide = if r.everywhere.is_empty() { "" } else {
+        " ${count(r.everywhere.len().to_i64(), "file")} (${fmt_bytes(r.everywhere_bytes.to_u64())}) can be skipped only on all drives at once, because files on other drives hold the same bytes and the one staged copy of those bytes is gone. The first: ${r.everywhere[0].path} (${r.everywhere[0].why})."
+    }
+    let kept = if r.kept.is_empty() { "" } else {
+        " ${count(r.kept.len().to_i64(), "other file")} missing from staging cannot be skipped; the first: ${r.kept[0].path} (${r.kept[0].why})."
+    }
+    "$head$wide$kept"
 }
 
 test "a duplicate arriving after a deletion preview keeps its bytes and both catalog entries" {
@@ -273,9 +458,9 @@ test "a duplicate arriving after a deletion preview keeps its bytes and both cat
         }
         let _ = ingest(h, "/a", "A")?
         std.sys.Fs.remove("/home/staging/A/p")?
-        assert skip_unstaged(h, "A", false, [])?.skipped.len() == 1
+        assert skip_unstaged(h, "A", false, [], false)?.skipped.len() == 1
         let _ = ingest(h, "/b", "B")?
-        assert skip_unstaged(h, "A", true, ["p"])?.skipped.is_empty()
+        assert skip_unstaged(h, "A", true, ["p"], true)?.skipped.is_empty()
         assert totals()?.files == 2 && totals()?.queued == 1
         for label in ["A", "B"] {
             let files = known_files(find_drive(label)?.get()?.id)?
@@ -301,29 +486,30 @@ test "files deleted from staging become files the person skipped, and the rest s
         let stage = "/home/staging/HDD-001"
         std.sys.Fs.remove_tree("$stage/Video")?
         std.sys.Fs.remove("$stage/notes.txt")?
-        // One staged copy holds the bytes of both a.jpg and its backup, so they are still needed.
+        // One staged copy holds the bytes of both a.jpg and its backup: both are gone with it.
         let _ = try std.sys.Fs.remove("$stage/Photos/a.jpg")
         let _ = try std.sys.Fs.remove("$stage/Backup/a copy.jpg")
         // Never while this drive's copy or a burn holds its lock.
         for role in ["burn", drive_lock("hdd-001")] {
             let held = take_lock(h, role)?
-            let refused: Option<UnstagedReport> = try skip_unstaged(h, "HDD-001", true, [])
+            let refused: Option<UnstagedReport> = try skip_unstaged(h, "HDD-001", true, [], false)
             std.sys.Fs.Lock.release(move held)
             assert refused.is_none()
         }
         assert find_drive("HDD-001")?.get()?.files == 6
-        let look = skip_unstaged(h, "HDD-001", false, [])?
-        assert look.skipped.len() == 3
-        assert look.skipped[0].path == "Video/Old/y.dv" && look.skipped[2].path == "notes.txt"
-        assert look.skipped_bytes == 6 + 7 + 5
-        assert look.kept.len() == 2 && look.kept[0].why.contains("another file")
+        let look = skip_unstaged(h, "HDD-001", false, [], false)?
+        assert look.skipped.len() == 5 && look.kept.is_empty() && look.everywhere.is_empty()
+        assert look.skipped[0].path == "Backup/a copy.jpg" && look.skipped[1].path == "Photos/a.jpg"
+        assert look.skipped[2].path == "Video/Old/y.dv" && look.skipped[4].path == "notes.txt"
+        assert look.skipped_bytes == 7 + 7 + 6 + 7 + 5
         // Looking changes nothing.
         assert find_drive("HDD-001")?.get()?.files == 6
         assert search("x skipped:only", 5)?.is_empty()
         // Only what the person saw listed is skipped: a file deleted after the list stays.
         std.sys.Fs.remove("$stage/Photos/b.jpg")?
-        let r = skip_unstaged(h, "HDD-001", true, ["Video/Old/y.dv", "Video/x.dv", "notes.txt"])?
-        assert r.skipped.len() == 3
+        // Bytes go whole: a.jpg is not skipped without its backup, which holds the same bytes.
+        let r = skip_unstaged(h, "HDD-001", true, ["Video/Old/y.dv", "Video/x.dv", "notes.txt", "Photos/a.jpg"], false)?
+        assert r.skipped.len() == 3 && r.kept.len() == 1 && r.kept[0].path == "Photos/a.jpg" && r.kept[0].why.contains("not in the list you confirmed")
         assert search("b.jpg", 5)?[0].state == "queued"
         std.sys.write_text("$stage/Photos/b.jpg", "photo b")?
         let d = find_drive("HDD-001")?.get()?
@@ -337,7 +523,7 @@ test "files deleted from staging become files the person skipped, and the rest s
         assert marks.len() == 2
         assert marks[0].path == "Video" && marks[0].kind == "picked" && marks[0].files == 2 && marks[0].bytes == 13
         assert marks[1].path == "notes.txt"
-        // Only the photos wait for a disc; a.jpg still does, from its other file.
+        // Only the photos wait for a disc.
         assert sql"SELECT count(*) FROM contents WHERE state = 'queued'".scalar<i64>()? == 2
         let did = d.id
         assert sql"SELECT count(*) FROM files_fts WHERE files_fts MATCH 'notes'".scalar<i64>()? == 0
@@ -348,7 +534,75 @@ test "files deleted from staging become files the person skipped, and the rest s
         assert !std.sys.Fs.exists("$stage/Video/x.dv")?
         assert search("y skipped:only", 5)?.len() == 1
         assert find_drive("HDD-001")?.get()?.files == 3
-        // Nothing more is missing that can be skipped.
-        assert skip_unstaged(h, "HDD-001", true, [])?.skipped.is_empty()
+        // a.jpg and its backup are skipped together.
+        let both = skip_unstaged(h, "HDD-001", true, [], false)?
+        assert both.skipped.len() == 2 && both.skipped_bytes == 14
+        assert search("jpg skipped:only", 5)?.len() == 2
+        assert sql"SELECT count(*) FROM contents WHERE state = 'queued'".scalar<i64>()? == 1
+        assert find_drive("HDD-001")?.get()?.files == 1
+        assert skip_unstaged(h, "HDD-001", true, [], false)?.skipped.is_empty()
+    }
+}
+
+test "bytes other drives' files hold are skipped on every drive at once, or not at all" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        // A DVD's VIDEO_TS.BUP is a copy of its VIDEO_TS.IFO, and Finder shows the colon as a slash.
+        let dvd = "Movies/Frost:Nixon.dvdmedia/VIDEO_TS"
+        std.sys.Fs.make_dir_all("/a/$dvd")?
+        std.sys.Fs.make_dir_all("/b/Old")?
+        std.sys.write_text("/a/$dvd/VIDEO_TS.BUP", "dvd menu")?
+        std.sys.write_text("/a/$dvd/VIDEO_TS.IFO", "dvd menu")?
+        std.sys.write_text("/a/$dvd/VTS_01_1.VOB", "the film")?
+        std.sys.write_text("/b/Old/menu.ifo", "dvd menu")?
+        let _ = ingest(h, "/a", "A")?
+        let _ = ingest(h, "/b", "B")?
+        // Spoon staged the menu's bytes once, on A; B's file holds them through that copy.
+        assert !std.sys.Fs.exists("/home/staging/B/Old/menu.ifo")?
+        std.sys.Fs.remove_tree("/home/staging/A/Movies")?
+        let look = skip_unstaged(h, "A", false, [], false)?
+        assert look.skipped.len() == 1 && look.skipped[0].path == "$dvd/VTS_01_1.VOB"
+        assert look.kept.is_empty() && look.everywhere.len() == 3 && look.everywhere_bytes == 24
+        let first = look.everywhere[0]
+        assert first.drive.is_empty() && first.path.starts_with(dvd)
+        assert first.why.starts_with("the same bytes are recorded for B/Old/menu.ifo, which has no staged copy either: Spoon staged these bytes once, as ")
+        // One of the DVD's two files was the staged copy; the other names it.
+        let second = look.everywhere[1]
+        assert first.why.contains("as this file's copy here") != second.why.contains("as this file's copy here")
+        assert first.why.contains("as $dvd/VIDEO_TS.") || second.why.contains("as $dvd/VIDEO_TS.")
+        let theirs = look.everywhere[2]
+        assert theirs.drive == "B" && theirs.path == "Old/menu.ifo" && unstaged_name(theirs) == "B/Old/menu.ifo"
+        let text = unstaged_text(look, false)
+        assert text.contains("3 files (24 B) can be skipped only on all drives at once") && text.contains("B/Old/menu.ifo")
+        // While B is being copied, the bytes stay.
+        let _ = sql"UPDATE drives SET state = 'ingesting' WHERE label = 'B'".exec()?
+        let busy = skip_unstaged(h, "A", false, [], true)?
+        assert busy.everywhere.is_empty() && busy.kept.len() == 2 && busy.kept[0].why.contains("B is still being copied")
+        let _ = sql"UPDATE drives SET state = 'staged' WHERE label = 'B'".exec()?
+        // Skipping on A alone leaves them, and so does skipping all drives without B's file listed.
+        let mine = skip_unstaged(h, "A", true, [], false)?
+        assert mine.skipped.len() == 1 && mine.everywhere.len() == 3
+        let keys: Vec<str> = []
+        for u in look.everywhere { keys.push(unstaged_key(u.drive, u.path)) }
+        let part = skip_unstaged(h, "A", true, [keys[0].clone(), keys[1].clone()], true)?
+        assert part.skipped.is_empty() && part.kept.len() == 2
+        assert find_drive("B")?.get()?.files == 1 && search("menu", 5)?[0].state == "queued"
+        // A drive being worked on is never changed.
+        let held = take_lock(h, drive_lock("B"))?
+        let refused: Option<UnstagedReport> = try skip_unstaged(h, "A", true, keys, true)
+        std.sys.Fs.Lock.release(move held)
+        assert refused.is_none() && find_drive("B")?.get()?.files == 1
+        let all = skip_unstaged(h, "A", true, keys, true)?
+        assert all.skipped.len() == 3 && all.skipped_bytes == 24
+        assert unstaged_text(all, true).starts_with("2 files deleted from A's staging and 1 file on other drives holding the same bytes (24 B) are now skipped")
+        assert find_drive("A")?.get()?.files == 0 && find_drive("B")?.get()?.files == 0
+        assert sql"SELECT count(*) FROM contents".scalar<i64>()? == 0
+        let hits = search("menu skipped:yes", 5)?
+        assert hits.len() == 1 && hits[0].state == "skip:picked"
+        let marks = pick_marks(find_drive("B")?.get()?.id)?
+        assert marks.len() == 1 && marks[0].path == "Old/menu.ifo" && marks[0].reason == "its bytes were deleted from A's staging after the copy"
+        // Archiving B again keeps its file out.
+        assert ingest(h, "/b", "B")?.copied == 0 && find_drive("B")?.get()?.files == 0
     }
 }

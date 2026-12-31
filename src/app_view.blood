@@ -1345,6 +1345,7 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
         // A report can list a million files: read it in place, never copy it each frame.
         let found = !looking && !a.copies.is_empty() && a.copies[0].unstaged is .Some(_)
         let n: u64 = 0
+        let wide: u64 = 0
         if look is .Looking(i) {
             // The look's own progress, so a slow look never reads as a stuck one.
             let c = a.copies[i]
@@ -1378,6 +1379,19 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 }
             }
             shown = 0
+            wide = r.everywhere.len()
+            for u in r.everywhere {
+                if shown == UNSTAGED_ROWS { v.text("more-wide", "… and ${fmt_count(r.everywhere.len() - UNSTAGED_ROWS)} more on all drives", lk.muted); break }
+                shown += 1
+                v.row("w-${unstaged_key(u.drive, u.path)}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
+                    v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("p", unstaged_name(u), lk.body)
+                        v.text("w", u.why, lk.muted)
+                    }
+                    v.text("z", fmt_bytes(u.size.to_u64()), lk.muted)
+                }
+            }
+            shown = 0
             for u in r.kept {
                 if shown == UNSTAGED_ROWS { v.text("more-kept", "… and ${fmt_count(r.kept.len() - UNSTAGED_ROWS)} more that stay", lk.muted); break }
                 shown += 1
@@ -1391,7 +1405,8 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.text("found", "Select Look Again to check ${a.unstage}'s staging folder.", lk.muted)
         }
         v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            spoon.kit.button(mut v, "go", if n == 0 { "Skip Deleted Files" } else { "Skip ${count(n.to_i64(), "File")}" }, primary(n == 0 || looking || a.burn.active), Msg.UnstageGo(a.unstage.clone()))
+            spoon.kit.button(mut v, "go", if n == 0 { "Skip Deleted Files" } else { "Skip ${count(n.to_i64(), "File")}" }, primary(n == 0 || looking || a.burn.active), Msg.UnstageGo(a.unstage.clone(), false))
+            if wide > 0 { spoon.kit.button(mut v, "all", "Skip ${count((n + wide).to_i64(), "File")} on All Drives", secondary(looking || a.burn.active), Msg.UnstageGo(a.unstage.clone(), true)) }
             spoon.kit.button(mut v, "again", "Look Again", secondary(looking || a.burn.active), Msg.UnstageFind(a.unstage.clone()))
             spoon.kit.button(mut v, "show", "Show Staging in Finder", secondary(false), Msg.UnstageShow(a.unstage.clone()))
             spoon.kit.button(mut v, "cancel", "Cancel", secondary(false), Msg.UnstageCancel)

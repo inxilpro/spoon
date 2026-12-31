@@ -338,7 +338,7 @@ test "deleting a verified file's staged copy leaves it archived" {
         assert search("photos", 5)?[0].state == "verified"
         // Whatever is left in staging, a verified file is never skipped.
         let _ = try std.sys.Fs.remove_tree("/home/staging/HDD-001")
-        let r = skip_unstaged(h, "HDD-001", true, [])?
+        let r = skip_unstaged(h, "HDD-001", true, [], false)?
         assert r.skipped.is_empty() && r.kept.is_empty()
         let hits = search("photos skipped:yes", 5)?
         assert hits.len() == 2
@@ -852,7 +852,7 @@ test "a copy with a cached duplicate survives rename, skip, requeue, restore and
             assert (try std.sys.Fs.remove("/home/staging/A/drop")).is_ok()
             assert !run_job(Work { job: .FindDeleted { label: "A" }, home: h.clone(), practice: false }, edit, ledger).1
             assert std.sync.Shared.with_mutex<Board, bool>(edit, |mut x: Board| -> bool { x.unstaged is .Some(r) && r.skipped_bytes == 8 })
-            assert !run_job(Work { job: .SkipDeleted { label: "A", paths: ["drop"] }, home: h.clone(), practice: false }, edit, ledger).1
+            assert !run_job(Work { job: .SkipDeleted { label: "A", paths: ["drop"], everywhere: false }, home: h.clone(), practice: false }, edit, ledger).1
             assert rename_refusal(h, "A", "Photos").is_empty()
             assert (std.sys.Fs.read_text("/home/staging/Photos/shared") ?? "") == "shared bytes"
             answer(reader, .Stop)

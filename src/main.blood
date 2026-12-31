@@ -52,6 +52,8 @@ pub enum Cmd {
         label: str,
         @cli.Command(help: "Record them as skipped, so they are not burned")
         accept: bool,
+        @cli.Command(help: "With --accept, also skip the deleted files whose bytes files on other drives hold, and those files: their one staged copy is gone")
+        all_drives: bool,
     },
     @cli.Command(help: "Give a drive a new label, also after it is copied or burned. Discs already made keep the old label in their own inventory.")
     Rename {
@@ -221,15 +223,17 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
                 let _ = close_finished_drives(h)?
             }
         },
-        .SkipDeleted { label, accept } => {
+        .SkipDeleted { label, accept, all_drives } => {
             let h = home_from_env()
             provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
                 prepare_catalog()?
-                let r = skip_unstaged(h, label, accept, [])?
-                for f in r.skipped { say("${if accept { "SKIPPED" } else { "DELETED" }}  ${r.label}/${f.path}  ${fmt_bytes(f.size.to_u64())}")? }
+                let r = skip_unstaged(h, label, accept, [], all_drives)?
+                for f in r.skipped { say("${if accept { "SKIPPED" } else { "DELETED" }}  ${if f.drive.is_empty() { "${r.label}/${f.path}" } else { unstaged_name(f) }}  ${fmt_bytes(f.size.to_u64())}")? }
+                for f in r.everywhere { say("SHARED   ${if f.drive.is_empty() { "${r.label}/${f.path}" } else { unstaged_name(f) }}  ${f.why}")? }
                 for f in r.kept { say("KEPT     ${r.label}/${f.path}  ${f.why}")? }
                 say(unstaged_text(r, accept))?
                 if !accept && !r.skipped.is_empty() { say("Run `spoon skip-deleted ${r.label} --accept` to skip them.")? }
+                if !r.everywhere.is_empty() { say("Run `spoon skip-deleted ${r.label} --accept --all-drives` to skip the SHARED files too, on every drive.")? }
                 if accept { let _ = close_finished_drives(h)? }
             }
         },
