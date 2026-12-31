@@ -90,6 +90,47 @@ test "with Keep Burned Files on, staged copies move to burned only once every by
     }
 }
 
+test "a burned file that cannot be moved aside stays in staging, and its drive's folder stays too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        std.sys.Fs.make_dir_all(h.burned())?
+        std.sys.write_text(h.keep_burned_file(), "")?
+        // A file where the drive's burned folder would go: no move can succeed.
+        std.sys.write_text("/home/burned/HDD-001", "in the way")?
+        let _ = ingest(h, "/src", "HDD-001")?
+        let r = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        assert r.verified == ["DISC-0001"] && r.drives_done == ["HDD-001"]
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/Photos/b.jpg")? == "photo b!"
+        assert std.sys.Fs.read_text("/home/staging/HDD-001/Photos/a.jpg")? == "photo a"
+        // Archived all the same, and the catalog does not call them staged.
+        assert totals()?.verified == 2 && find_drive("HDD-001")?.get()?.state == "backed_up"
+        assert sql"SELECT count(*) FROM contents WHERE stage_path IS NOT NULL".scalar<i64>()? == 0
+    }
+}
+
+test "renaming a drive takes its burned files along, unless a folder has the new name already" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.keep_burned_file(), "")?
+        let _ = ingest(h, "/src", "HDD-001")?
+        let _ = burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })?
+        let r = rename_drive(h, "HDD-001", "Photos-2009")?
+        assert r.burned_left.is_empty() && !renamed_text(r).contains("burned")
+        assert std.sys.Fs.read_text("/home/burned/Photos-2009/Photos/b.jpg")? == "photo b!"
+        assert !std.sys.Fs.exists("/home/burned/HDD-001")?
+        std.sys.Fs.make_dir_all("/home/burned/Taken")?
+        let again = rename_drive(h, "Photos-2009", "Taken")?
+        assert again.burned_left == "/home/burned/Photos-2009"
+        assert renamed_text(again).contains("Its burned files stay in /home/burned/Photos-2009")
+        assert std.sys.Fs.read_text("/home/burned/Photos-2009/Photos/b.jpg")? == "photo b!"
+    }
+}
+
 test "a disc that reads back wrong is a coaster and its checked image goes on the next blank" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], ["DISC-0001"])) } {
         migrate()?

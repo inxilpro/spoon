@@ -171,7 +171,8 @@ To keep a copy of what is already on discs, turn on **Keep Burned Files** in Set
 General (or create an empty `keep-burned` file in the Spoon folder for the CLI). After a disc
 verifies, Spoon moves its staged files into `burned/`, laid out like `staging/`, instead of
 deleting them; **Show in Finder** beside the switch opens that folder. The move is a rename on
-the same disk, so it copies nothing. Burned files do not count toward the 1 TB budget, but they
+the same disk, so it copies nothing; a file that cannot be moved stays in `staging/` and the
+log says so. Renaming a drive renames its folder in `burned/` too. Burned files do not count toward the 1 TB budget, but they
 still use disk space: when the disk fills, copies wait (or the CLI stops) and say so, and
 deleting files from `burned/` frees the room. Spoon never reads them again, so delete them
 whenever you like.

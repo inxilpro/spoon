@@ -315,35 +315,38 @@ priv fn image_still_good(d: DiscRow) -> bool needs { sql.Db, std.sys.Fs, std.sys
 
 /// Frees the staged copies a verified disc settled (`settle` has committed, so the catalog no
 /// longer points at them): deletes them, or with Keep Burned Files on, renames each to the same
-/// place under `burned/`. A rename stays on the staging volume and copies nothing. A copy that
-/// cannot be moved is deleted as before, so a problem in `burned/` never fills staging.
+/// place under `burned/`. A rename stays on the staging volume and copies nothing, and one that
+/// fails leaves the file where it was, and `drive_done` then keeps the drive's staging folder.
 pub fn retire_staged(h: Home, files: [str]) needs { std.sys.Fs, std.sys.Stdio } {
-    let keep = h.keeps_burned()
+    if !h.keeps_burned() {
+        for f in files { let _ = try std.sys.Fs.remove(f) }
+        return
+    }
     let root = "${h.staging()}/"
     let made = ""
     let failed: u64 = 0
     let first = ""
     for f in files {
-        if keep && f.starts_with(root) {
-            let to = std.path.join(h.burned(), f[root.len()..].clone())
-            let dir = std.path.parent(to) ?? h.burned()
-            let moved = try {
-                if dir != made {
-                    std.sys.Fs.make_dir_all(dir)?
-                    made = dir.clone()
-                }
-                std.sys.Fs.rename(f, to)?
-            }
-            if moved is .Err(e) {
-                failed += 1
-                if first.is_empty() { first = "${e.path}: ${e.kind.message()}" }
-            } else {
-                continue
-            }
+        // Not under staging, as a copy recorded before the Spoon folder moved: nothing to mirror.
+        if !f.starts_with(root) {
+            let _ = try std.sys.Fs.remove(f)
+            continue
         }
-        let _ = try std.sys.Fs.remove(f)
+        let to = std.path.join(h.burned(), f[root.len()..].clone())
+        let dir = std.path.parent(to) ?? h.burned()
+        let moved = try {
+            if dir != made {
+                std.sys.Fs.make_dir_all(dir)?
+                made = dir.clone()
+            }
+            std.sys.Fs.rename(f, to)?
+        }
+        if moved is .Err(e) {
+            failed += 1
+            if first.is_empty() { first = "${e.path}: ${e.kind.message()}" }
+        }
     }
-    if failed > 0 { say_err("could not move ${count(failed.to_i64(), "verified file")} to ${h.burned()} (first: $first), so Spoon deleted them from staging") }
+    if failed > 0 { say_err("could not move ${count(failed.to_i64(), "verified file")} to ${h.burned()} (first: $first); they stay in staging") }
 }
 
 /// Deletes a disc's image and the burn log a stopped run may have left beside it.
@@ -358,6 +361,7 @@ pub fn remove_image(image: str) needs { std.sys.Fs } {
 /// hears exactly what that covers.
 priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
     // Settlement already removed verified files. Never sweep a reopened drive's new files.
+    let stuck = false
     let cleanup: Option<std.sys.Fs.Lock> = try take_lock(h, drive_lock(label))
     if move cleanup is .Some(lock) {
         defer std.sys.Fs.Lock.release(move lock)
@@ -367,19 +371,44 @@ priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, 
             let dir = std.path.join(h.staging(), label)
             let root = "$dir/"
             if sql"SELECT count(*) FROM contents WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($root)) = $root AND state IN ('queued', 'packed')".scalar<i64>()? == 0 {
-                let _ = try std.sys.Fs.remove_tree(dir)
+                // What is left would be deleted: with Keep Burned Files on it is kept too, and
+                // the folder goes only once nothing is left in it.
+                let keep = h.keeps_burned()
+                if keep { retire_staged(h, files_under(dir)) }
+                stuck = keep && !files_under(dir).is_empty()
+                if !stuck { let _ = try std.sys.Fs.remove_tree(dir) }
             }
         }
     }
     let problems = match find_drive(label)? { .Some(d) => problem_count(d.id)?, .None => 0 }
     let burned = std.path.join(h.burned(), label)
-    let gone = if std.sys.Fs.exists(burned) ?? false { "its staging copy is deleted, and the burned files Spoon kept are in $burned" } else { "its staging copy is deleted" }
+    let staged = std.path.join(h.staging(), label)
+    let gone = if stuck {
+        "Spoon could not move all of its staging copy to $burned, so the rest stays in $staged"
+    } else if std.sys.Fs.exists(burned) ?? false {
+        "its staging copy is deleted, and the burned files Spoon kept are in $burned"
+    } else {
+        "its staging copy is deleted"
+    }
     if problems == 0 {
         say_err("$label: every file spoon copied is on a verified disc; $gone. Each file is on one disc only, so keep the drive until you have a second copy.")
     } else {
         say_err("$label: every file spoon could copy is on a verified disc, but $problems files or folders could not be read (see `spoon status`); $gone.")
     }
     report.drives_done.push(label.clone())
+}
+
+/// Every file below `dir` (anything that is not a folder), for a done drive's staging folder.
+priv fn files_under(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dirs: Vec<str> = [dir.clone()]
+    while (try dirs.pop()).ok() is .Some(at) {
+        for e in std.sys.Fs.list(at) ?? [] {
+            let p = std.path.join(at, e.name)
+            if e.kind == std.sys.FileKind.Dir { dirs.push(p) } else { out.push(p) }
+        }
+    }
+    out
 }
 
 /// Closes the drives whose copied files are all on verified discs with no burn to come, as

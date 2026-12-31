@@ -9,6 +9,9 @@ pub struct Renamed {
     /// Discs already made with the drive's files. Their inventories and catalog copies were
     /// written under `from` and cannot change; the local catalog knows them under `to`.
     pub discs: Vec<str>,
+    /// The drive's folder of kept burned files (`Home.burned`) when it could not take the new
+    /// name, or empty.
+    pub burned_left: str = "",
 }
 
 /// Why the drive labelled `from` cannot be renamed `to`, or empty. `taken` holds every
@@ -109,6 +112,13 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
     }
     sql.Db.commit(tx)?
     if std.sys.Fs.exists(old_dir)? { move_staging(old_dir, new_dir)? }
+    // Kept burned files follow the drive, unless a folder of that name is there already.
+    let old_burned = std.path.join(h.burned(), old)
+    let new_burned = std.path.join(h.burned(), to)
+    let burned_left = ""
+    if std.sys.Fs.exists(old_burned) ?? false {
+        if (std.sys.Fs.exists(new_burned) ?? true) || (try std.sys.Fs.rename(old_burned, new_burned)) is .Err(_) { burned_left = old_burned }
+    }
     // The discs holding any of the drive's files, a page of its files at a time.
     let on: Set<i64> = Set.new()
     let after: i64 = 0
@@ -126,7 +136,7 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
     for r in sql"SELECT id, label FROM discs WHERE state IN ('built', 'burning', 'burned', 'verified') ORDER BY label".query_as<LabelRow>()? {
         if on.contains(r.id) { discs.push(r.label.clone()) }
     }
-    Renamed { from: old, to: to.clone(), files: d.files, discs }
+    Renamed { from: old, to: to.clone(), files: d.files, discs, burned_left }
 }
 
 @derive(sql.Row)
@@ -142,6 +152,7 @@ priv fn check_drive_name(old: str, to: str) needs { sql.Db } fails { sql.Error, 
 /// What a rename did, in words.
 pub fn renamed_text(r: Renamed) -> str {
     let s = "${r.from} is now ${r.to}. Its ${count(r.files, "file")}, and everything Spoon keeps about them, are under the new name. Print a new label for the drive."
+    if !r.burned_left.is_empty() { s.push(" Its burned files stay in ${r.burned_left}: Spoon could not move that folder to the new name, so later discs' files go in a folder named ${r.to}.") }
     if r.discs.is_empty() { return s }
     let which = if r.discs.len() == 1 { "${r.discs[0]} was" } else { "${std.text.join(r.discs, ", ")} were" }
     "$s $which made before the rename: the inventory and catalog copy on ${if r.discs.len() == 1 { "it" } else { "them" }} still say ${r.from}. Checking ${if r.discs.len() == 1 { "it" } else { "them" }} works as before, and Spoon's search and restore find the files under ${r.to}."

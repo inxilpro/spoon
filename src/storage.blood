@@ -174,12 +174,15 @@ priv fn du_bytes(out: str) -> Option<u64> {
 /// `burned/` are the person's to keep, not work waiting for a disc, so they do not count
 /// toward the 1 TB; they still take free space, which limits copies on its own.
 priv fn measure_home(h: Home) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
-    // One du over everything else, so hard links between staging and images count once.
-    let args: Vec<str> = ["-skHc"]
-    let listed = try std.sys.Fs.list(h.root)
-    match move listed {
-        .Ok(entries) => for e in entries { if e.name != "burned" { args.push(std.path.join(h.root, e.name)) } },
-        .Err(e) => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: ${e.kind.message()}" },
+    let args: Vec<str> = ["-skH", h.root.clone()]
+    if std.sys.Fs.exists(h.burned()) ?? false {
+        // One du over everything else, so hard links between staging and images count once.
+        args = ["-skHc"]
+        let listed = try std.sys.Fs.list(h.root)
+        match move listed {
+            .Ok(entries) => for e in entries { if e.name != "burned" { args.push(std.path.join(h.root, e.name)) } },
+            .Err(e) => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: ${e.kind.message()}" },
+        }
     }
     // Files may disappear mid-walk as a disc settles. Retry once, but never use a partial
     // total from a failed walk.
