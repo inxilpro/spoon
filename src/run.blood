@@ -78,10 +78,10 @@ pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec
         if cols.len() != 2 { continue }
         let name = cols[0].clone()
         let sha = cols[1].clone()
-        let got = try hash_file(std.path.join(mount, name))
+        let got = try sha256_file(std.path.join(mount, name))
         match move got {
             .Err(e) => problems.push("$name: unreadable (${e.kind.message()})"),
-            .Ok(d) => if d.sha256 != sha { problems.push("$name: SHA-256 differs") },
+            .Ok(d) => if d.0 != sha { problems.push("$name: SHA-256 differs") },
         }
     }
     let total: u64 = 0
@@ -92,8 +92,13 @@ pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec
         let path = std.path.join(mount, p.disc_path)
         let m = meter
         let read = try {
-            let (sha, b3) = all { sha256_metered(label, path, m)?, blake3_file(path)? }
-            (sha, b3)
+            // Only whole files have a BLAKE3 digest. A part has its own SHA-256.
+            if p.part == 0 {
+                let (sha, b3) = all { sha256_metered(label, path, m)?, blake3_file(path)? }
+                (sha, b3.0)
+            } else {
+                (sha256_metered(label, path, m)?, "")
+            }
         }
         meter.done = m.done + p.length.to_u64()
         match move read {
@@ -107,7 +112,7 @@ pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec
                     problems.push("${p.disc_path}: ${sha.1} bytes, expected ${p.length}")
                 } else if sha.0 != want_sha {
                     problems.push("${p.disc_path}: SHA-256 differs")
-                } else if p.part == 0 && b3.0 != p.content_blake3 {
+                } else if p.part == 0 && b3 != p.content_blake3 {
                     problems.push("${p.disc_path}: BLAKE3 differs")
                 }
             },

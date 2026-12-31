@@ -112,18 +112,18 @@ priv fn new_folders(on_disc: Set<str>, dir: str) -> u64 {
 /// Besides `cost`, a piece takes room for each folder it is the first on its disc to need, and
 /// for its path, which INVENTORY.tsv holds twice (as stored, and as it was on the drive).
 /// Without these, a disc of many small folders is planned fuller than its image can be.
-pub fn pack(pieces: Vec<Placed>, budget: u64, keep_partial: bool, min_fill_pct: u64) -> Vec<Vec<Placed>> {
+/// Stop after `max_discs` discs (0 for all), without limiting which pieces can fill them.
+pub fn pack(pieces: Vec<Placed>, budget: u64, keep_partial: bool, min_fill_pct: u64, max_discs: u64) -> Vec<Vec<Placed>> {
     let discs: Vec<Vec<Placed>> = []
     let used: Vec<bool> = Vec.filled(pieces.len(), false)
     let left = pieces.len()
     let start: u64 = 0
-    while left > 0 {
+    while left > 0 && (max_discs == 0 || discs.len() < max_discs) {
         while used[start] { start += 1 }
         let disc: Vec<Placed> = []
         let free = budget
         // What the pieces take by themselves, which is how full the disc counts as.
         let filled: u64 = 0
-        let smallest = std.u64.MAX
         let folders: Set<str> = Set.new()
         // Neighbours mostly share a folder, so the last answer is kept.
         let dir = ""
@@ -147,8 +147,6 @@ pub fn pack(pieces: Vec<Placed>, budget: u64, keep_partial: bool, min_fill_pct: 
                 let up = dir.clone()
                 while !up.is_empty() && folders.insert(up.clone()) { up = folder_of(up) }
                 fresh = 0
-            } else if c < smallest {
-                smallest = c
             }
             if free < cost(0) { break }
         }
@@ -203,7 +201,7 @@ test "a file bigger than a disc is split into parts that each fit" {
         total += p.length
     }
     assert total == 25_000_000
-    let discs = pack(ps, budget, true, 0)
+    let discs = pack(ps, budget, true, 0, 0)
     assert discs.len() == 3
 }
 
@@ -218,9 +216,11 @@ test "small files fill the gap a large file leaves, and order is kept within a d
         Item { content_id: 4, size: 1_000_000, disc_path: "d" },
         Item { content_id: 5, size: 1_000_000, disc_path: "e" },
     ]
-    let discs = pack(expand(its, budget), budget, true, 0)
+    let discs = pack(expand(its, budget), budget, true, 0, 0)
     assert discs.len() == 2
     assert discs[0].len() == 4
+    let first = pack(expand(its, budget), budget, true, 0, 1)
+    assert first.len() == 1 && first[0] == discs[0]
     assert discs[0][1].disc_path == "c"
     assert discs[1].len() == 1
     assert discs[1][0].disc_path == "b"
@@ -229,7 +229,7 @@ test "small files fill the gap a large file leaves, and order is kept within a d
 test "every piece lands on exactly one disc and no disc overflows" {
     let budget: u64 = 50_000_000
     let its = items(200, 1_234_567)
-    let discs = pack(expand(its, budget), budget, true, 0)
+    let discs = pack(expand(its, budget), budget, true, 0, 0)
     let seen: Set<i64> = Set.new()
     for d in discs {
         let used: u64 = 0
@@ -245,9 +245,9 @@ test "every piece lands on exactly one disc and no disc overflows" {
 test "a mostly empty last disc waits for more files unless told to finish" {
     let budget: u64 = 10_000_000
     let its = items(12, 1_000_000)
-    let waiting = pack(expand(its, budget), budget, false, 90)
+    let waiting = pack(expand(its, budget), budget, false, 90, 0)
     assert waiting.len() == 1
-    let all = pack(expand(its, budget), budget, true, 90)
+    let all = pack(expand(its, budget), budget, true, 90, 0)
     assert all.len() == 2
     assert all[1].len() == 3
 }
@@ -261,7 +261,7 @@ test "a folder takes room on its disc, once however many files it holds" {
         apart.push(Item { content_id: i.to_i64() + 1, size: 16, disc_path: "D/dir$i/f" })
         together.push(Item { content_id: i.to_i64() + 1, size: 16, disc_path: "D/dir0/f$i" })
     }
-    let discs = pack(expand(apart, budget), budget, true, 0)
+    let discs = pack(expand(apart, budget), budget, true, 0, 0)
     assert discs.len() == 2
     let placed: u64 = 0
     for d in discs {
@@ -276,13 +276,13 @@ test "a folder takes room on its disc, once however many files it holds" {
         placed += d.len()
     }
     assert placed == 10
-    assert pack(expand(together, budget), budget, true, 0).len() == 1
+    assert pack(expand(together, budget), budget, true, 0, 0).len() == 1
 }
 
 test "a piece that passes the budget with its folders still gets a disc" {
     let budget: u64 = 10_000_000
     let deep = Item { content_id: 1, size: 25_000_000, disc_path: "D/a/b/c/d/e/f/movie.mkv" }
-    let discs = pack(expand([deep, Item { content_id: 2, size: 16, disc_path: "D/a/note.txt" }], budget), budget, true, 0)
+    let discs = pack(expand([deep, Item { content_id: 2, size: 16, disc_path: "D/a/note.txt" }], budget), budget, true, 0, 0)
     assert discs.len() == 3
     assert discs[0].len() == 1
     assert discs[2].len() == 2

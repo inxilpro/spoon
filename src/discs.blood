@@ -124,7 +124,7 @@ pub fn plan_discs(capacity: u64, reserve: u64, finish: bool) -> u64 needs { sql.
     recut_requeued(budget)?
     let pieces = requeued_pieces()?
     for p in expand(queued_items()?, budget) { pieces.push(p.clone()) }
-    let plan = pack(pieces.clone(), budget, finish, 90)
+    let plan = pack(pieces, budget, finish, 90, PLAN_AHEAD)
     if plan.is_empty() { return 0 }
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     let wrote = try {
@@ -132,7 +132,6 @@ pub fn plan_discs(capacity: u64, reserve: u64, finish: bool) -> u64 needs { sql.
             let n: u64 = 0
             let planned: Set<str> = Set.new()
             for disc in plan {
-                if n == PLAN_AHEAD { break }
                 write_disc(disc, capacity)?
                 for p in disc { let _ = planned.insert("${p.content_id}:${p.part}") }
                 n += 1

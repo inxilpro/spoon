@@ -70,7 +70,7 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     let meta = ""
     for name in ["README.txt", "INVENTORY.tsv", "XATTRS.tsv", "catalog.sqlite.gz"] {
         let path = std.path.join(src, name)
-        if std.sys.Fs.exists(path)? { meta.push("$name\t${hash_file(path)?.sha256}\n") }
+        if std.sys.Fs.exists(path)? { meta.push("$name\t${sha256_file(path)?.0}\n") }
     }
     set_disc_meta(d.id, meta)?
     let image = std.path.join(h.images(), "${d.label}.iso")
