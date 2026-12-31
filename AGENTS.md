@@ -84,7 +84,10 @@ Layout (all `namespace spoon` except `src/gui/`):
   Settings window's tabs and rows. It knows nothing of `App` or `Msg`; change the look here.
 - `app.blood`, `app_view.blood`, `browse.blood`: the window's state and updates, its drawing,
   and the catalog queries for browsing. The window's timed catalog refresh runs on a reader thread
-  (`catalog_reader`, asked through `Refresh`). Keep label lookups on `label_reader` so a big search cannot delay printing. `gui/main.blood` (`spoon.gui.main`) starts the app.
+  (`catalog_reader`, asked through `Refresh`). Keep label lookups on `label_reader` so a big search cannot delay printing,
+  and `mount`/diskutil on `volume_reader`. The window opens before the catalog is read (`App.loaded`) and its
+  connection opens `trusted`, since checking the whole file reads all of it; nothing it waits for at launch or quit
+  may walk the catalog or a folder. `gui/main.blood` (`spoon.gui.main`) starts the app.
   `mac/` holds Info.plist and the icon.
 
 Every long step reports progress through `Progress` (`progress.blood`); keep it that way, and keep

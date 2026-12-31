@@ -108,8 +108,14 @@ pub struct App {
     pub settings: bool = false
     pub settings_tab: u64 = 0
     pub ov: Overview = Overview {}
+    /// Whether `ov` has been read since the window opened the catalog. Until then the pages
+    /// say the catalog is being read instead of showing an empty one.
+    pub loaded: bool = false
     /// Why the catalog could not be read, or empty.
     pub problem: str = ""
+    /// The volumes mounted under /Volumes as `volume_reader` last listed them, and those with
+    /// the companion's, named after the catalog drives copied from them.
+    pub mounted: Vec<Volume> = []
     pub volumes: Vec<Volume> = []
     /// The mounted drive picked for archiving, and the label it gets.
     pub picked: str = ""
@@ -433,11 +439,12 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             // Counting a big catalog takes seconds, so a running job refreshes it every 10 s, on
             // the reader's thread; the window keeps drawing meanwhile.
             if done || burned || ((a.busy() || a.burn.active) && a.polls % 40 == 0) { a.ask_refresh(refresh) }
-            if a.take_refresh(refresh) { a.scan_volumes() }
+            if a.take_refresh(refresh) { a.label_volumes() }
+            a.take_volumes(refresh)
             if a.tab == TAB_CATALOG { a.poll_tree(refresh) }
             a.sync_web(web)
         },
-        .Volumes => a.scan_volumes(),
+        .Volumes => ask_volumes(refresh),
         .Tab(t) => { a.confirm_omit = .None; a.confirm_lost = ""; a.tab = t },
         .OpenSettings => a.settings = true,
         .CloseSettings => a.settings = false,
@@ -1327,32 +1334,6 @@ priv fn current_step(line: str, log: [str]) -> str {
     if log.is_empty() { "" } else { log[log.len() - 1].clone() }
 }
 
-/// Reads the catalog: the overview, and the folder being browsed. Keeps what it had if the
-/// catalog is busy.
-pub fn App.reload(mut a: App) needs { sql.Db, std.sys.Env, std.sys.Fs } {
-    let id = a.drive_id
-    let folder = a.folder.clone()
-    let ignored = a.show_ignored
-    let r = try {
-        let ov = overview()?
-        let listing = if id != 0 { list_folder(id, folder, ignored)? } else { Listing {} }
-        (ov, listing)
-    }
-    match move r {
-        .Ok(got) => {
-            let (ov, listing) = got
-            a.ov = ov
-            let h = home_for(a.practice)
-            let catalog: u64 = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
-            a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - catalog
-            a.listing = listing
-            a.seen = load_seen(h)
-            a.problem = ""
-        },
-        .Err(e) => a.problem = "Cannot read the catalog: ${catalog_error_text(e)}.",
-    }
-}
-
 priv fn App.open_drive(mut a: App, id: i64) needs { sql.Db } {
     a.drive_id = id
     a.folder = ""
@@ -1410,6 +1391,10 @@ pub struct Refresh {
     /// A drive or disc whose label to look up, and the answer, until the window takes it.
     pub label: str = ""
     pub label_got: Option<LabelLookup> = .None
+    /// Whether the window asked for the mounted volumes, and what `volume_reader` found, until
+    /// the window takes it.
+    pub volumes_want: bool = false
+    pub volumes_got: Option<Vec<Volume>> = .None
 }
 
 /// What the catalog says a label prints: its text, or why it could not be read.
@@ -1586,6 +1571,7 @@ priv fn App.ask_refresh(a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>
 priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { std.sys.Env, std.sys.Fs } {
     let got = std.sync.Shared.with_mutex<Refresh, Option<Fresh>>(refresh, |mut x: Refresh| -> Option<Fresh> { std.mem.replace(mut x.got, .None) })
     let .Some(f) = move got else { return false }
+    a.loaded = true
     if move f.ov is .Some(ov) {
         a.ov = ov
         // An open drive keeps its id across a rename. Its actions must use its new label.
@@ -1613,7 +1599,9 @@ priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Ref
 }
 
 /// Runs the window over the catalog in `h` until it closes (false) or practice mode changes
-/// (true). The window keeps one connection open: opening one checks the whole file.
+/// (true). The window keeps one connection open, and opens it trusted: checking the whole
+/// file, as every other open does, read all 4 GB of a big catalog before the window could
+/// draw. Copies and burns, which write most, still check it when they open their own.
 pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     app.limited = std.sys.Fs.exists(h.limit_file()) ?? false
     app.keep_burned = h.keeps_burned()
@@ -1621,19 +1609,28 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
     let r1 = try {
         std.sys.Fs.make_dir_all(h.root)?
         // One reader each for clicks, catalog refreshes and label lookups.
-        provide { sql.sqlite.Open(h.catalog(), readers: 3) } {
+        provide { sql.sqlite.Open(h.catalog(), readers: 3, trusted: true) } {
             prepare_catalog()?
-            let here = h.clone()
-            std.sync.Shared.with_mutex<Board, ()>(copies[0], |mut b: Board| { b.fill_home = .Some(here) })
+            // Filling in older files' types opens a connection of its own, so it waits for a
+            // catalog that needs it.
+            if begin_type_fill()? is .Some(_) {
+                let here = h.clone()
+                std.sync.Shared.with_mutex<Board, ()>(copies[0], |mut b: Board| { b.fill_home = .Some(here) })
+            }
+            app.problem = ""
             let refresh = std.sync.Shared.new_mutex<Refresh>(Refresh {})
             let more = false
             scope {
                 let t = fork { catalog_reader(refresh) }
                 let labels = fork { label_reader(refresh) }
+                let vols = fork { volume_reader(refresh) }
                 more = turns(mut app, mut r, copies, burner, web, refresh)
+                // On quit the window goes now, not after the readers finish what they read.
+                if !more { r.close() }
                 std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
                 t.join_ok()
                 labels.join_ok()
+                vols.join_ok()
             }
             std.sync.Shared.release_mutex(move refresh)
             more
@@ -1653,10 +1650,13 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
             scope {
                 let t = fork { catalog_reader(refresh) }
                 let labels = fork { label_reader(refresh) }
+                let vols = fork { volume_reader(refresh) }
                 more = turns(mut app, mut r, copies, burner, web, refresh)
+                if !more { r.close() }
                 std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
                 t.join_ok()
                 labels.join_ok()
+                vols.join_ok()
             }
             std.sync.Shared.release_mutex(move refresh)
             more
@@ -1666,11 +1666,18 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
 }
 
 priv fn turns(mut app: App, mut r: ui.app.Runner<Win, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let keep = app.problem.clone()
     app.label_mm = load_label_length()
-    app.reload()
-    if !keep.is_empty() { app.problem = keep }
-    app.scan_volumes()
+    // The window opens at once; the reader counts the catalog, which takes seconds when it
+    // is big, and the pages say so meanwhile. Over the empty stand-in for a catalog that
+    // would not open, there is nothing to read, and the problem stays shown.
+    app.seen = load_seen(home_for(app.practice))
+    if app.problem.is_empty() {
+        app.loaded = false
+        app.ask_refresh(refresh)
+    } else {
+        app.loaded = true
+    }
+    ask_volumes(refresh)
     while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, copies, burner, web, refresh) }) {
         if app.reopen {
             app.reopen = false
@@ -1681,10 +1688,10 @@ priv fn turns(mut app: App, mut r: ui.app.Runner<Win, Msg>, copies: [std.sync.Sh
 }
 
 /// Lists volumes mounted under /Volumes, leaving out hidden ones and Spoon's own discs. A folder
-/// there with nothing mounted on it (left by an unclean eject) is not listed. A volume belongs to
-/// a catalog drive only when its path and, where both are known, its volume UUID match, so a
-/// different drive that mounts under the same name gets a new label.
-pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+/// there with nothing mounted on it (left by an unclean eject) is not listed. A volume in
+/// `known`, the last list, keeps its UUID while the same device stays mounted: diskutil takes
+/// a moment for each new one.
+pub fn mounted_volumes(known: [Volume]) -> Vec<Volume> needs { std.sys.Fs, std.sys.Process } {
     let table = try run_ok("/sbin/mount", [])
     let mounts = match table { .Ok(t) => volume_mounts(t), .Err(_) => [] }
     let entries = try std.sys.Fs.list("/Volumes")
@@ -1696,27 +1703,70 @@ pub fn App.scan_volumes(mut a: App) needs { std.sys.Fs, std.sys.Process } {
             let device = ""
             for (dev, at) in mounts { if at == path { device = dev.clone() } }
             if device.is_empty() { continue }
-            // diskutil takes a moment, so a volume keeps its UUID while the same device stays mounted.
             let uuid = ""
             let disk = ""
             let slice = ""
-            let known = false
-            for v in a.volumes {
-                if v.path == path && v.device == device { uuid = v.uuid.clone(); disk = v.disk.clone(); slice = v.slice.clone(); known = true }
+            let seen = false
+            for v in known {
+                if v.path == path && v.device == device { uuid = v.uuid.clone(); disk = v.disk.clone(); slice = v.slice.clone(); seen = true }
             }
-            if !known {
+            if !seen {
                 let id = volume_id(path)
                 uuid = id.volume_uuid.clone()
                 disk = id.disk.clone()
                 slice = id.slice.clone()
             }
-            let label = ""
-            let state = ""
-            for d in a.ov.drives {
-                if same_drive(d, path, uuid) { label = d.label.clone(); state = d.state.clone() }
-            }
-            found.push(Volume { name: e.name.clone(), path, label, state, device, uuid, disk, slice })
+            found.push(Volume { name: e.name.clone(), path, label: "", state: "", device, uuid, disk, slice })
         }
+    }
+    found
+}
+
+/// Lists the mounted volumes whenever the window asks, on a thread of its own: `mount` and a
+/// diskutil call for each new volume took seconds with several drives attached, and on the
+/// window's thread they froze it, first of all while it opened.
+priv fn volume_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let known: Vec<Volume> = []
+    loop {
+        let (quit, want) = std.sync.Shared.with_mutex<Refresh, (bool, bool)>(refresh, |mut x: Refresh| -> (bool, bool) {
+            (x.quit, std.mem.replace(mut x.volumes_want, false))
+        })
+        if quit { break }
+        if !want {
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            continue
+        }
+        known = mounted_volumes(known.view_of())
+        let found = known.clone()
+        std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.volumes_got = .Some(found) })
+    }
+}
+
+/// Asks `volume_reader` to list the mounted volumes again.
+priv fn ask_volumes(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
+    std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.volumes_want = true })
+}
+
+/// Takes the volumes `volume_reader` listed, if it has listed them since the last poll.
+priv fn App.take_volumes(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
+    let got = std.sync.Shared.with_mutex<Refresh, Option<Vec<Volume>>>(refresh, |mut x: Refresh| -> Option<Vec<Volume>> { std.mem.replace(mut x.volumes_got, .None) })
+    let .Some(m) = move got else { return }
+    a.mounted = m
+    a.label_volumes()
+}
+
+/// The volumes to archive from: those mounted here and the companion's, each named after the
+/// catalog drive copied from it. A volume belongs to a catalog drive only when its path and,
+/// where both are known, its volume UUID match, so a different drive that mounts under the
+/// same name gets a new label.
+pub fn App.label_volumes(mut a: App) {
+    let found: Vec<Volume> = []
+    for m in a.mounted {
+        let v = m.clone()
+        for d in a.ov.drives {
+            if same_drive(d, v.path, v.uuid) { v.label = d.label.clone(); v.state = d.state.clone() }
+        }
+        found.push(v)
     }
     for cv in companion_volumes(a.companion, a.ov.drives.view_of()) { found.push(cv.clone()) }
     a.volumes = found
@@ -1919,11 +1969,14 @@ test "folder crumbs" {
     assert folder_prefix("Photos/", 5) == "Photos/"
 }
 
-/// Tells the worker to stop; returns whether a job is still running.
+/// Tells the worker to stop; returns whether a job is still running, or waiting to start. A
+/// waiting job's worker may be opening the catalog for it, which reads the whole file and
+/// cannot be cut short, and would then start the job; nothing is written yet, so Spoon quits
+/// without waiting for either.
 pub fn quit_worker(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
     std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
         b.quit = true
-        b.running is .Some(_)
+        b.running is .Some(_) || b.job is .Some(_)
     })
 }
 

@@ -95,7 +95,8 @@ pub fn draw(w: Win, a: App, mut v: ui.View<Msg>) {
             // A new key starts the page at the top (see `page_key`).
             v.scroll(page_key(a), ui.Box { h: .Fill }) { mut v =>
                 v.col("inner", ui.Box { gap: 22.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 10.0, bottom: 18.0 } }) { mut v =>
-                    if a.tab == TAB_BURN { draw_burn(a, mut v, lk) } else if a.tab == TAB_CATALOG { draw_catalog(a, mut v, lk) } else { draw_archive(a, mut v, lk) }
+                    // Until the catalog is read, a page would show it empty.
+                    if !a.loaded {} else if a.tab == TAB_BURN { draw_burn(a, mut v, lk) } else if a.tab == TAB_CATALOG { draw_catalog(a, mut v, lk) } else { draw_archive(a, mut v, lk) }
                 }
             }
         }
@@ -254,7 +255,8 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
         return
     }
     let tt = a.ov.totals
-    spoon.kit.page_header(mut v, k, "head", "Catalog", "${count(tt.drives, "drive")}, ${count(tt.files, "file")}, ${count(tt.discs_verified, "verified disc")}") { mut v =>
+    let sub = if a.loaded { "${count(tt.drives, "drive")}, ${count(tt.files, "file")}, ${count(tt.discs_verified, "verified disc")}" } else { "" }
+    spoon.kit.page_header(mut v, k, "head", "Catalog", sub) { mut v =>
         spoon.kit.button(mut v, "advanced", if a.advanced { "Hide Advanced" } else { "Advanced Search" }, spoon.kit.Button {}, Msg.Advanced)
         v.row("search", ui.Box { w: .Fixed { pt: 380.0 }, align: .Center }) { mut v =>
             v.field("field", "Search all drives by path, type:image, drive:HDD-001", a.query, ui.FieldSpec { style: lk.field }, { move s => Msg.Query(s) })
@@ -273,6 +275,7 @@ priv fn draw_notices(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
     }
     if !a.problem.is_empty() { spoon.kit.banner(mut v, k, "problem", .Bad, false, a.problem) { mut _v => } }
+    if !a.loaded { spoon.kit.banner(mut v, k, "loading", .Info, true, "Reading the catalog…") { mut _v => } }
     draw_print_note(a, mut v, lk)
     if a.confirm_quit {
         spoon.kit.panel(mut v, k, "quit", .Warn) { mut v =>
@@ -1320,6 +1323,9 @@ priv fn draw_rename(a: App, mut v: ui.View<Msg>, lk: Looks) {
     }
 }
 
+/// The most rows each list in the Skip Deleted Files card shows.
+const UNSTAGED_ROWS: u64 = 12
+
 /// Skipping the files deleted from the open drive's staging folder after its copy.
 priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
     v.col("unstage", ui.Box { gap: 8.0, style: lk.card }) { mut v =>
@@ -1327,7 +1333,8 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
         v.text("b", "Delete what you do not want archived from ${a.unstage}'s staging folder, then look again here. Spoon lists the files that are gone, and skipping them records them as if you had left them out before the copy: they are not burned, a search for skipped files finds them, and archiving ${a.unstage} again keeps them out. Files with bytes on a disc stay as they are.", lk.muted)
         let look = a.unstage_look()
         let looking = a.staging_busy(a.unstage)
-        let found: Option<UnstagedReport> = if looking || a.copies.is_empty() { .None } else { a.copies[0].unstaged.clone() }
+        // A report can list a million files: read it in place, never copy it each frame.
+        let found = !looking && !a.copies.is_empty() && a.copies[0].unstaged is .Some(_)
         let n: u64 = 0
         if look is .Looking(i) {
             // The look's own progress, so a slow look never reads as a stuck one.
@@ -1346,12 +1353,14 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.text("found", why, lk.skip)
         } else if look is .Failed(why) {
             v.text("found", "Spoon could not look: ${why}", lk.bad)
-        } else if found is .Some(r) && r.label == a.unstage {
+        } else if found && a.copies[0].unstaged is .Some(r) && r.label == a.unstage {
             n = r.skipped.len()
             v.text("found", unstaged_text(r, false), lk.body)
+            // Each list shows its first rows only: drawing every row of a large report froze
+            // the window.
             let shown: u64 = 0
             for u in r.skipped {
-                if shown == 12 { v.text("more", "… and ${r.skipped.len() - 12} more", lk.muted); break }
+                if shown == UNSTAGED_ROWS { v.text("more", "… and ${fmt_count(r.skipped.len() - UNSTAGED_ROWS)} more", lk.muted); break }
                 shown += 1
                 v.row("s-${u.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.text("p", u.path, lk.body)
@@ -1359,14 +1368,17 @@ priv fn draw_unstage(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     v.text("z", fmt_bytes(u.size.to_u64()), lk.muted)
                 }
             }
+            shown = 0
             for u in r.kept {
+                if shown == UNSTAGED_ROWS { v.text("more-kept", "… and ${fmt_count(r.kept.len() - UNSTAGED_ROWS)} more that stay", lk.muted); break }
+                shown += 1
                 v.row("k-${u.path}", ui.Box { gap: 12.0, align: .Center, style: lk.row }) { mut v =>
                     v.text("p", u.path, lk.body)
                     v.space()
                     v.text("w", "stays: ${u.why}", lk.muted)
                 }
             }
-        } else if found is .None {
+        } else if !found {
             v.text("found", "Select Look Again to check ${a.unstage}'s staging folder.", lk.muted)
         }
         v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>

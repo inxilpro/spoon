@@ -646,6 +646,29 @@ pub fn du_folders(out: str) -> Vec<u64> {
     sizes
 }
 
+/// What `du -skH dir` prints, or empty when it fails or Spoon quits first. du walks every file
+/// in the folder, which takes minutes in a full staging folder, and quitting waited for it; it
+/// only reads, so stopping it loses nothing.
+priv fn du_until_quit(web: std.sync.Shared<std.sync.Mutex<Web>>, dir: str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/du")
+    for a in ["-skH", dir.clone()] { std.sys.arg(mut c, a) }
+    let child = try { std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })? } catch { _ => return "" }
+    loop {
+        match try child.wait_within(200_000_000) {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => if web_quitting(web) {
+                child.abort()
+                return ""
+            },
+            .Err(_) => break,
+        }
+    }
+    match try child.close() {
+        .Ok(out) => if out.status == (std.sys.Exit.Code { code: 0 }) { out.stdout } else { "" },
+        .Err(_) => "",
+    }
+}
+
 /// Measures Spoon's folders about once a minute while the page is on, on a thread of its
 /// own, since `du` over a full staging folder can take a while.
 pub fn web_measure(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -662,7 +685,7 @@ pub fn web_measure(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Fs
             space.free = free_space(h.root) ?? 0
             for (dir, is_staging) in [(h.staging(), true), (h.images(), false)] {
                 if !(std.sys.Fs.exists(dir) ?? false) { continue }
-                let sizes = du_folders(run_ok("/usr/bin/du", ["-skH", dir.clone()]) ?? "")
+                let sizes = du_folders(du_until_quit(web, dir))
                 let n = if sizes.is_empty() { 0 } else { sizes[0] }
                 if is_staging { space.staging = n } else { space.images = n }
             }
@@ -671,7 +694,8 @@ pub fn web_measure(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Fs
                 if w.space.root == space.root { w.space = space.clone() }
             })
         }
-        std.sys.Clock.sleep(std.time.millis(500))
+        // Short, so quitting does not wait for the nap.
+        std.sys.Clock.sleep(std.time.millis(100))
     }
 }
 
