@@ -339,6 +339,8 @@ pub fn phone_view(a: App) -> PhoneView {
     let tt = a.ov.totals
     let queued = if !a.ov.pending.is_empty() && !a.burn.active {
         "${a.ov.pending} is waiting to be burned."
+    } else if !a.counted {
+        "Counting what is waiting for a disc…"
     } else if tt.queued_bytes > 0 {
         "${count(tt.queued, "file")} (${fmt_bytes(tt.queued_bytes.to_u64())}) waiting for a disc."
     } else { "Nothing is waiting for a disc." }

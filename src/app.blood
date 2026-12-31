@@ -117,6 +117,9 @@ pub struct App {
     /// Whether `ov` has been read since the window opened the catalog. Until then the pages
     /// say the catalog is being read instead of showing an empty one.
     pub loaded: bool = false
+    /// Whether `ov.totals.queued` and `queued_bytes` have been counted (see `queue_totals`).
+    /// The reader counts them after it sends `ov`, which the pages show at once.
+    pub counted: bool = false
     /// Why the catalog could not be read, or empty.
     pub problem: str = ""
     /// The volumes mounted under /Volumes as `volume_reader` last listed them, and those with
@@ -1392,8 +1395,9 @@ pub struct Refresh {
     pub folder: str = ""
     pub ignored: bool = false
     pub query: str = ""
-    /// What the reader found, until the window takes it.
+    /// What the reader found, until the window takes it, and the queue it counted after.
     pub got: Option<Fresh> = .None
+    pub queue_got: Option<Queued> = .None
     /// A search whose matches to sort into folders (see `match_tree`), the one the reader
     /// sorts now and how many it has so far, and the finished tree, until the window takes it.
     pub tree_want: str = ""
@@ -1482,10 +1486,16 @@ pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs {
             fresh.hits = hits
             fresh.query_error = problem
         }
+        let read_ok = fresh.problem.is_empty()
         std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
             x.read = want
             x.got = .Some(fresh)
         })
+        // Counting the queue reads every content; the pages are showing by then.
+        if read_ok {
+            let counted: Option<Queued> = try queue_totals()
+            if counted is .Some(_) { std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.queue_got = counted }) }
+        }
     }
 }
 
@@ -1582,11 +1592,23 @@ priv fn App.ask_refresh(a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>
 /// window shows: a folder or search the person changed since keeps what they asked for.
 /// Returns whether it took a refresh.
 priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let got = std.sync.Shared.with_mutex<Refresh, Option<Fresh>>(refresh, |mut x: Refresh| -> Option<Fresh> { std.mem.replace(mut x.got, .None) })
-    let .Some(f) = move got else { return false }
+    let got = std.sync.Shared.with_mutex<Refresh, (Option<Fresh>, Option<Queued>)>(refresh, |mut x: Refresh| -> (Option<Fresh>, Option<Queued>) {
+        (std.mem.replace(mut x.got, .None), std.mem.replace(mut x.queue_got, .None))
+    })
+    let (fresh, queue) = move got
+    if queue is .Some(q) {
+        a.ov.totals.queued = q.queued
+        a.ov.totals.queued_bytes = q.queued_bytes
+        a.counted = true
+    }
+    let .Some(f) = move fresh else { return false }
     a.loaded = true
     if move f.ov is .Some(ov) {
+        // The queue the reader counted last stands until it counts it again.
+        let (queued, queued_bytes) = (a.ov.totals.queued, a.ov.totals.queued_bytes)
         a.ov = ov
+        a.ov.totals.queued = queued
+        a.ov.totals.queued_bytes = queued_bytes
         // An open drive keeps its id across a rename. Its actions must use its new label.
         for d in a.ov.drives {
             if d.id == a.drive_id && d.label != a.drive_label {
@@ -1680,15 +1702,18 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
 
 priv fn turns(mut app: App, mut r: ui.app.Runner<Win, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { Native, ui.WindowHost, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     app.label_mm = load_label_length()
-    // The window opens at once; the reader counts the catalog, which takes seconds when it
-    // is big, and the pages say so meanwhile. Over the empty stand-in for a catalog that
-    // would not open, there is nothing to read, and the problem stays shown.
+    // The window opens at once; the reader reads the catalog's small tables, then counts the
+    // queue, which takes seconds when the catalog is big, and the pages say so meanwhile.
+    // Over the empty stand-in for a catalog that would not open, there is nothing to read,
+    // and the problem stays shown.
     app.seen = load_seen(home_for(app.practice))
     if app.problem.is_empty() {
         app.loaded = false
+        app.counted = false
         app.ask_refresh(refresh)
     } else {
         app.loaded = true
+        app.counted = true
     }
     ask_volumes(refresh)
     while r.next(mut app, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds, copies, burner, web, refresh) }) {

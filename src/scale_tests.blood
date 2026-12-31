@@ -65,8 +65,10 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             assert t.files == s.n("files") && t.contents == s.n("contents") && t.queued == s.n("queued") && t.verified == s.n("verified")
             s.done("totals")
             let ov = overview()?
-            assert ov.drives.len().to_i64() == t.drives && ov.discs.len() == 3
+            assert ov.drives.len().to_i64() == t.drives && ov.discs.len() == 3 && ov.totals.files == t.files
             s.done("overview")
+            assert queue_totals()? == Queued { queued: t.queued, queued_bytes: t.queued_bytes }
+            s.done("queue_totals")
             let big_id = find_drive(big)?.get()?.id
 
             // What a second copy of a drive starts from.

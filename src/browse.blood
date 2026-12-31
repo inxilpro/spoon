@@ -160,6 +160,20 @@ pub fn unread_kind(kind: str) -> bool { kind == "failed" || kind == "unreadable"
 /// The most rows a listing shows of each kind.
 pub const LIST_MAX: i64 = 2000
 
+/// What waits for a disc: contents not planned yet, and the parts of split files that wait
+/// for another disc.
+@derive(sql.Row, Eq, Show)
+pub struct Queued {
+    pub queued: i64,
+    pub queued_bytes: i64,
+}
+
+/// What the window shows first. It reads only the small tables, so it takes milliseconds on
+/// any catalog: the file count comes from each drive's row, which every file added or taken
+/// out updates in the same transaction. The queue reads `contents`, which takes a second or
+/// more on a catalog of millions of files, so the window asks for it apart (`queue_totals`);
+/// until then `totals.queued` and `totals.queued_bytes` are 0. `totals.contents` and
+/// `totals.verified` stay 0 here; `totals()` counts them for `spoon status`.
 pub fn overview() -> Overview needs { sql.Db } fails { sql.Error } {
     let drives = sql"SELECT id, label, source, state, files, bytes, volume_uuid FROM drives ORDER BY label".query_as<DriveRow>()?
     let discs = sql"""
@@ -186,7 +200,24 @@ SELECT d.label AS label, d.state AS state, d.files AS files, d.bytes AS bytes,
     AND (e.detail = 'staged drive ' || d.id OR e.detail LIKE 'staged ' || d.label || ' accepting %')), d.added_at) AS at
 FROM drives d WHERE d.state IN ('staged', 'burning', 'backed_up') ORDER BY at DESC LIMIT 6
 """.query_as<RecentDrive>()?
-    Overview { totals: totals()?, drives, discs, pending, pending_state, waiting, unread, picked, recent }
+    let files: i64 = 0
+    for d in drives { files += d.files }
+    let verified: i64 = 0
+    let coasters: i64 = 0
+    for d in discs {
+        if d.state == "verified" { verified += 1 }
+        if d.state == "coaster" { coasters += 1 }
+    }
+    let totals = Totals { drives: drives.len().to_i64(), files, contents: 0, queued: 0, queued_bytes: 0, verified: 0, discs_verified: verified, coasters }
+    Overview { totals, drives, discs, pending, pending_state, waiting, unread, picked, recent }
+}
+
+/// What waits for a disc, as `totals()` counts it.
+pub fn queue_totals() -> Queued needs { sql.Db } fails { sql.Error } {
+    sql"""
+SELECT (SELECT count(*) FROM contents WHERE state = 'queued') + (SELECT count(DISTINCT content_id) FROM requeued) AS queued,
+  (SELECT COALESCE(sum(size), 0) FROM contents WHERE state = 'queued') + (SELECT COALESCE(sum(length), 0) FROM requeued) AS queued_bytes
+""".query_one<Queued>()?
 }
 
 /// The paths under `prefix` sort between these two strings.
@@ -452,6 +483,10 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
         assert ov.waiting.len() == 1
         assert ov.waiting[0].label == "HDD-001"
         assert ov.waiting[0].problems == 1
+        // The overview counts files from the drives' rows, and the queue apart.
+        let t = totals()?
+        assert ov.totals.files == 8 && t.files == 8 && ov.totals.queued == 0
+        assert queue_totals()? == Queued { queued: t.queued, queued_bytes: t.queued_bytes } && t.queued == 8
 
         let root = list_folder(d.id, "", false)?
         assert root.files.len() == 1

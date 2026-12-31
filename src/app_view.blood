@@ -420,6 +420,10 @@ priv fn draw_ready(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
         return
     }
+    if !a.counted {
+        v.text("counting", "Counting what is waiting for a disc…", k.hero)
+        return
+    }
     if queued == 0 {
         v.text("empty", "Nothing is waiting for a disc.", k.hero)
         return
@@ -454,14 +458,16 @@ priv fn draw_queue(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     spoon.kit.cell_text(mut v, "state", cols[2], sentence(a.ov.pending_state), k.body)
                 }
             }
-            if queued > 0 {
+            if a.counted && queued > 0 {
                 spoon.kit.row(mut v, k, "queued", true, false) { mut v =>
                     spoon.kit.cell_text(mut v, "disc", cols[0], "Not planned yet", k.muted)
                     spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(queued), k.body)
                     spoon.kit.cell_text(mut v, "state", cols[2], if a.burn.active { "Waiting for another disc. You can copy a drive while the burner works." } else { "${count(tt.queued, "file")} waiting for a disc" }, k.muted)
                 }
             }
-            if queued == 0 && a.ov.pending.is_empty() {
+            if !a.counted {
+                spoon.kit.row(mut v, k, "counting", true, false) { mut v => v.text("t", "Counting what is waiting for a disc…", k.muted) }
+            } else if queued == 0 && a.ov.pending.is_empty() {
                 spoon.kit.row(mut v, k, "empty", true, false) { mut v => v.text("t", "Nothing is waiting for a disc.", k.muted) }
             }
         }

@@ -1275,16 +1275,19 @@ pub struct Totals {
 /// What the catalog holds. `queued` counts the parts of split files that wait for a disc, as
 /// well as files not planned yet, so a file's last part never drops out of sight.
 pub fn totals() -> Totals needs { sql.Db } fails { sql.Error } {
-    sql"""
+    let q = queue_totals()?
+    let t = sql"""
 SELECT (SELECT count(*) FROM drives) AS drives,
   (SELECT count(*) FROM files) AS files,
   (SELECT count(*) FROM contents) AS contents,
-  (SELECT count(*) FROM contents WHERE state = 'queued') + (SELECT count(DISTINCT content_id) FROM requeued) AS queued,
-  (SELECT COALESCE(sum(size), 0) FROM contents WHERE state = 'queued') + (SELECT COALESCE(sum(length), 0) FROM requeued) AS queued_bytes,
+  0 AS queued, 0 AS queued_bytes,
   (SELECT count(*) FROM contents WHERE state = 'verified') AS verified,
   (SELECT count(*) FROM discs WHERE state = 'verified') AS discs_verified,
   (SELECT count(*) FROM discs WHERE state = 'coaster') AS coasters
 """.query_one<Totals>()?
+    t.queued = q.queued
+    t.queued_bytes = q.queued_bytes
+    t
 }
 
 test "a duplicate file points at the first copy's content" {
