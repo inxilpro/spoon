@@ -239,16 +239,19 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
             }
             v.space()
             // The drive's less frequent actions sit in a menu, so the toolbar stays one short row.
-            v.col("tools-col", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            // The column keeps the toolbar's height and right edge, so the open menu hangs below
+            // it without moving it.
+            v.col("tools-col", ui.Box { w: .Hug, h: .Fixed { pt: spoon.kit.TOOLBAR_H }, gap: 4.0, align: .End }) { mut v =>
+                let open = a.dropdown == "drive-menu"
                 spoon.kit.toolbar(mut v, "tools") { mut v =>
                     spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked || a.drive_busy(a.drive_label), Msg.Restore(a.drive_label.clone(), a.folder.clone()))
                     spoon.kit.toolbar_item(mut v, "print", "Print Label", false, a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
-                    spoon.kit.toolbar_item(mut v, "more", if a.dropdown == "drive-menu" { "More ⌃" } else { "More ⌄" }, false, false, Msg.Dropdown("drive-menu"))
+                    spoon.kit.toolbar_menu(mut v, "more", "More", open, Msg.Dropdown("drive-menu"))
                 }
-                if a.dropdown == "drive-menu" {
+                if open {
                     let labels: Vec<str> = []
                     for item in drive_menu(a) { labels.push(drive_menu_label(item)) }
-                    ui.kit.menu(mut v, "menu", labels, .Dark, { i => Msg.DriveMenu(i) })
+                    spoon.kit.menu(mut v, "menu", labels, .None, .Hug, { i => Msg.DriveMenu(i) })
                 }
             }
         }
@@ -1438,7 +1441,7 @@ priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 if a.ov.drives[i].label.lower() == f.drive.lower() { at = i + 1 }
             }
             v.col("drive", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
-                ui.kit.select(mut v, "s", "Any drive", drives, .Some(at), a.dropdown == "drive", .Dark, Msg.Dropdown("drive"), { i => Msg.PickDrive(i) })
+                spoon.kit.select(mut v, "s", drives, at, a.dropdown == "drive", Msg.Dropdown("drive"), { i => Msg.PickDrive(i) })
             }
             v.col("dl", ui.Box { w: .Hug, pad: ui.Insets { left: 12.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => v.text("t", "Disc", lk.body) }
             let discs: Vec<str> = ["Any disc"]
@@ -1448,7 +1451,7 @@ priv fn draw_advanced(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 if a.ov.discs[i].label.lower() == f.disc.lower() { dat = i + 1 }
             }
             v.col("disc", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
-                ui.kit.select(mut v, "s", "Any disc", discs, .Some(dat), a.dropdown == "disc", .Dark, Msg.Dropdown("disc"), { i => Msg.PickDisc(i) })
+                spoon.kit.select(mut v, "s", discs, dat, a.dropdown == "disc", Msg.Dropdown("disc"), { i => Msg.PickDisc(i) })
             }
         }
         v.row("size", ui.Box { gap: 10.0, align: .Center }) { mut v =>

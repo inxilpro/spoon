@@ -60,19 +60,27 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, b: Button, move ms
 /// The capsule of related actions at the right of a page header, like a Mac toolbar group.
 /// Each item says whether it is the first, which draws no divider before it.
 pub fn toolbar<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2C2C2F)), border_w: 1.0, border: .Some(rgb(0x3A3A3D)), pad: ui.Insets.xy(4.0, 3.0) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, gap: 0.0, style: st }) { mut v => body(mut v) }
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2C2C2F)), border_w: 1.0, border: .Some(rgb(0x3A3A3D)), pad: ui.Insets.xy(TOOLBAR_INSET, 3.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: TOOLBAR_H }, align: .Center, gap: 0.0, style: st }) { mut v => body(mut v) }
+}
+
+/// The toolbar's height, for a header that keeps it in place while its menu is open.
+pub const TOOLBAR_H: f32 = 34.0
+priv const TOOLBAR_INSET: f32 = 5.0
+// Room between an item's label and its pill, so a label at either end clears the capsule's curve.
+priv const TOOLBAR_ITEM_PAD: f32 = 16.0
+
+priv fn toolbar_sep<Msg>(mut v: ui.View<Msg>, key: str) {
+    let line = v.style(ui.Style { bg: .Some(rgb(0x48484C)) })
+    v.rect("$key-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: line })
 }
 
 pub fn toolbar_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, first: bool, disabled: bool, move msg: Msg) {
-    if !first {
-        let line = v.style(ui.Style { bg: .Some(rgb(0x48484C)) })
-        v.rect("$key-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: line })
-    }
+    if !first { toolbar_sep(mut v, key) }
     let font = ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
     if disabled {
         let _ = move msg
-        let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 4.0) })
+        let st = v.style(ui.Style { pad: ui.Insets.xy(TOOLBAR_ITEM_PAD, 4.0) })
         let text = v.style(ui.Style { font, color: .Some(rgb(TERTIARY)) })
         v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: st }) { mut v =>
             v.describe(ui.DISABLED, "")
@@ -81,8 +89,82 @@ pub fn toolbar_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, first: bool,
         return
     }
     let id = v.scope_id().child(key)
-    let st = v.style(ui.Style { font, color: .Some(rgb(TEXT)), bg: .Some(rgb(0x2C2C2F)), corners: .Capsule, pad: ui.Insets.xy(12.0, 4.0), hover_bg: .Some(rgb(0x3A3A3E)), pressed_bg: .Some(rgb(0x444448)), focus_for: id })
+    let st = v.style(ui.Style { font, color: .Some(rgb(TEXT)), bg: .Some(rgb(0x2C2C2F)), corners: .Capsule, pad: ui.Insets.xy(TOOLBAR_ITEM_PAD, 4.0), hover_bg: .Some(rgb(0x3A3A3E)), pressed_bg: .Some(rgb(0x444448)), focus_for: id })
     v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, st, move msg)
+}
+
+/// The toolbar's last item, which opens a menu: its label and a chevron that points up while
+/// the menu is open. The chevron keeps one width, so the item does not change size.
+pub fn toolbar_menu<Msg>(mut v: ui.View<Msg>, key: str, label: str, open: bool, move msg: Msg) {
+    toolbar_sep(mut v, key)
+    let fill = if open { rgb(0x3A3A3E) } else { rgb(0x2C2C2F) }
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(fill), pad: ui.Insets { left: TOOLBAR_ITEM_PAD, top: 4.0, right: TOOLBAR_ITEM_PAD - 3.0, bottom: 4.0 }, hover_bg: .Some(rgb(0x3A3A3E)), pressed_bg: .Some(rgb(0x444448)) })
+    let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(rgb(TEXT)) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, label)
+        v.text("label", label, text)
+        v.system_symbol("chev", if open { "chevron.up" } else { "chevron.down" }, 12.0, 10.0, 2u8, .Color { color: rgb(TEXT) })
+    }
+}
+
+/// A menu that opens below its button and draws above the rest of the window. A row lights up
+/// under the pointer, and the panel takes every pointer event over it, so nothing behind it
+/// reacts. `chosen` marks the current choice of a picker; a menu of actions passes `.None`.
+/// `w` is `.Hug` for a menu as wide as its longest label, `.Fill` for one as wide as its picker.
+pub fn menu<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], chosen: Option<u64>, w: ui.Sizing, pick: |u64| -> Msg) {
+    if labels.len() == 0 { return }
+    let panel = v.style(ui.Style {
+        pad: ui.Insets.all(5.0)
+        radius: 9.0
+        border_w: 1.0
+        bg: .Some(rgb(0x1F1F21))
+        border: .Some(rgb(0x3A3A3D))
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.35
+        overlay: true
+        blocks_input: true
+    })
+    v.col(key, ui.Box { w, h: .Hug, gap: 0.0, style: panel }) { mut v =>
+        for i in 0..labels.len() {
+            let on = chosen is .Some(c) && c == i
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 30.0 } }) { mut v =>
+                let id = v.scope_id().child("item")
+                let row = v.style(ui.Style {
+                    font: ui.Font.sized(14.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                    pad: ui.Insets.xy(10.0, 5.0)
+                    radius: 5.0
+                    bg: .Some(if on { rgb(CONTROL) } else { rgb(0x1F1F21) })
+                    hover_bg: .Some(rgb(BLUE))
+                    pressed_bg: .Some(ui.Color.over_srgb(rgb(BLUE), rgb(0x000000), 0.15))
+                    color: .Some(rgb(TEXT))
+                    hover_color: .Some(rgb(0xFFFFFF))
+                    focus_for: id
+                })
+                v.button_box("item", labels[i], .Fill, .Fill, row, pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}
+
+/// A dropdown picker: a field-like button showing the choice, and below it `menu` while open.
+/// An open menu grows the picker downwards.
+pub fn select<Msg>(mut v: ui.View<Msg>, key: str, options: [str], chosen: u64, open: bool, move toggle: Msg, pick: |u64| -> Msg) {
+    v.col(key, ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(rgb(0x48484C)), bg: .Some(rgb(0x1E1E20)), hover_bg: .Some(rgb(0x2A2A2D)), pressed_bg: .Some(rgb(0x333336)), pad: ui.Insets { left: 10.0, top: 0.0, right: 9.0, bottom: 0.0 } })
+        let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(rgb(TEXT)) })
+        v.row("trigger", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+            v.on_click(move toggle)
+            let shown = if chosen < options.len() { options[chosen] } else { "" }
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, shown)
+            v.text("label", shown, text)
+            v.space()
+            v.system_symbol("chev", if open { "chevron.up" } else { "chevron.down" }, 12.0, 10.0, 2u8, .Color { color: rgb(SECONDARY) })
+        }
+        if open { menu(mut v, "menu", options, .Some(chosen), .Fill, pick) }
+    }
 }
 
 /// The round back button beside a page title.
