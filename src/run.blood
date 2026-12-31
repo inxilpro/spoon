@@ -248,7 +248,7 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
         if ejected is .Err(e) { say_err("could not eject ${d.label}: ${e.detail}") }
         if problems.is_empty() {
             let s = settle(d.id)?
-            for f in s.stage_files { let _ = try std.sys.Fs.remove(f) }
+            retire_staged(h, s.stage_files)
             for label in s.drives_done { drive_done(h, label, mut report)? }
             remove_image(d.image_path)
             report.verified.push(d.label.clone())
@@ -313,6 +313,39 @@ priv fn image_still_good(d: DiscRow) -> bool needs { sql.Db, std.sys.Fs, std.sys
     false
 }
 
+/// Frees the staged copies a verified disc settled (`settle` has committed, so the catalog no
+/// longer points at them): deletes them, or with Keep Burned Files on, renames each to the same
+/// place under `burned/`. A rename stays on the staging volume and copies nothing. A copy that
+/// cannot be moved is deleted as before, so a problem in `burned/` never fills staging.
+pub fn retire_staged(h: Home, files: [str]) needs { std.sys.Fs, std.sys.Stdio } {
+    let keep = h.keeps_burned()
+    let root = "${h.staging()}/"
+    let made = ""
+    let failed: u64 = 0
+    let first = ""
+    for f in files {
+        if keep && f.starts_with(root) {
+            let to = std.path.join(h.burned(), f[root.len()..].clone())
+            let dir = std.path.parent(to) ?? h.burned()
+            let moved = try {
+                if dir != made {
+                    std.sys.Fs.make_dir_all(dir)?
+                    made = dir.clone()
+                }
+                std.sys.Fs.rename(f, to)?
+            }
+            if moved is .Err(e) {
+                failed += 1
+                if first.is_empty() { first = "${e.path}: ${e.kind.message()}" }
+            } else {
+                continue
+            }
+        }
+        let _ = try std.sys.Fs.remove(f)
+    }
+    if failed > 0 { say_err("could not move ${count(failed.to_i64(), "verified file")} to ${h.burned()} (first: $first), so Spoon deleted them from staging") }
+}
+
 /// Deletes a disc's image and the burn log a stopped run may have left beside it.
 pub fn remove_image(image: str) needs { std.sys.Fs } {
     if image.is_empty() { return }
@@ -339,10 +372,12 @@ priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, 
         }
     }
     let problems = match find_drive(label)? { .Some(d) => problem_count(d.id)?, .None => 0 }
+    let burned = std.path.join(h.burned(), label)
+    let gone = if std.sys.Fs.exists(burned) ?? false { "its staging copy is deleted, and the burned files Spoon kept are in $burned" } else { "its staging copy is deleted" }
     if problems == 0 {
-        say_err("$label: every file spoon copied is on a verified disc; its staging copy is deleted. Each file is on one disc only, so keep the drive until you have a second copy.")
+        say_err("$label: every file spoon copied is on a verified disc; $gone. Each file is on one disc only, so keep the drive until you have a second copy.")
     } else {
-        say_err("$label: every file spoon could copy is on a verified disc, but $problems files or folders could not be read (see `spoon status`). Its staging copy is deleted.")
+        say_err("$label: every file spoon could copy is on a verified disc, but $problems files or folders could not be read (see `spoon status`); $gone.")
     }
     report.drives_done.push(label.clone())
 }

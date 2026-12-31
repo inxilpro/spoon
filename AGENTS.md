@@ -59,6 +59,9 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `filemeta.blood`: the `FileMeta` service (creation time, extended attributes) over `lstat` and
   `listxattr`/`getxattr`; `main` provides the C services, tests use `FileMeta.None`.
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
+  After `settle` commits, `retire_staged` deletes the disc's staged copies, or with Keep Burned
+  Files (`keep-burned` in the home) renames them into `burned/`; nothing in the catalog points
+  there, and the 1 TB budget (`measure_home`) leaves it out.
 - `label.blood`: what drive and disc labels say, for the NIIMBOT D11 label printer, and partition
   names: volumes on one physical disk are `HDD-007.1`, `HDD-007.2`, … with one label for the
   disk, and `drive:HDD-007` finds them all (`partition_of`). `mac/native_mac.m`

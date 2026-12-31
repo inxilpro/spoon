@@ -11,6 +11,12 @@ pub fn Home.staging(h: Home) -> str { std.path.join(h.root, "staging") }
 pub fn Home.images(h: Home) -> str { std.path.join(h.root, "images") }
 pub fn Home.rules(h: Home) -> str { std.path.join(h.root, "skip-rules.txt") }
 pub fn Home.fake_discs(h: Home) -> str { std.path.join(h.root, "fake-discs") }
+/// Staged copies moved aside after their disc verified, laid out as in `staging`, while
+/// `keep_burned_file` exists (Settings › Keep Burned Files). Nothing in the catalog points
+/// here: Spoon never reads these files again, and the person may delete them at any time.
+pub fn Home.burned(h: Home) -> str { std.path.join(h.root, "burned") }
+pub fn Home.keep_burned_file(h: Home) -> str { std.path.join(h.root, "keep-burned") }
+pub fn Home.keeps_burned(h: Home) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(h.keep_burned_file()) ?? false }
 
 pub fn home_from_env() -> Home needs { std.sys.Env } {
     if std.sys.Env.var("SPOON_HOME") is .Some(h) {

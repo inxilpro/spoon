@@ -1538,6 +1538,14 @@ priv fn draw_general(a: App, mut v: ui.View<Msg>, lk: Looks) {
         }
     }
     spoon.kit.note(mut v, k, "budget-note", "Spoon reserves 250 GB for disc images and the catalog. Copying waits for space and resumes after verification.")
+    v.spacer("gap2", .Fill, .Fixed { pt: 8.0 })
+    spoon.kit.form(mut v, k, "burned") { mut v =>
+        spoon.kit.form_row(mut v, k, "row", false, "Keep Burned Files", "") { mut v =>
+            spoon.kit.button(mut v, "show", "Show in Finder", small(false), Msg.ShowBurned)
+            spoon.kit.switch(mut v, "switch", "Keep burned files", a.keep_burned, false, Msg.KeepBurned)
+        }
+    }
+    spoon.kit.note(mut v, k, "burned-note", "After a disc verifies, Spoon moves its staged files to the “burned” folder inside the Spoon folder instead of deleting them. They don't count toward the 1 TB budget but still use disk space. Delete them when you no longer need them.")
 }
 
 /// The phone page: on or off, and while on its address and a QR code of it.

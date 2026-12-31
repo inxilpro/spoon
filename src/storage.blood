@@ -160,22 +160,36 @@ pub fn CopySpace.take(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<
     })
 }
 
+/// The bytes du reports on its last line: its only one, or the total of several (`-c`).
 priv fn du_bytes(out: str) -> Option<u64> {
-    let fields = out.trim().replace("\t", " ").split(" ")
+    let lines = out.trim().lines()
+    if lines.is_empty() { return .None }
+    let fields = lines[lines.len() - 1].trim().replace("\t", " ").split(" ")
     if fields.len() < 2 { return .None }
     let .Some(kib) = (try std.num.parse_u64(fields[0])).ok() else { return .None }
     .Some(kib * 1024)
 }
 
-/// Measures the home: bytes it uses and bytes free on its volume.
-priv fn measure_home(h: Home) -> (u64, u64) needs { std.sys.Process } fails { Stop } {
+/// Measures the home: bytes it uses and bytes free on its volume. Burned files kept in
+/// `burned/` are the person's to keep, not work waiting for a disc, so they do not count
+/// toward the 1 TB; they still take free space, which limits copies on its own.
+priv fn measure_home(h: Home) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    // One du over everything else, so hard links between staging and images count once.
+    let args: Vec<str> = ["-skHc"]
+    let listed = try std.sys.Fs.list(h.root)
+    match move listed {
+        .Ok(entries) => for e in entries { if e.name != "burned" { args.push(std.path.join(h.root, e.name)) } },
+        .Err(e) => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: ${e.kind.message()}" },
+    }
     // Files may disappear mid-walk as a disc settles. Retry once, but never use a partial
     // total from a failed walk.
-    let args = ["-skH", h.root.clone()]
-    let out = try { run_ok("/usr/bin/du", args) ?? run_ok("/usr/bin/du", args)? } catch {
-        ToolError { detail, .. } => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: $detail" },
+    let used = if args.len() == 1 { 0 } else {
+        let out = try { run_ok("/usr/bin/du", args) ?? run_ok("/usr/bin/du", args)? } catch {
+            ToolError { detail, .. } => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: $detail" },
+        }
+        let .Some(n) = du_bytes(out) else { fail Stop { reason: "Cannot read disk usage for ${h.root}." } }
+        n
     }
-    let .Some(used) = du_bytes(out) else { fail Stop { reason: "Cannot read disk usage for ${h.root}." } }
     let free = try { free_space(h.root)? } catch {
         ToolError { detail, .. } => fail Stop { reason: "Cannot check free space at ${h.root}: $detail" },
     }
@@ -184,7 +198,7 @@ priv fn measure_home(h: Home) -> (u64, u64) needs { std.sys.Process } fails { St
 
 /// Waits for room for `e`, in turn with the other copies. False means this file cannot fit,
 /// not that the rest of the drive should stop.
-pub fn CopySpace.reserve(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Process, std.tasks.Tasks } fails { Stop, sql.Error } {
+pub fn CopySpace.reserve(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop, sql.Error } {
     Operator.check_pause()?
     if e.size > PROJECT_BYTES - BURN_RESERVE - FILE_ALLOWANCE { return false }
     let me = s.ticket
@@ -202,7 +216,7 @@ priv fn leave_queue(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, me: u6
     })
 }
 
-priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Process, std.tasks.Tasks } fails { Stop, sql.Error } {
+priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, e: Entry) -> bool needs { Operator, sql.Db, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop, sql.Error } {
     let me = s.ticket
     let empty = false
     loop {
@@ -242,12 +256,12 @@ priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.
         let nothing = !queued && idle
         if nothing && empty {
             if room < FILE_ALLOWANCE {
-                fail Stop { reason: "No staging room left after reserving 250 GB for burning. Free space or move Spoon to a larger volume and archive again." }
+                fail Stop { reason: "No staging room left after reserving 250 GB for burning. Free space or move Spoon to a larger volume and archive again.${kept_note(h, free)}" }
             }
             return false
         }
         empty = nothing
-        let note = "Waiting for space for ${e.rel} (${fmt_bytes(e.size)}). Burn full discs to free room; if the queue cannot fill a disc, choose Burn everything queued now. Spoon uses ${fmt_bytes(used)} of 1 TB; 250 GB reserved for burning."
+        let note = "Waiting for space for ${e.rel} (${fmt_bytes(e.size)}). Burn full discs to free room; if the queue cannot fill a disc, choose Burn everything queued now. Spoon uses ${fmt_bytes(used)} of 1 TB; 250 GB reserved for burning.${kept_note(h, free)}"
         // Poll the small disc table, not millions of staged paths, during a long burn.
         let verified = sql"SELECT count(*) FROM discs WHERE state = 'verified'".scalar<i64>()?
         for _ in 0..20 {
@@ -258,6 +272,12 @@ priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.
     }
 }
 
+/// With Keep Burned Files on, burning frees no room, so a full disk waits for the person.
+priv fn kept_note(h: Home, free: u64) -> str needs { std.sys.Fs } {
+    if !h.keeps_burned() && !(std.sys.Fs.exists(h.burned()) ?? false) { return "" }
+    " Burned files Spoon keeps in ${h.burned()} do not count toward the 1 TB, but they stay on this disk (${fmt_bytes(free)} free): if burning does not free enough, delete files from that folder, or turn off Keep Burned Files in Settings so later discs free their room."
+}
+
 test "rolling copy room respects both the project limit and actual free space" {
     assert copy_room(0, PROJECT_BYTES) == 750_000_000_000
     assert copy_room(600_000_000_000, PROJECT_BYTES) == 150_000_000_000
@@ -266,6 +286,7 @@ test "rolling copy room respects both the project limit and actual free space" {
     assert copy_room(PROJECT_BYTES + 1, PROJECT_BYTES) == 0
     assert du_bytes("123\t/Volumes/A B/Spoon\n") == .Some(125_952)
     assert du_bytes("") is .None
+    assert du_bytes("8\t/h/staging\n4\t/h/images\n12\ttotal\n") == .Some(12_288)
 }
 
 test "pending files spend the allowance before the next disk measurement" {
@@ -399,6 +420,47 @@ priv layer FixedVolume(room: u64): std.sys.Process {
     fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
     fn ignore_sigpipe() {}
     fn exit(code: u8) { let _ = code }
+}
+
+/// du over MemFs: 4 KiB for each path it is given, and a huge size for a burned folder.
+priv layer ArgsVolume: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = ""
+        if cmd.program == "/usr/bin/du" {
+            let total: u64 = 0
+            for a in cmd.args {
+                if a.starts_with("-") { continue }
+                let kib: u64 = if a.ends_with("/burned") { 900_000_000 } else { 4 }
+                total += kib
+                out.push("$kib\t$a\n")
+            }
+            out.push("$total\ttotal\n")
+        } else if cmd.program == "/bin/df" {
+            out = "Filesystem blocks used available\n/dev/test 1000000000 0 1000000000\n"
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+test "burned files kept beside staging do not count toward the 1 TB budget" {
+    provide { std.sys.MemFs, ArgsVolume } {
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.staging())?
+        std.sys.Fs.make_dir_all(h.images())?
+        std.sys.Fs.make_dir_all(std.path.join(h.burned(), "HDD-001"))?
+        std.sys.write_text(h.catalog(), "")?
+        let (used, _) = measure_home(h)?
+        assert used == 3 * 4 * 1024
+        // A home with nothing but kept files uses nothing; du must not measure the folder it runs in.
+        let only = Home { root: "/only" }
+        std.sys.Fs.make_dir_all(only.burned())?
+        assert measure_home(only)?.0 == 0
+    }
 }
 
 test "two copies never spend the same room, and a waiting copy is served before others take more" {

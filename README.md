@@ -167,6 +167,15 @@ is blocking the next file, choose **Burn everything queued now**. A single file 
 **Show copy problems** before accepting omissions. The CLI honors the same budget but stops
 at the limit: run `spoon burn` and repeat the same ingest command to resume.
 
+To keep a copy of what is already on discs, turn on **Keep Burned Files** in Settings ›
+General (or create an empty `keep-burned` file in the Spoon folder for the CLI). After a disc
+verifies, Spoon moves its staged files into `burned/`, laid out like `staging/`, instead of
+deleting them; **Show in Finder** beside the switch opens that folder. The move is a rename on
+the same disk, so it copies nothing. Burned files do not count toward the 1 TB budget, but they
+still use disk space: when the disk fills, copies wait (or the CLI stops) and say so, and
+deleting files from `burned/` frees the room. Spoon never reads them again, so delete them
+whenever you like.
+
 ```sh
 spoon doctor                              # burner, disc in the tray, free space
 spoon ingest /Volumes/OldDisk -l HDD-001  # copy and hash a drive; unplug it when done

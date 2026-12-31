@@ -98,6 +98,8 @@ pub struct App {
     pub burn: BurnView = BurnView {}
     pub burn_ns: u64 = 0
     pub limited: bool = false
+    /// Settings › Keep Burned Files (see `Home.burned`).
+    pub keep_burned: bool = false
     /// Practice mode: a separate catalog and the fake burner (see `home_for`).
     pub practice: bool = false
     /// The main window's page (`TAB_ARCHIVE`, `TAB_CATALOG` or `TAB_BURN`).
@@ -264,6 +266,9 @@ pub enum Msg {
     BurnAnswer(Answer),
     PauseBurn,
     LimitStorage,
+    /// Turn Keep Burned Files on or off, or open the burned folder in Finder.
+    KeepBurned,
+    ShowBurned,
     Doctor,
     CheckDisc(str),
     Restore(str, str),
@@ -616,6 +621,19 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         .BurnAnswer(ans) => answer(burner, ans),
         .PauseBurn => std.sync.Shared.with_mutex<Board, ()>(burner, |mut b: Board| { b.pause = true }),
         .LimitStorage => a.toggle_limit(home_for(a.practice)),
+        // Read when each disc settles and at each measurement, so it can change mid-burn.
+        .KeepBurned => {
+            let path = home_for(a.practice).keep_burned_file()
+            let result = try {
+                if a.keep_burned { std.sys.Fs.remove(path)? } else { std.sys.write_text(path, "")? }
+            }
+            if result is .Err(e) { a.problem = "Cannot change Keep Burned Files: ${e.kind.message()}" } else { a.keep_burned = !a.keep_burned }
+        },
+        .ShowBurned => {
+            let folder = home_for(a.practice).burned()
+            let made = try std.sys.Fs.make_dir_all(folder)
+            if made is .Err(e) { a.problem = "Cannot open $folder: ${e.kind.message()}" } else { let _ = try run_tool("/usr/bin/open", [folder]) }
+        },
         .Doctor => a.start_other(copies, Job.Doctor),
         .CheckDisc(label) => a.start_other(copies, Job.CheckDisc { label }),
         .Restore(drive, path) => {
@@ -1598,6 +1616,7 @@ priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Ref
 /// (true). The window keeps one connection open: opening one checks the whole file.
 pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copies: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool needs { Native, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     app.limited = std.sys.Fs.exists(h.limit_file()) ?? false
+    app.keep_burned = h.keeps_burned()
     let problem = ""
     let r1 = try {
         std.sys.Fs.make_dir_all(h.root)?
