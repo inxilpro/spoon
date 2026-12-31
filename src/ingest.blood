@@ -852,13 +852,23 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
             say_err("note: staging has ${fmt_bytes(free)} free for ${fmt_bytes(sc.bytes)} (less after duplicates). If it fills up, spoon stops; free space and run the same command to resume.")
         }
     }
-    // Seeing a name again does not mean we copied it. Keep earlier failures until the
-    // entire retry is durable, even if staging fills up or Spoon quits mid-copy.
-    let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable', 'damaged')".exec()?
+    // The scan's notes go in as one commit. A drive has one for each link and empty folder,
+    // and a commit each would wait on the disk once a note.
     let damaged_before: Set<str> = Set.new()
-    for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'damaged'".query_as<SkipRow>()? { damaged_before.insert(r.path.clone()) }
-    let previous = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $did AND reason NOT LIKE 'not archived:%'".scalar<i64>()?
-    for s in sc.skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
+    let previous: i64 = 0
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let noted = try {
+        provide { sql.InTx(tx) } {
+            // Seeing a name again does not mean we copied it. Keep earlier failures until the
+            // entire retry is durable, even if staging fills up or Spoon quits mid-copy.
+            let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable', 'damaged')".exec()?
+            for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'damaged'".query_as<SkipRow>()? { damaged_before.insert(r.path.clone()) }
+            previous = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $did AND reason NOT LIKE 'not archived:%'".scalar<i64>()?
+            for s in sc.skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
+        }
+    }
+    if noted is .Err(e) { let _ = try sql.Db.rollback(tx); fail e }
+    sql.Db.commit(tx)?
     replace_left_out(did, label, sc.left_out, known)?
     let stage_root = std.path.join(h.staging(), label)
     std.sys.Fs.make_dir_all(stage_root)?

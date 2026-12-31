@@ -782,8 +782,29 @@ pub struct Occurrence {
     pub birth_ns: i64,
 }
 
-pub fn occurrences(content_id: i64) -> Vec<Occurrence> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT f.id AS file_id, d.label AS drive, f.path AS path, f.mtime_ns AS mtime_ns, f.birth_ns AS birth_ns FROM files f JOIN drives d ON d.id = f.drive_id WHERE f.content_id = $content_id ORDER BY d.label, f.path".query_as<Occurrence>()?
+@derive(sql.Row)
+priv struct FileAt { id: i64, drive_id: i64, path: str, mtime_ns: i64, birth_ns: i64 }
+
+/// Every place `content_id` came from, by drive label (`drives`, from `drive_labels`) and
+/// path. Sorted here, not in SQL: the engine holds every row it sorts, and every empty file
+/// on every drive is one content, whose paths pass the engine's limit at some 250,000.
+pub fn occurrences(content_id: i64, drives: Map<i64, str>) -> Vec<Occurrence> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Occurrence> = []
+    // A drive begun since `drives` was read, while another job writes a disc's inventory.
+    let late: Map<i64, str> = Map.new()
+    for f in sql"SELECT id, drive_id, path, mtime_ns, birth_ns FROM files INDEXED BY files_content WHERE content_id = $content_id".query_as<FileAt>()? {
+        let drive = match drives.lookup(f.drive_id) {
+            .Some(d) => d.clone(),
+            .None => {
+                if late.is_empty() { late = drive_labels()? }
+                let .Some(d) = late.lookup(f.drive_id) else { continue }
+                d.clone()
+            },
+        }
+        out.push(Occurrence { file_id: f.id, drive, path: f.path.clone(), mtime_ns: f.mtime_ns, birth_ns: f.birth_ns })
+    }
+    out.sort_by { a, b => if a.drive != b.drive { a.drive.cmp(b.drive) } else { a.path.cmp(b.path) } }
+    out
 }
 
 /// A file's extended attributes, by name.
@@ -792,4 +813,25 @@ pub struct XattrRow { pub name: str, pub value_hex: str }
 
 pub fn xattrs_of(file_id: i64) -> Vec<XattrRow> needs { sql.Db } fails { sql.Error } {
     sql"SELECT name, value_hex FROM xattrs WHERE file_id = $file_id ORDER BY name".query_as<XattrRow>()?
+}
+
+test "a content's places are listed by drive label and path, however they were recorded" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        // Labels sort the other way from the drives' ids, and paths from the files' ids.
+        let _ = sql"INSERT INTO drives(id, label, source, state, added_at) VALUES(1, 'HDD-B', '/b', 'staged', ''), (2, 'HDD-A', '/a', 'staged', '')".exec()?
+        let _ = sql"INSERT INTO contents(id, sha256, blake3, size, disc_path, state) VALUES(7, 'sha7', '', 0, 'HDD-B/z', 'queued'), (8, 'sha8', '', 1, 'HDD-B/other', 'queued')".exec()?
+        let _ = sql"INSERT INTO files(drive_id, path, size, mtime_ns, birth_ns, content_id) VALUES(1, 'z', 0, 5, 6, 7), (1, 'a', 0, 0, 0, 7), (1, 'other', 1, 0, 0, 8), (2, 'm', 0, 0, 0, 7)".exec()?
+        let drives = drive_labels()?
+        let got = occurrences(7, drives)?
+        let at: Vec<str> = []
+        for o in got { at.push("${o.drive}/${o.path}") }
+        assert std.text.join(at, " ") == "HDD-A/m HDD-B/a HDD-B/z"
+        assert got[2].file_id == 1 && got[2].mtime_ns == 5 && got[2].birth_ns == 6
+        // A drive begun after the labels were read is still listed.
+        let _ = sql"INSERT INTO drives(id, label, source, state, added_at) VALUES(3, 'HDD-0', '/c', 'ingesting', '')".exec()?
+        let _ = sql"INSERT INTO files(drive_id, path, size, mtime_ns, birth_ns, content_id) VALUES(3, 'late', 0, 0, 0, 7)".exec()?
+        let more = occurrences(7, drives)?
+        assert more.len() == 4 && more[0].drive == "HDD-0" && more[0].path == "late"
+    }
 }

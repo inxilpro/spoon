@@ -97,7 +97,7 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             assert queued_items()?.len().to_i64() == s.n("queued")
             s.done("queued_items")
             assert waits_for_disc(big)?
-            assert occurrences(sample.content_id)?.len() == 2
+            assert occurrences(sample.content_id, drive_labels()?)?.len() == 2
             let back = restore_page(1, s.text_of("sample_path"), 0, 0)?
             assert back.len() == 1 && back[0].label == "DISC-0001" && back[0].sha256 == s.text_of("sample_sha256")
             s.done("restore_page")
@@ -211,6 +211,23 @@ test "a catalog of millions of files takes every change Spoon makes to it" {
             assert totals()?.files == after.files + 3
             assert search("drive:HDD-SCALE", 10)?.len() == 3
             s.done("ingest")
+
+            // Every empty file on every drive is one content, and a disc's inventory lists
+            // each place it was. The engine cannot sort this many paths.
+            let scale_id = find_drive("HDD-SCALE")?.get()?.id
+            let shared = known_files(scale_id)?.lookup("notes.txt").get()?.content_id
+            let tx = sql.Db.begin(sql.TxMode.Immediate)?
+            provide { sql.InTx(tx) } {
+                for i in 0i64..300_000 {
+                    let path = "Users/someone/Library/Application Support/com.example.app/empty/${999_999 - i}/.localized"
+                    let _ = sql"INSERT INTO files(drive_id, path, size, mtime_ns, content_id) VALUES($scale_id, $path, 11, 0, $shared)".exec()?
+                }
+            }
+            sql.Db.commit(tx)?
+            let places = occurrences(shared, drive_labels()?)?
+            assert places.len() == 300_001
+            for i in 1..places.len() { assert places[i - 1].path < places[i].path }
+            s.done("occurrences, one content in 300,001 places")
         }
     }
 }

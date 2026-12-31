@@ -420,10 +420,11 @@ pub fn write_inventory(path: str, label: str) needs { sql.Db, std.sys.Fs } fails
     let out = std.bytes.Bytes.new()
     out.push_str(INVENTORY_HEADER)
     let xa = std.bytes.Bytes.new()
+    let drives = drive_labels()?
     for p in pieces_of(d.id)? {
         let part = if p.part == 0 { "-" } else { "${p.part}/${p.parts}" }
         let piece_sha = if p.part == 0 { p.content_sha256.clone() } else { p.sha256.clone() }
-        for o in occurrences(p.content_id)? {
+        for o in occurrences(p.content_id, drives)? {
             let when = std.time.format_rfc3339(std.time.Timestamp { ns: o.mtime_ns })
             let born = if o.birth_ns == 0 { "-" } else { std.time.format_rfc3339(std.time.Timestamp { ns: o.birth_ns }) }
             out.push_str("${tsv(p.disc_path)}\t$part\t${p.length}\t$piece_sha\t${p.content_size}\t${p.content_sha256}\t${p.content_blake3}\t${o.drive}\t${tsv(o.path)}\t$when\t$born\n")
