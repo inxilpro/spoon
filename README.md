@@ -236,7 +236,7 @@ other content Apple installs in `/Library`, and the Unix system files in `/usr`.
 person adds outside their home folder stays, such as `/usr/local`, fonts, and web roots.
 Changing the rules while a drive is half copied is safe: files already copied stay archived.
 Before copying, it prints what it will leave out, biggest first, and the catalog lists each
-item with its size. Edit `~/Spoon/skip-rules.txt` to change the rules.
+item with its size. The defaults also skip developer folders and caches, such as `node_modules` on every drive, `vendor` where it holds `autoload.php`, `~/.npm`, Homebrew's `/opt/homebrew`, and Docker's data. Edit `~/Spoon/skip-rules.txt` to change the rules.
 
 `ingest` reads each file once, writing the staged copy and computing both hashes from the same
 bytes, and checks the size it read against the size the drive listed. A file it cannot read is
