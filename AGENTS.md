@@ -11,7 +11,10 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
   On a Time Machine disk (`TM_STORE`, or an APFS disk's snapshots that `tm_snapshots` mounts),
   the scan keeps each Mac's newest complete backup whole and adds from older backups only
-  folders and files no newer backup shares (same inode; for files also size and date).
+  folders and files no newer backup shares (same inode; for files also size and date). A backup
+  `tmutil` lists but did not mount (`TmMounts.missing`) stops the pass for the person to decide,
+  and counts as an unreadable folder if they go on; a drive already copied is not touched until
+  all of them mount.
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
   bsqlite holds all a statement reads in memory and fails it (`Error.Internal`) past 128 MiB,
   so read big tables in pages (`PAGE_ROWS`) and never join, group or sort them in SQL (see

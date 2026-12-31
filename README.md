@@ -283,7 +283,12 @@ has a `Backups.backupdb` folder at its root, and a newer (APFS, macOS 11 or late
   different in that backup; restore the newest backup for everything as it was then.
 - On an APFS disk each backup is a snapshot. Spoon asks Time Machine to mount them all,
   read-only, under `/Volumes/.timemachine`, and catalogs paths such as
-  `2024-03-06-095440.backup/2024-03-06-095440.backup/Data/Users/...`.
+  `2024-03-06-095440.backup/2024-03-06-095440.backup/Data/Users/...`. When Time Machine
+  lists a backup that it did not mount, Spoon asks before it copies anything: stop and
+  connect the disk again, or go on without that backup, which then counts as a copy problem
+  until a later pass copies it or you archive the drive without it. A drive that is already
+  copied stays as it is until every backup mounts; archiving it again then copies a backup
+  its copy never had.
 - macOS lets only apps with Full Disk Access read the backups. In System Settings, open
   Privacy & Security, then Full Disk Access, and turn it on for Spoon, or for the terminal app
   that runs `spoon`. Without it, Spoon stops and says so.
