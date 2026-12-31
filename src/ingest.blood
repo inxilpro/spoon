@@ -240,7 +240,18 @@ pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Sc
             // A mounted APFS backup holds one folder named after it, and beside it Time
             // Machine's own files (its manifest, Spotlight index, a write check).
             if apfs && ((depth == 1 && e.kind != std.sys.FileKind.Dir) || (depth == 2 && e.name != backup)) { continue }
-            if e.kind == std.sys.FileKind.Symlink {
+            // A listing does not always say what an item is: a companion lists a name that
+            // is not UTF-8 as neither file nor folder when it cannot read the item. The item
+            // itself decides. One that cannot be asked is a copy problem, never a special file.
+            let kind = e.kind
+            let unasked = ""
+            if kind != std.sys.FileKind.Dir && kind != std.sys.FileKind.File && kind != std.sys.FileKind.Symlink {
+                match try Source.stat(child_abs) {
+                    .Ok(s) => kind = s.kind,
+                    .Err(err) => unasked = err.kind.message(),
+                }
+            }
+            if kind == std.sys.FileKind.Symlink {
                 let target = (try Source.read_link(child_abs)).ok() ?? "?"
                 out.skipped.push(Skip { rel: child, kind: .Link, reason: "symbolic link to $target", files: 0, bytes: 0 })
                 continue
@@ -249,11 +260,11 @@ pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Sc
                 out.skipped.push(Skip { rel: child, kind: .Rule, reason: "HFS+ volume bookkeeping (hidden by macOS)", files: 0, bytes: 0 })
                 continue
             }
-            if finder_settings(child) && e.kind == std.sys.FileKind.File {
+            if finder_settings(child) && kind == std.sys.FileKind.File {
                 out.skipped.push(Skip { rel: child, kind: .Rule, reason: "Finder window settings", files: 1, bytes: size_of(try Source.stat(child_abs)) })
                 continue
             }
-            if !backup.is_empty() && e.kind == std.sys.FileKind.Dir {
+            if !backup.is_empty() && kind == std.sys.FileKind.Dir {
                 if child == backup && e.name.ends_with(".inProgress") {
                     out.skipped.push(Skip { rel: child, kind: .Rule, reason: "unfinished Time Machine backup", files: 0, bytes: 0 })
                     continue
@@ -268,7 +279,7 @@ pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Sc
             let rule_root = if rs.base.is_empty() { root.clone() } else { std.path.join(root, rs.base.clone()) }
             if skip_rule(rs.rules, rule_root, rule_rel) is .Some(rule) {
                 let each = !startup_disk_rule(rs.rules, rule)
-                let (files, bytes) = match e.kind {
+                let (files, bytes) = match kind {
                     .Dir => measure(root, child, each, mut out.left_out, mut meter, mut tm_seen, backup),
                     .File => {
                         let st = try Source.stat(child_abs)
@@ -285,7 +296,7 @@ pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Sc
             if child_store != join_rel(store, e.name) {
                 out.skipped.push(Skip { rel: child.clone(), kind: .Renamed, reason: "stored as $child_store: another name differs only by case", files: 0, bytes: 0 })
             }
-            match e.kind {
+            match kind {
                 .Dir => {
                     // A volume in a backup, such as `Macintosh HD`, gets the rules of a drive
                     // of its own, so a backed-up startup disk leaves out its system folders.
@@ -331,7 +342,11 @@ pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Sc
                         },
                     }
                 },
-                _ => out.skipped.push(Skip { rel: child, kind: .Special, reason: "not a regular file (device, socket or pipe)", files: 0, bytes: 0 }),
+                _ => if unasked.is_empty() {
+                    out.skipped.push(Skip { rel: child, kind: .Special, reason: "not a regular file (device, socket or pipe)", files: 0, bytes: 0 })
+                } else {
+                    out.skipped.push(Skip { rel: child, kind: .Failed, reason: "cannot read it, so Spoon cannot tell whether it is a file or a folder: $unasked", files: 1, bytes: 0 })
+                },
             }
         }
     }
@@ -1311,9 +1326,17 @@ priv fn with_gone_failures(drive_id: i64, sc: Scan) -> Vec<Skip> needs { sql.Db 
         // A folder that could not be read before is back if anything under it was found.
         let inside = "${r.path}/"
         let found = false
-        if r.kind == "unreadable" {
-            for e in sc.files {
-                if e.rel.starts_with(inside) {
+        for e in sc.files {
+            if e.rel.starts_with(inside) {
+                found = true
+                break
+            }
+        }
+        // An item that could not say what it is may be a folder, a link or a pipe: it is back
+        // when the scan notes it as one, or notes anything under it.
+        if r.kind != "unreadable" {
+            for s in sc.skipped {
+                if s.rel.starts_with(inside) || (s.rel == r.path && (s.kind == .Link || s.kind == .EmptyFolder || s.kind == .Special)) {
                     found = true
                     break
                 }

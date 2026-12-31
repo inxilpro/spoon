@@ -167,3 +167,45 @@ test "a bad spot on a companion's drive is salvaged as on a local one" {
         assert std.sys.Fs.read("/home/staging/LNX-001/Video/tape.dv")? == big
     }
 }
+
+/// A companion whose listing calls four items "other": a pipe, and three it gave no stat for,
+/// as agents do for a name that is not UTF-8. Asked about each of those, it cannot read one,
+/// and says the others are a file and a folder.
+priv layer OldAgent: Link {
+    fn call(req: Request, mut data: std.bytes.Bytes) -> Reply fails { std.sys.IoError } {
+        data.clear()
+        let root = "/run/spoon/5a1e"
+        if req.op == "list" && req.path == root {
+            return Reply { ok: true, entries: [
+                WireEntry { name: "caf\u{e9}.txt", kind: "other" },
+                WireEntry { name: "letter.txt", kind: "file", stat: WireStat { kind: "file", len: 5, mtime_ns: 7, mode: 33188, nlink: 1, dev: 1, inode: 10 } },
+                WireEntry { name: "na\u{ef}ve.txt", kind: "other" },
+                WireEntry { name: "pipe", kind: "other", stat: WireStat { kind: "other", mode: 4480, nlink: 1, dev: 1, inode: 11 } },
+                WireEntry { name: "\u{e9}t\u{e9}", kind: "other" },
+            ] }
+        }
+        if req.op == "stat" && req.path == "$root/caf\u{e9}.txt" { fail std.sys.io(std.sys.IoKind.Denied, req.path) }
+        if req.op == "stat" && req.path == "$root/na\u{ef}ve.txt" { return Reply { ok: true, stat: WireStat { kind: "file", len: 3, mtime_ns: 9, mode: 33188, nlink: 1, dev: 1, inode: 12 } } }
+        if req.op == "stat" && req.path == "$root/\u{e9}t\u{e9}" { return Reply { ok: true, stat: WireStat { kind: "dir", mode: 16877, nlink: 2, dev: 1, inode: 13 } } }
+        if req.op == "list" && req.path == "$root/\u{e9}t\u{e9}" {
+            return Reply { ok: true, entries: [WireEntry { name: "plage.jpg", kind: "file", stat: WireStat { kind: "file", len: 8, mtime_ns: 3, mode: 33188, nlink: 1, dev: 1, inode: 14 } }] }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, req.path)
+    }
+}
+
+test "an item a companion's listing cannot name is asked what it is, and one it cannot read is a copy problem" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Operator.Auto, OldAgent } {
+        let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+        defer std.sync.Shared.release_mutex(move seen)
+        let meter = Progress.start("scan", 0, false)
+        let sc = provide { Source.Companion(seen) } { scan("mini:/run/spoon/5a1e", [], false, mut meter)? }
+        let files: Vec<str> = []
+        for f in sc.files { files.push("${f.rel}:${f.size}") }
+        assert files == ["letter.txt:5", "na\u{ef}ve.txt:3", "\u{e9}t\u{e9}/plage.jpg:8"]
+        assert sc.skipped.len() == 2
+        assert sc.skipped[0].rel == "caf\u{e9}.txt" && sc.skipped[0].kind == SkipKind.Failed && sc.skipped[0].files == 1
+        assert sc.skipped[0].reason.contains("cannot read it")
+        assert sc.skipped[1].rel == "pipe" && sc.skipped[1].kind == SkipKind.Special
+    }
+}

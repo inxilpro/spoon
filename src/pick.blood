@@ -499,8 +499,8 @@ pub fn without_picks(move sc: Scan, t: PickTree) -> Scan {
     }
     for s in move notes {
         let drop = left_out_by(marks, s.rel)
-        if drop && s.kind == .Unreadable {
-            // We could not reach a kept item inside this folder.
+        if drop && (s.kind == .Unreadable || s.kind == .Failed) {
+            // We could not reach a kept item inside this folder (or item that may be one).
             for m in marks {
                 if m.kind == .Kept && m.rel.starts_with("${s.rel}/") { drop = false; break }
             }

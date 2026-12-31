@@ -585,6 +585,31 @@ test "a file that could not be read and then vanished stays a failure" {
     }
 }
 
+test "an item that could not be read and is a folder or an empty folder on the next pass is no longer a failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        two_photos("/src")?
+        let h = sim_home()
+        let d = begin_drive("HDD-001", "/src", no_volume_id(), "")?
+        let _ = ingest(h, "/src", "HDD-001")?
+        // As a pass records three items that could not say whether they are files or folders.
+        let _ = sql"UPDATE drives SET state = 'ingesting'".exec()?
+        let why = "cannot read it, so Spoon cannot tell whether it is a file or a folder: permission denied"
+        record_skip(d.id, "Photos/2009", .Failed, why, 1, 0)?
+        record_skip(d.id, "Photos/empty", .Failed, why, 1, 0)?
+        record_skip(d.id, "Photos/gone", .Failed, why, 1, 0)?
+        finish_pass(d.id, 3)?
+        // Two of them can be read now: a folder with a photo in it, and an empty folder.
+        std.sys.Fs.make_dir_all("/src/Photos/2009")?
+        std.sys.Fs.write("/src/Photos/2009/c.jpg", b"photo c")?
+        std.sys.Fs.make_dir_all("/src/Photos/empty")?
+        let r = ingest(h, "/src", "HDD-001")?
+        assert r.copied == 1 && r.failed == 1
+        let left = unread_reports(d.id)?
+        assert left.len() == 1 && left[0].path == "Photos/gone" && left[0].reason.starts_with("gone from the drive")
+    }
+}
+
 test "a good copy on another drive rescues bytes the archive had lost" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?
