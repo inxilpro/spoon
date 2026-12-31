@@ -132,6 +132,39 @@ int32_t spoon_copy_text(const uint8_t *text, size_t len) {
     return ok ? 1 : 0;
 }
 
+// Spoon.app's folder, for the firewall's rule about it.
+int32_t spoon_app_path(uint8_t *out, size_t cap) {
+    NSData *path = [NSBundle.mainBundle.bundlePath dataUsingEncoding:NSUTF8StringEncoding];
+    if (path == nil || path.length > cap) return 0;
+    [path getBytes:out length:path.length];
+    return (int32_t)path.length;
+}
+
+// ---- Staying reachable for the phone page -------------------------------------------------
+//
+// The window writes what the phone page shows on its 250 ms timer. With the display asleep or
+// the window hidden, App Nap stretches that timer to many seconds, and the page shows old
+// progress. Level 1 opts out of App Nap; level 2, while a job runs, also keeps the Mac from
+// idle sleep (the display may still sleep), since a sleeping Mac cannot answer the phone.
+static id<NSObject> g_activity = nil;
+static int32_t g_activity_level = 0;
+
+int32_t spoon_keep_awake(int32_t level) {
+    if (level == g_activity_level) return level;
+    NSProcessInfo *info = NSProcessInfo.processInfo;
+    if (g_activity != nil) [info endActivity:g_activity];
+    g_activity = nil;
+    if (level == 1) {
+        g_activity = [info beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                             reason:@"Spoon's phone page is on"];
+    } else if (level >= 2) {
+        g_activity = [info beginActivityWithOptions:NSActivityUserInitiated
+                                             reason:@"Spoon is copying or burning with the phone page on"];
+    }
+    g_activity_level = level;
+    return level;
+}
+
 /// The QR code of `text` as modules: writes one byte per module (1 dark, 0 light), row by row
 /// from the top, and returns how many modules a side has, or 0 when it does not fit in `cap`.
 int32_t spoon_qr_modules(const uint8_t *text, size_t len, uint8_t *out, size_t cap) {

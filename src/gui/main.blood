@@ -12,11 +12,15 @@ pub fn main() -> u8 {
         let burner = std.sync.Shared.new_mutex<spoon.Board>(spoon.Board {})
         let web = std.sync.Shared.new_mutex<spoon.Web>(spoon.load_web())
         let ledger = spoon.new_ledger()
+        let path = std.bytes.Bytes.zeroed(4096)
+        let n = spoon.Native.app_path(mut path.slice_mut(0, 4096))
+        let app_path = if n > 0 { std.text.from_utf8_lossy(path.view_of()[..n.to_u64()]) } else { "" }
         scope {
             let w = fork { spoon.copy_workers(copies.view_of(), burner, ledger) }
             let settings = spoon.companion_settings()
             let c = fork { spoon.companion_poller(copies[0], settings) }
             let s = fork { spoon.web_server(web) }
+            let lw = fork { spoon.web_watch(web, app_path) }
             let m = fork { spoon.web_measure(web) }
             let app = spoon.App {}
             let r = ui.app.Runner.open<spoon.Win, spoon.Msg>()
@@ -31,6 +35,7 @@ pub fn main() -> u8 {
             w.join_ok()
             c.join_ok()
             s.join_ok()
+            lw.join_ok()
             m.join_ok()
         }
         for board in move copies { std.sync.Shared.release_mutex(move board) }

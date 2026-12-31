@@ -1,23 +1,70 @@
 namespace spoon
 
 /// The phone page: a read-only web page of what Spoon is doing, for a phone on the same home
-/// network. It is off until the person turns it on in the window. It listens only on the
-/// Mac's private addresses on its home network (`lan_addrs`) and answers only at a path
-/// holding a random secret, since the page shows drive labels and file names.
+/// network. It is off until the person turns it on in the window. It listens on every
+/// address of the Mac, so a new address after sleep or a Wi-Fi change needs nothing, but
+/// answers only phones with a private address (`phone_peer_ok`), and only at a path holding
+/// a random secret, since the page shows drive labels and file names.
 ///
 /// The window owns what the page shows: each poll it writes a `PhoneView` built from what it
-/// shows itself. `web_server` only renders the latest one, and `web_measure` adds how much
-/// space Spoon's folders take. Nothing on the page changes anything.
+/// shows itself. `web_server` only renders the latest one, `web_watch` finds the Mac's name,
+/// address and firewall state for the link, and `web_measure` adds how much space Spoon's
+/// folders take. Nothing on the page changes anything.
 pub struct Web {
     pub on: bool = false
     /// The secret in the page's path, as 32 hex digits; empty until the page is first turned on.
     pub token: str = ""
-    /// The page's address while it listens, else empty and `note` says why.
-    pub url: str = ""
-    pub note: str = ""
+    /// The port `web_server` listens on, or 0 while it does not, and then why not.
+    pub port: u16 = 0
+    pub listen_note: str = ""
+    /// From `web_watch`: whether it has looked yet, the Mac's Bonjour name (`local_host`) and
+    /// home network address (`home_addr`, empty off the network), and what blocks phones.
+    pub looked: bool = false
+    pub host: str = ""
+    pub ip: str = ""
+    pub firewall: str = ""
+    /// When a phone last loaded the page, by `std.sys.Clock`, and its address.
+    pub seen_ns: u64 = 0
+    pub seen_from: str = ""
     pub view: PhoneView = PhoneView {}
+    /// When the window last wrote `view`.
+    pub view_ns: u64 = 0
     pub space: PhoneSpace = PhoneSpace {}
     pub quit: bool = false
+}
+
+/// The page's links and what the window says about them.
+@derive(Eq, Show)
+pub struct PhoneLinks {
+    /// By the Mac's name, which stays the same when its address changes; empty while there is
+    /// none to give, and `note` says why.
+    pub url: str = ""
+    /// By the Mac's address, for a phone that cannot look the name up; empty when `url` is it.
+    pub alt: str = ""
+    pub note: str = ""
+}
+
+/// The links while the page listens, and what stands in the way of phones.
+pub fn phone_links(w: Web) -> PhoneLinks {
+    if !w.on || w.token.is_empty() || !w.looked { return PhoneLinks {} }
+    if w.ip.is_empty() {
+        return PhoneLinks { note: "This Mac is not on a home network (no 192.168.x, 172.16-31.x or 10.x address), so phones cannot reach the page. Connect it to Wi-Fi or Ethernet." }
+    }
+    if w.port == 0 { return PhoneLinks { note: w.listen_note.clone() } }
+    let by_ip = "http://${w.ip}:${w.port}/${w.token}"
+    let url = if w.host.is_empty() { by_ip.clone() } else { "http://${w.host}:${w.port}/${w.token}" }
+    let notes: Vec<str> = []
+    if !w.firewall.is_empty() { notes.push(w.firewall.clone()) }
+    if w.port != PHONE_PORT { notes.push("Another program is using port $PHONE_PORT, so this link uses ${w.port} and older bookmarks will not open. Spoon moves back to $PHONE_PORT as soon as it is free.") }
+    PhoneLinks { url: url.clone(), alt: if url == by_ip { "" } else { by_ip }, note: std.text.join(notes, " ") }
+}
+
+/// Whether a phone at `ip` may see the page: it is on a private network (192.168.x,
+/// 172.16-31.x, 10.x or a self-assigned 169.254.x) or this Mac itself. The internet, and a VPN's
+/// shared range such as Tailscale's 100.64-127.x, never get it.
+pub fn phone_peer_ok(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    (o[0] == 192 && o[1] == 168) || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || o[0] == 10 || (o[0] == 169 && o[1] == 254) || o[0] == 127
 }
 
 /// How much space Spoon's folders take, from `du`, and the space left on the Mac, from `df`.
@@ -71,6 +118,8 @@ pub struct PhoneRow {
 pub struct PhoneView {
     /// False until the window first writes one.
     pub ready: bool = false
+    /// How long ago the window last wrote it, once that is long enough to say (set by the server).
+    pub late_ns: u64 = 0
     pub practice: bool = false
     /// One entry per copy worker (one today), then the burner.
     pub copies: Vec<PhoneJob> = []
@@ -89,7 +138,18 @@ pub const PHONE_PORT: u16 = 8642
 const PHONE_PORTS: u16 = 8
 /// How often the page measures Spoon's folders; `du` walks every staged file.
 const MEASURE_EVERY_NS: u64 = 60_000_000_000
-const RECHECK_ADDRESS_NS: u64 = 30_000_000_000
+/// How often `web_watch` looks at the Mac's addresses (cheap), and how often it also asks
+/// the tools for the router, the Mac's name and the firewall.
+const LOOK_EVERY_NS: u64 = 5_000_000_000
+const ASK_EVERY_NS: u64 = 30_000_000_000
+/// How often the server tries the page's own port again while it uses another.
+const RETRY_PORT_NS: u64 = 5_000_000_000
+/// How long one phone's request may take, from connecting to the last byte of the answer,
+/// and how many may be open at once.
+const REQUEST_NS: u64 = 10_000_000_000
+const OPEN_REQUESTS: u64 = 32
+/// After this long without a word from the window, the page says what it shows is old.
+const WINDOW_LATE_NS: u64 = 15_000_000_000
 const ROWS_SHOWN: u64 = 5
 
 /// The page's settings, kept beside the real catalog (practice mode shares them): `on` or
@@ -163,14 +223,12 @@ pub fn route(head: str, token: str) -> Want {
     if tail == "" || tail == "/" { .Page } else if tail == "/live" { .Live } else { .Missing }
 }
 
-/// The addresses to listen on: the Mac's private network address (192.168.x, 172.16-31.x or
-/// 10.x) on the network of its router (`gateway`), else preferring 192.168.x, then 172.16-31.x,
-/// then 10.x, and its other addresses on that same network (a Mac on both Ethernet and Wi-Fi
-/// has one on each, and a phone may find either by name). Other addresses (the loopback,
-/// link-local, a VPN's shared range, another private network such as a virtual machine's)
-/// never reach the page.
-pub fn lan_addrs(addrs: [std.sys.Ipv4Addr], gateway: Option<std.sys.Ipv4Addr>) -> Vec<std.sys.Ipv4Addr> {
-    let out: Vec<std.sys.Ipv4Addr> = []
+/// The Mac's address on its home network, for the link by address and to tell whether the
+/// Mac is on one: its private address (192.168.x, 172.16-31.x or 10.x) on the network of its
+/// router (`gateway`), else preferring 192.168.x, then 172.16-31.x, then 10.x. Other addresses
+/// (the loopback, link-local, a VPN's shared range, another private network such as a virtual
+/// machine's) are not one a phone at home can use.
+pub fn home_addr(addrs: [std.sys.Ipv4Addr], gateway: Option<std.sys.Ipv4Addr>) -> Option<std.sys.Ipv4Addr> {
     for rank in 0..4 {
         for a in addrs {
             let o = a.octets()
@@ -181,17 +239,10 @@ pub fn lan_addrs(addrs: [std.sys.Ipv4Addr], gateway: Option<std.sys.Ipv4Addr>) -
                 2 => o[0] == 172,
                 _ => o[0] == 10,
             }
-            if fits {
-                out.push(a)
-                for b in addrs {
-                    let p = b.octets()
-                    if b != a && p[0] == o[0] && p[1] == o[1] && p[2] == o[2] && !out.contains(b) { out.push(b) }
-                }
-                return out
-            }
+            if fits { return .Some(a) }
         }
     }
-    out
+    .None
 }
 
 /// The router's address from `route -n get default`.
@@ -201,6 +252,20 @@ pub fn default_gateway(route: str) -> Option<std.sys.Ipv4Addr> {
         if t.starts_with("gateway:") { return match try std.sys.Ipv4Addr.parse(t[8..].trim()) { .Ok(g) => .Some(g), .Err(_) => .None } }
     }
     .None
+}
+
+/// What the macOS firewall does to phones, from `socketfilterfw --getglobalstate`,
+/// `--getblockall` and `--getappblocked <Spoon.app>`: empty when it lets them in. Spoon cannot
+/// change it without an administrator, so the window says where the person can.
+pub fn firewall_note(state: str, block_all: str, app: str) -> str {
+    if !state.contains("enabled") { return "" }
+    if state.contains("State = 2") || block_all.contains("blocking all") {
+        return "The Mac's firewall blocks all incoming connections, so phones cannot open the page. In System Settings › Network › Firewall › Options, turn off Block all incoming connections."
+    }
+    if app.contains("is blocked") {
+        return "The Mac's firewall blocks Spoon, so phones cannot open the page. In System Settings › Network › Firewall › Options, set Spoon to Allow incoming connections."
+    }
+    ""
 }
 
 /// The page's host from `scutil --get LocalHostName`: the Mac's Bonjour name, such as
@@ -360,31 +425,53 @@ li b{font-weight:600}li .r{text-align:right;flex-shrink:0}
 li small{display:block;color:var(--muted);font-size:13px}
 .practice{color:var(--amber);font-size:14px;padding:0 4px}
 footer{color:var(--muted);font-size:12px;text-align:center;padding:4px 0}
+[hidden]{display:none!important}
+#off{margin:12px auto 0;width:calc(100% - 24px);max-width:616px}#off h2{color:var(--red)}#off p+p{margin-top:10px}
+a{color:var(--blue);font-weight:600}
 """
 
-/// Reloads what the page shows every 3 seconds, and says when the Mac stops answering.
-/// Times arrive in UTC and show in the phone's own time zone.
+/// Reloads what the page shows every 3 seconds, one request at a time, each given up after 8
+/// seconds: a Mac that went to sleep never answers, and a request left waiting would hold up
+/// the ones after it. After 12 seconds without an update the page says it cannot reach Spoon
+/// and why that may be, and offers the Mac's address when the page was opened by name; a 404
+/// means the link was replaced. Coming back to the page reloads at once. Times arrive in UTC
+/// and show in the phone's own time zone.
 priv const PAGE_SCRIPT: str = """
-const m=document.getElementById('m'),live=document.getElementById('live');let last=Date.now(),failing=false;
+const m=document.getElementById('m'),live=document.getElementById('live'),off=document.getElementById('off');
+let last=Date.now(),busy=false,gone=false,back=false,state='',alt=document.body.dataset.alt||'';
 function times(){for(const t of document.querySelectorAll('time[datetime]')){const d=new Date(t.getAttribute('datetime'));if(!isNaN(d))t.textContent=d.toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}}
-function show(){const s=Math.round((Date.now()-last)/1000);live.className=failing?'off':'';live.textContent=failing?('No answer from the Mac for '+(s<60?s+' s':Math.round(s/60)+' min')):'Live'}
-async function tick(){try{const r=await fetch(location.pathname.replace(/\\/$/,'')+'/live',{cache:'no-store'});if(!r.ok)throw new Error(r.status);m.innerHTML=await r.text();times();last=Date.now();failing=false}catch(e){failing=true}show()}
-times();setInterval(tick,3000);setInterval(show,1000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});
+function para(t){const p=document.createElement('p');p.textContent=t;return p}
+function show(){const s=Math.round((Date.now()-last)/1000),late=gone||(s>=12&&!(busy&&back));
+live.className=late?'off':'';live.textContent=gone?'Old link':late?('No update for '+(s<90?s+' s':Math.round(s/60)+' min')):'Live';
+const now=gone?'gone':late?('late '+alt):'';if(now===state)return;state=now;off.hidden=!late;off.replaceChildren();if(!late)return;
+const h=document.createElement('h2');off.append(h);
+if(gone){h.textContent='This link no longer works';off.append(para('A new link was made on the Mac. In Spoon there, open Settings, then Phone, and scan the new code.'));return}
+h.textContent='Cannot reach Spoon';off.append(para('The Mac may be asleep, Spoon may have quit, or this phone may not be on the same Wi-Fi as the Mac. This page keeps trying and catches up by itself.'));
+if(alt&&!location.href.startsWith(alt)){const a=document.createElement('a');a.href=alt;a.textContent='Open by the Mac’s address instead';const p=para('');p.append(a);off.append(p)}}
+async function tick(){if(busy)return;busy=true;const c=new AbortController(),t=setTimeout(()=>c.abort(),8000);
+try{const r=await fetch(location.pathname.replace(/\\/$/,'')+'/live',{cache:'no-store',signal:c.signal});
+if(r.status===404){gone=true}else if(r.ok){const h=await r.text();m.innerHTML=h;alt=r.headers.get('X-Spoon-Alt')||'';times();last=Date.now();gone=false}}
+catch(e){}finally{clearTimeout(t);busy=false;back=false;show()}}
+function wake(){if(!document.hidden){back=true;tick()}}
+times();show();setInterval(tick,3000);setInterval(show,1000);
+document.addEventListener('visibilitychange',wake);for(const e of ['pageshow','focus','online'])addEventListener(e,wake);
 """
 
-/// The whole page, with what it shows now; its script reloads that part.
-pub fn render_page(v: PhoneView, s: PhoneSpace, now_ns: u64) -> str {
+/// The whole page, with what it shows now; its script reloads that part. `alt` is the page by
+/// the Mac's address, which the page offers when it cannot reach the Mac by name.
+pub fn render_page(v: PhoneView, s: PhoneSpace, now_ns: u64, alt: str) -> str {
     let body = render_live(v, s, now_ns)
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><meta name=\"robots\" content=\"noindex\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"theme-color\" content=\"#111214\"><meta name=\"apple-mobile-web-app-capable\" content=\"yes\"><title>Spoon</title><style>$PAGE_STYLE</style></head><body><header><h1>Spoon</h1><span id=\"live\">Live</span></header><main id=\"m\">$body</main><script>$PAGE_SCRIPT</script></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><meta name=\"robots\" content=\"noindex\"><meta name=\"referrer\" content=\"no-referrer\"><meta name=\"theme-color\" content=\"#111214\"><meta name=\"apple-mobile-web-app-capable\" content=\"yes\"><title>Spoon</title><style>$PAGE_STYLE</style></head><body data-alt=\"${html(alt)}\"><header><h1>Spoon</h1><span id=\"live\">Live</span></header><section id=\"off\" class=\"bad\" hidden></section><main id=\"m\">$body</main><script>$PAGE_SCRIPT</script></body></html>"
 }
 
 /// What the page shows: what needs the person first, then each job, storage, and history.
 pub fn render_live(v: PhoneView, s: PhoneSpace, now_ns: u64) -> str {
     let out = ""
     if !v.ready {
-        out.push("<section><p class=\"title\">Waiting for Spoon's window…</p></section>")
+        out.push("<section><p class=\"title\">Waiting for Spoon's window…</p><p class=\"muted\">Spoon is starting on the Mac.</p></section>")
         return out
     }
+    if v.late_ns > 0 { out.push("<section class=\"warn\"><h2>Not current</h2><p class=\"title\">Spoon's window on the Mac has not updated this page for ${fmt_duration(v.late_ns)}.</p><p class=\"muted\">It may be busy, or waiting in a dialog. Jobs keep running; this page catches up when the window does.</p></section>") }
     if v.practice { out.push("<p class=\"practice\">Practice mode: a practice catalog and a fake burner.</p>") }
     if !v.problem.is_empty() { out.push("<section class=\"bad\"><h2>Problem</h2><p class=\"title\">${html(v.problem)}</p></section>") }
     if v.burn.active && !v.burn.waiting.is_empty() { out.push(render_ask("The burner needs you", v.burn.waiting)) }
@@ -466,20 +553,14 @@ priv fn render_rows(title: str, rows: [PhoneRow], empty: str) -> str {
 }
 
 /// A whole HTTP response. Nothing is cached, framed or sent on as a referrer, since the
-/// secret is in the address.
-pub fn http_response(status: str, body: str) -> str {
-    "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
+/// secret is in the address. `alt`, when there is one, is the page by the Mac's address.
+pub fn http_response(status: str, body: str, alt: str) -> str {
+    let extra = if alt.is_empty() { "" } else { "X-Spoon-Alt: $alt\r\n" }
+    "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n$extra\r\n$body"
 }
 
 priv fn web_quitting(web: std.sync.Shared<std.sync.Mutex<Web>>) -> bool {
     std.sync.Shared.with_mutex<Web, bool>(web, |mut w: Web| -> bool { w.quit })
-}
-
-priv fn set_address(web: std.sync.Shared<std.sync.Mutex<Web>>, url: str, note: str) {
-    std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
-        w.url = url.clone()
-        w.note = note.clone()
-    })
 }
 
 priv fn close_raw(fd: i32) needs { std.sys.Net } {
@@ -488,150 +569,250 @@ priv fn close_raw(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-/// Listens on every one of `ips` at the first of the page's few ports free on all of them;
-/// returns the listeners and port.
-priv fn listen_lan(ips: [std.sys.Ipv4Addr]) -> Option<(Vec<i32>, u16)> needs { std.sys.Net } {
-    for i in 0..PHONE_PORTS {
+/// Listens on every address of the Mac at the first free one of `ports` ports from the page's
+/// own; returns the listener and its port.
+priv fn listen_any(ports: u16) -> Option<(i32, u16)> needs { std.sys.Net } {
+    for i in 0..ports {
         let port = PHONE_PORT + i
-        let fds: Vec<i32> = []
-        for ip in ips {
-            let got = try std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 16 })
-            match move got {
-                .Ok(fd) => {
-                    let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
-                    let raw = std.os.into_raw(move fd)
-                    if ok { fds.push(raw) } else { close_raw(raw) }
-                },
-                .Err(_) => {},
-            }
+        let got = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port), std.sys.ListenOptions { backlog: 64 })
+        match move got {
+            .Ok(fd) => {
+                let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+                let raw = std.os.into_raw(move fd)
+                if ok { return .Some((raw, port)) }
+                close_raw(raw)
+            },
+            .Err(_) => {},
         }
-        if fds.len() == ips.len() { return .Some((fds, port)) }
-        for fd in fds { close_raw(fd) }
     }
     .None
 }
 
-priv fn close_all(mut fds: Vec<i32>) needs { std.sys.Net } {
-    for fd in fds { close_raw(fd) }
-    fds = []
+priv fn publish_port(web: std.sync.Shared<std.sync.Mutex<Web>>, port: u16, note: str) {
+    std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
+        w.port = port
+        w.listen_note = note.clone()
+    })
 }
 
-/// The phone page's thread: listens while the page is on, and answers one request at a time.
-/// A request that has not arrived whole after 2 seconds is dropped, so a stuck phone cannot
-/// hold the page up for long. The link names the Mac by its Bonjour name, so it stays the
-/// same when the router gives the Mac a new address; with no name it falls back to the address.
-pub fn web_server(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
-    let listeners: Vec<i32> = []
-    let bound = ""
+/// One phone's request while the server reads it and sends the answer.
+priv struct PhoneConn {
+    raw: i32,
+    peer: str,
+    head: str,
+    reply: str,
+    sent: u64,
+    until_ns: u64,
+}
+
+priv fn close_conns(mut conns: Vec<PhoneConn>) needs { std.sys.Net } {
+    for c in conns { close_raw(c.raw) }
+    conns = []
+}
+
+/// The phone page's thread: listens while the page is on and serves many requests side by
+/// side, so a phone that connects and goes quiet (Safari opens connections ahead of time, and
+/// a phone that locks mid-request leaves one hanging) holds up no other. Each request gets
+/// `REQUEST_NS` from connecting to its last byte. The listener takes every address, so the
+/// Mac's address changing after sleep or on another Wi-Fi changes nothing here; phones not on
+/// a private network get no answer at all. When another program has the page's port, it
+/// listens on the next free one and moves back as soon as its own is free.
+pub fn web_server(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let listener: i32 = -1
     let port: u16 = 0
-    let checked_ns: u64 = 0
+    let tried_ns: u64 = 0
+    let errors: u64 = 0
+    let conns: Vec<PhoneConn> = []
     while !web_quitting(web) {
         let (on, token) = std.sync.Shared.with_mutex<Web, (bool, str)>(web, |mut w: Web| -> (bool, str) { (w.on && !w.token.is_empty(), w.token.clone()) })
         if !on {
-            if !listeners.is_empty() {
-                close_all(mut listeners)
-                bound = ""
-                set_address(web, "", "")
+            if listener >= 0 {
+                close_raw(listener)
+                listener = -1
+                port = 0
+                publish_port(web, 0, "")
             }
+            close_conns(mut conns)
             std.sys.Clock.sleep(std.time.millis(250))
             continue
         }
         let now = std.sys.Clock.now()
-        if listeners.is_empty() || now - checked_ns >= RECHECK_ADDRESS_NS {
-            checked_ns = now
-            // The router can hand the Mac a new address, or the Mac can leave the network.
-            let gateway = default_gateway(run_ok("/sbin/route", ["-n", "get", "default"]) ?? "")
-            let ips = match try std.sys.Net.local_addrs() { .Ok(list) => lan_addrs(list.view_of(), gateway), .Err(_) => Vec<std.sys.Ipv4Addr>.new() }
-            let texts: Vec<str> = []
-            for ip in ips { texts.push(ip.text()) }
-            let key = std.text.join(texts, " ")
-            if key != bound {
-                close_all(mut listeners)
-                bound = ""
-                if ips.is_empty() {
-                    set_address(web, "", "This Mac has no home network address (192.168.x, 172.16-31.x or 10.x), so the page is not reachable. Connect to Wi-Fi or Ethernet.")
-                } else {
-                    match listen_lan(ips.view_of()) {
-                        .Some((fds, p)) => {
-                            listeners = fds
-                            port = p
-                            bound = key.clone()
-                        },
-                        .None => set_address(web, "", "Spoon could not listen on ${texts[0]}, ports $PHONE_PORT to ${PHONE_PORT + PHONE_PORTS - 1}: other programs have them."),
-                    }
-                }
-            }
-            if !listeners.is_empty() {
-                // Asked each round, since the person can rename the Mac in System Settings.
-                let host = local_host(run_ok("/usr/sbin/scutil", ["--get", "LocalHostName"]) ?? "")
-                let shown = if host.is_empty() { texts[0].clone() } else { host }
-                let note = if port == PHONE_PORT { "" } else { "Another program has port $PHONE_PORT, so this link uses $port and an older bookmark will not open." }
-                set_address(web, "http://$shown:$port/$token", note)
+        if listener < 0 || (port != PHONE_PORT && now - tried_ns >= RETRY_PORT_NS) {
+            tried_ns = now
+            match listen_any(if listener < 0 { PHONE_PORTS } else { 1 }) {
+                .Some((fd, p)) => {
+                    close_raw(listener)
+                    listener = fd
+                    port = p
+                    errors = 0
+                    publish_port(web, p, "")
+                },
+                .None => if listener < 0 { publish_port(web, 0, "Spoon cannot listen for phones: other programs are using ports $PHONE_PORT to ${PHONE_PORT + PHONE_PORTS - 1}. It keeps trying.") },
             }
         }
-        if listeners.is_empty() {
+        if listener < 0 {
             std.sys.Clock.sleep(std.time.millis(500))
             continue
         }
-        let answered = false
-        for listener in listeners {
+        let moved = false
+        while conns.len() < OPEN_REQUESTS {
             let l = std.os.from_raw(listener)
             let got = try std.sys.Net.accept_nonblocking(l)
             let _ = std.os.into_raw(move l)
             match move got {
                 .Ok(fd) => {
+                    moved = true
+                    errors = 0
+                    let ip = match try std.os.peer_addr(fd) { .Ok(bits) => Option<std.sys.Ipv4Addr>.Some(std.sys.Ipv4Addr.from_bits(bits)), .Err(_) => Option<std.sys.Ipv4Addr>.None }
+                    let peer = match ip { .Some(a) => a.text(), .None => "" }
+                    let ok = (match ip { .Some(a) => phone_peer_ok(a), .None => false }) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
                     let raw = std.os.into_raw(move fd)
-                    answer_phone(web, raw, token)
-                    close_raw(raw)
-                    answered = true
+                    if ok { conns.push(PhoneConn { raw, peer, head: "", reply: "", sent: 0, until_ns: now + REQUEST_NS }) } else { close_raw(raw) }
                 },
-                .Err(_) => {},
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) { errors += 1 }
+                    break
+                },
             }
         }
-        if !answered { std.sys.Clock.sleep(std.time.millis(100)) }
+        // A listener that keeps failing is opened again.
+        if errors >= 20 {
+            close_raw(listener)
+            listener = -1
+            port = 0
+            publish_port(web, 0, "")
+            continue
+        }
+        let open: Vec<PhoneConn> = []
+        for c in conns {
+            let k = c.clone()
+            if serve_step(web, mut k, token, now) { moved = true }
+            if k.raw >= 0 { open.push(k) }
+        }
+        conns = open
+        if !moved { std.sys.Clock.sleep(std.time.millis(if conns.is_empty() { 50 } else { 10 })) }
     }
-    close_all(mut listeners)
+    close_raw(listener)
+    close_conns(mut conns)
 }
 
-/// Reads one request's head and answers it.
-priv fn answer_phone(web: std.sync.Shared<std.sync.Mutex<Web>>, raw: i32, token: str) needs { std.sys.Net, std.sys.Clock } {
-    let fd = std.os.from_raw(raw)
-    let _ = try std.sys.Net.set_nonblocking(fd, true)
-    let buf = std.bytes.Bytes.with_capacity(8192)
-    let started = std.sys.Clock.now()
-    let head = ""
-    loop {
-        let r = try std.sys.Net.recv_upto(fd, mut buf, 8192 - buf.len())
-        let ended = match r { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) }
-        head = std.text.from_utf8_lossy(buf.view_of())
-        if head.contains("\r\n\r\n") || head.contains("\n\n") || ended || buf.len() >= 8192 { break }
-        if std.sys.Clock.now() - started > 2_000_000_000 { break }
-        if r is .Err(_) { std.sys.Clock.sleep(std.time.millis(20)) }
+/// Reads what has arrived of one request, or sends what the socket takes of its answer; closes
+/// it when done, when the phone hangs up, or when its time is up. True when anything moved.
+priv fn serve_step(web: std.sync.Shared<std.sync.Mutex<Web>>, mut c: PhoneConn, token: str, now: u64) -> bool needs { std.sys.Net } {
+    if now >= c.until_ns {
+        close_raw(c.raw)
+        c.raw = -1
+        return true
     }
-    let want = route(head, token)
-    let reply = match want {
-        .Missing => http_response("404 Not Found", "Not found\n"),
-        _ => {
-            let (view, space) = std.sync.Shared.with_mutex<Web, (PhoneView, PhoneSpace)>(web, |mut w: Web| -> (PhoneView, PhoneSpace) { (w.view.clone(), w.space.clone()) })
-            let now = std.sys.Clock.now()
-            http_response("200 OK", if want == .Page { render_page(view, space, now) } else { render_live(view, space, now) })
-        },
-    }
-    let out = std.bytes.Bytes.from_vec(std.bytes.of_str(reply))
-    let at: u64 = 0
-    let sent_from = std.sys.Clock.now()
-    while at < out.len() && std.sys.Clock.now() - sent_from < 5_000_000_000 {
-        match try std.sys.Net.send_from(fd, out, at) {
-            .Ok(n) => at += n,
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) { break }
-                std.sys.Clock.sleep(std.time.millis(10))
+    let fd = std.os.from_raw(c.raw)
+    let moved = false
+    let done = false
+    if c.reply.is_empty() {
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        match try std.sys.Net.recv_upto(fd, mut buf, 4096) {
+            .Ok(n) => {
+                if n == 0 { done = true } else { c.head.push(std.text.from_utf8_lossy(buf.view_of())) }
+                moved = true
             },
+            .Err(e) => if !(e.kind is .WouldBlock) { done = true },
+        }
+        if !done && (c.head.contains("\r\n\r\n") || c.head.contains("\n\n") || c.head.len() >= 8192) {
+            c.reply = phone_reply(web, c.head, c.peer, token, now)
         }
     }
-    let _ = try std.sys.Net.shutdown_write(fd)
+    if !done && !c.reply.is_empty() {
+        let out = std.bytes.Bytes.from_vec(std.bytes.of_str(c.reply))
+        match try std.sys.Net.send_from(fd, out, c.sent) {
+            .Ok(n) => {
+                c.sent += n
+                if n > 0 { moved = true }
+            },
+            .Err(e) => if !(e.kind is .WouldBlock) { done = true },
+        }
+        if c.sent >= out.len() {
+            let _ = try std.sys.Net.shutdown_write(fd)
+            done = true
+        }
+    }
+    if done {
+        std.sys.Net.close_quiet(move fd)
+        c.raw = -1
+        return true
+    }
     let _ = std.os.into_raw(move fd)
+    moved
 }
+
+/// The answer to one request's head. A page or reload marks the phone as seen; the page says
+/// when the window has stopped writing what it shows.
+priv fn phone_reply(web: std.sync.Shared<std.sync.Mutex<Web>>, head: str, peer: str, token: str, now: u64) -> str {
+    let want = route(head, token)
+    if want == .Missing { return http_response("404 Not Found", "This link does not open Spoon's page. On the Mac, open Spoon, then Settings, then Phone, for the current link.\n", "") }
+    let (view, space, alt) = std.sync.Shared.with_mutex<Web, (PhoneView, PhoneSpace, str)>(web, |mut w: Web| -> (PhoneView, PhoneSpace, str) {
+        w.seen_ns = now
+        w.seen_from = peer.clone()
+        let v = w.view.clone()
+        if v.ready && w.view_ns > 0 && now > w.view_ns && now - w.view_ns >= WINDOW_LATE_NS { v.late_ns = now - w.view_ns }
+        (v, w.space.clone(), phone_links(w).alt)
+    })
+    http_response("200 OK", if want == .Page { render_page(view, space, now, alt) } else { render_live(view, space, now) }, alt)
+}
+
+/// Finds what the link needs, on a thread of its own so a slow tool never holds up the page:
+/// the Mac's addresses every `LOOK_EVERY_NS` (they change after sleep or on another Wi-Fi),
+/// and the router, the Mac's Bonjour name and the firewall when they change and every
+/// `ASK_EVERY_NS`. `app` is Spoon.app's folder, for the firewall's rule about it.
+pub fn web_watch(web: std.sync.Shared<std.sync.Mutex<Web>>, app: str) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let looked_ns: u64 = 0
+    let asked_ns: u64 = 0
+    let seen = ""
+    let gateway = Option<std.sys.Ipv4Addr>.None
+    let host = ""
+    let firewall = ""
+    while !web_quitting(web) {
+        let on = std.sync.Shared.with_mutex<Web, bool>(web, |mut w: Web| -> bool { w.on })
+        if !on {
+            // Turning the page on looks at once.
+            looked_ns = 0
+            asked_ns = 0
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if looked_ns == 0 || now - looked_ns >= LOOK_EVERY_NS {
+            looked_ns = now
+            let addrs = match try std.sys.Net.local_addrs() { .Ok(list) => list, .Err(_) => Vec<std.sys.Ipv4Addr>.new() }
+            let texts: Vec<str> = []
+            for a in addrs { texts.push(a.text()) }
+            let key = std.text.join(texts, " ")
+            if key != seen || asked_ns == 0 || now - asked_ns >= ASK_EVERY_NS {
+                seen = key.clone()
+                asked_ns = now
+                gateway = default_gateway(output_until_quit(web, "/sbin/route", ["-n", "get", "default"], TOOL_NS))
+                // Asked each round, since the person can rename the Mac in System Settings.
+                host = local_host(output_until_quit(web, "/usr/sbin/scutil", ["--get", "LocalHostName"], TOOL_NS))
+                let state = output_until_quit(web, FIREWALL, ["--getglobalstate"], TOOL_NS)
+                firewall = if state.contains("enabled") {
+                    let all = output_until_quit(web, FIREWALL, ["--getblockall"], TOOL_NS)
+                    let blocked = if app.is_empty() { "" } else { output_until_quit(web, FIREWALL, ["--getappblocked", app.clone()], TOOL_NS) }
+                    firewall_note(state, all, blocked)
+                } else { "" }
+            }
+            let ip = match home_addr(addrs.view_of(), gateway) { .Some(a) => a.text(), .None => "" }
+            std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
+                w.looked = true
+                w.host = host.clone()
+                w.ip = ip.clone()
+                w.firewall = firewall.clone()
+            })
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv const FIREWALL: str = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+/// How long `web_watch` waits for one of its tools before giving up on it.
+priv const TOOL_NS: u64 = 10_000_000_000
 
 /// Sizes in bytes from `du -sk` output, one folder a line.
 pub fn du_folders(out: str) -> Vec<u64> {
@@ -646,19 +827,24 @@ pub fn du_folders(out: str) -> Vec<u64> {
     sizes
 }
 
-/// What `du -skH dir` prints, or empty when it fails or Spoon quits first. du walks every file
-/// in the folder, which takes minutes in a full staging folder, and quitting waited for it; it
-/// only reads, so stopping it loses nothing.
-priv fn du_until_quit(web: std.sync.Shared<std.sync.Mutex<Web>>, dir: str) -> str needs { std.sys.Process } {
-    let c = std.sys.command("/usr/bin/du")
-    for a in ["-skH", dir.clone()] { std.sys.arg(mut c, a) }
+/// What `program args` prints when it succeeds, else empty, also when Spoon quits first or it
+/// runs past `limit_ns` (0 for no limit). du walks every file in the folder, which takes
+/// minutes in a full staging folder, and quitting waited for it; these tools only read, so
+/// stopping them loses nothing.
+priv fn output_until_quit(web: std.sync.Shared<std.sync.Mutex<Web>>, program: str, args: [str], limit_ns: u64) -> str needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
     let child = try { std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })? } catch { _ => return "" }
+    let waited: u64 = 0
     loop {
         match try child.wait_within(200_000_000) {
             .Ok(.Some(_)) => break,
-            .Ok(.None) => if web_quitting(web) {
-                child.abort()
-                return ""
+            .Ok(.None) => {
+                waited += 200_000_000
+                if web_quitting(web) || (limit_ns > 0 && waited >= limit_ns) {
+                    child.abort()
+                    return ""
+                }
             },
             .Err(_) => break,
         }
@@ -685,7 +871,7 @@ pub fn web_measure(web: std.sync.Shared<std.sync.Mutex<Web>>) needs { std.sys.Fs
             space.free = free_space(h.root) ?? 0
             for (dir, is_staging) in [(h.staging(), true), (h.images(), false)] {
                 if !(std.sys.Fs.exists(dir) ?? false) { continue }
-                let sizes = du_folders(du_until_quit(web, dir))
+                let sizes = du_folders(output_until_quit(web, "/usr/bin/du", ["-skH", dir.clone()], 0))
                 let n = if sizes.is_empty() { 0 } else { sizes[0] }
                 if is_staging { space.staging = n } else { space.images = n }
             }
@@ -715,7 +901,7 @@ test "only the secret path answers" {
     assert route("GET // HTTP/1.1\r\n\r\n", "") == .Missing
 }
 
-test "the page listens only on the home network's addresses" {
+test "the link by address uses the home network's" {
     let lo = std.sys.Ipv4Addr.parse("127.0.0.1")?
     let vpn = std.sys.Ipv4Addr.parse("100.101.4.2")?
     let ten = std.sys.Ipv4Addr.parse("10.8.0.3")?
@@ -725,17 +911,16 @@ test "the page listens only on the home network's addresses" {
     let not_private = std.sys.Ipv4Addr.parse("172.32.0.1")?
     let link = std.sys.Ipv4Addr.parse("169.254.10.1")?
     let none = Option<std.sys.Ipv4Addr>.None
-    assert lan_addrs([lo, ten, home], none) == [home]
-    assert lan_addrs([lo, vpn, ten], none) == [ten]
-    assert lan_addrs([lo, vpn, not_private, link], none) == []
-    assert lan_addrs([lo, vpn, not_private, link], .Some(std.sys.Ipv4Addr.parse("172.32.0.9")?)) == []
-    assert lan_addrs([std.sys.Ipv4Addr.parse("172.20.1.9")?, ten], none) == [std.sys.Ipv4Addr.parse("172.20.1.9")?]
-    // The router's network wins over a virtual machine's or another private one listed first,
-    // and Ethernet and Wi-Fi on it both answer.
+    assert home_addr([lo, ten, home], none) == .Some(home)
+    assert home_addr([lo, vpn, ten], none) == .Some(ten)
+    assert home_addr([lo, vpn, not_private, link], none) is .None
+    assert home_addr([lo, vpn, not_private, link], .Some(std.sys.Ipv4Addr.parse("172.32.0.9")?)) is .None
+    assert home_addr([std.sys.Ipv4Addr.parse("172.20.1.9")?, ten], none) == .Some(std.sys.Ipv4Addr.parse("172.20.1.9")?)
+    // The router's network wins over a virtual machine's or another private one listed first.
     let router = Option<std.sys.Ipv4Addr>.Some(std.sys.Ipv4Addr.parse("192.168.1.1")?)
-    assert lan_addrs([vm, ten, home, wifi, home], router) == [home, wifi]
-    assert lan_addrs([vm, ten], .Some(std.sys.Ipv4Addr.parse("10.8.0.1")?)) == [ten]
-    assert lan_addrs([vm, home], .Some(std.sys.Ipv4Addr.parse("10.1.1.1")?)) == [vm]
+    assert home_addr([vm, ten, wifi, home], router) == .Some(wifi)
+    assert home_addr([vm, ten], .Some(std.sys.Ipv4Addr.parse("10.8.0.1")?)) == .Some(ten)
+    assert home_addr([vm, home], .Some(std.sys.Ipv4Addr.parse("10.1.1.1")?)) == .Some(vm)
     assert default_gateway("   route to: default\n    gateway: 192.168.1.1\n  interface: en0\n") == router
     assert default_gateway("route: writing to routing socket: not in table\n") is .None
 }
@@ -827,4 +1012,101 @@ test "the page's settings keep the secret" {
     assert same_secret("abc", "abc")
     assert !same_secret("abd", "abc")
     assert !same_secret("", "")
+}
+
+test "the links name the Mac, offer its address, and say what stands in the way" {
+    let t = "0123456789abcdef0123456789abcdef"
+    let w = Web { on: true, token: t.clone(), looked: true, host: "Mini.local", ip: "192.168.1.23", port: PHONE_PORT }
+    assert phone_links(w) == PhoneLinks { url: "http://Mini.local:8642/$t", alt: "http://192.168.1.23:8642/$t", note: "" }
+    // Without a Bonjour name the address is the link, with nothing else to offer.
+    assert phone_links(Web { on: true, token: t.clone(), looked: true, ip: "10.0.0.4", port: PHONE_PORT }) == PhoneLinks { url: "http://10.0.0.4:8642/$t" }
+    // Before the first look, and off the network, there is no link to give.
+    assert phone_links(Web { on: true, token: t.clone(), port: PHONE_PORT }) == PhoneLinks {}
+    let away = phone_links(Web { on: true, token: t.clone(), looked: true, host: "Mini.local", port: PHONE_PORT })
+    assert away.url == "" && away.note.contains("not on a home network")
+    assert phone_links(Web { on: true, token: t.clone(), looked: true, ip: "10.0.0.4", listen_note: "busy" }) == PhoneLinks { note: "busy" }
+    let moved = phone_links(Web { on: true, token: t.clone(), looked: true, host: "Mini.local", ip: "192.168.1.23", port: PHONE_PORT + 1, firewall: "Blocked." })
+    assert moved.url == "http://Mini.local:8643/$t"
+    assert moved.note.starts_with("Blocked. ") && moved.note.contains("uses 8643")
+    assert phone_links(Web { on: false, token: t.clone(), looked: true, ip: "10.0.0.4", port: PHONE_PORT }) == PhoneLinks {}
+}
+
+test "only phones on a private network get an answer" {
+    for a in ["192.168.1.40", "10.8.0.3", "172.16.0.1", "172.31.255.9", "169.254.10.1", "127.0.0.1"] { assert phone_peer_ok(std.sys.Ipv4Addr.parse(a)?) }
+    for a in ["172.15.255.1", "172.32.0.1", "100.101.4.2", "8.8.8.8", "192.169.0.1"] { assert !phone_peer_ok(std.sys.Ipv4Addr.parse(a)?) }
+}
+
+test "the firewall note says when macOS blocks phones" {
+    // As socketfilterfw prints them on macOS 27.
+    let on = "Firewall is enabled. (State = 1)\n"
+    let off = "Firewall is disabled. (State = 0)\n"
+    let all = "Firewall is blocking all non-essential incoming connections.\n"
+    let some = "Firewall has block all state set to disabled.\n"
+    let blocked = "Incoming connection to /Applications/Spoon.app is blocked.\n"
+    let allowed = "Incoming connection to /Applications/Spoon.app is permitted.\n"
+    assert firewall_note(off, all, blocked) == ""
+    assert firewall_note(on, some, allowed) == ""
+    assert firewall_note(on, all, allowed).contains("Block all incoming connections")
+    assert firewall_note("Firewall is enabled. (State = 2)\n", "", allowed).contains("Block all incoming connections")
+    assert firewall_note(on, some, blocked).contains("set Spoon to Allow incoming connections")
+}
+
+/// Sends `request` to the page on this Mac and reads the whole answer.
+priv fn ask_page(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let got = std.bytes.Bytes.new()
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut got, 65536)?
+            if n == 0 { break }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let _ = r?
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "a phone that connects and says nothing holds up no other" {
+    let t = "0123456789abcdef0123456789abcdef"
+    // The window last wrote the view at boot, long enough ago for the page to say so.
+    let web = std.sync.Shared.new_mutex<Web>(Web { on: true, token: t.clone(), view: PhoneView { ready: true }, view_ns: 1 })
+    let r: Result<(), std.sys.IoError> = Result<(), std.sys.IoError>.Ok(())
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        scope {
+            let s = fork { web_server(web) }
+            r = try { ask_past_quiet_phone(web, t)? }
+            std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| { w.quit = true })
+            s.join_ok()
+        }
+    }
+    std.sync.Shared.release_mutex(move web)
+    r?
+}
+
+priv fn ask_past_quiet_phone(web: std.sync.Shared<std.sync.Mutex<Web>>, t: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let port: u16 = 0
+    for _ in 0..200 {
+        port = std.sync.Shared.with_mutex<Web, u16>(web, |mut w: Web| -> u16 { w.port })
+        if port != 0 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert port >= PHONE_PORT
+    let quiet = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    std.sys.Clock.sleep(std.time.millis(100))
+    let began = std.sys.Clock.now()
+    let r: Result<(), std.sys.IoError> = try {
+        let live = ask_page(port, "GET /$t/live HTTP/1.1\r\nHost: x\r\n\r\n")?
+        assert std.sys.Clock.now() - began < 1_000_000_000
+        assert live.starts_with("HTTP/1.1 200 OK")
+        assert live.contains("Not current")
+        let page = ask_page(port, "GET /$t HTTP/1.1\r\n\r\n")?
+        assert page.contains("id=\"off\"")
+        let old = ask_page(port, "GET /ffffffffffffffffffffffffffffffff/live HTTP/1.1\r\n\r\n")?
+        assert old.starts_with("HTTP/1.1 404") && old.contains("Settings, then Phone")
+    }
+    std.sys.Net.close_quiet(move quiet)
+    r?
+    let (seen, from) = std.sync.Shared.with_mutex<Web, (u64, str)>(web, |mut w: Web| -> (u64, str) { (w.seen_ns, w.seen_from.clone()) })
+    assert seen >= began && from == "127.0.0.1"
 }

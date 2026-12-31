@@ -1571,7 +1571,7 @@ priv fn draw_phone(a: App, mut v: ui.View<Msg>, lk: Looks) {
             spoon.kit.switch(mut v, "switch", "Share progress", a.web_on, false, Msg.PhonePage)
         }
     }
-    spoon.kit.note(mut v, k, "off", "View progress on the same network. Keep the read-only link private: it shows drive and file names.")
+    spoon.kit.note(mut v, k, "off", "View progress on the same network. While it is on, Spoon keeps updating it with the display asleep, and keeps this Mac awake during copies and burns. Keep the read-only link private: it shows drive and file names.")
     if !a.web_on { return }
     if !a.web_note.is_empty() { v.text("note", a.web_note, lk.skip) }
     if a.web_url.is_empty() {
@@ -1612,6 +1612,8 @@ priv fn draw_phone(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.text("who", "Bookmark it: the link stays the same until you press New link. Anyone on your network with it can see progress and file names, and New link stops the old one working. The phone must be on the same Wi-Fi as this Mac.", lk.muted)
         }
     }
+    spoon.kit.note(mut v, k, "seen", if a.web_seen.is_empty() { "No phone has loaded the page since Spoon started." } else { a.web_seen })
+    if !a.web_alt.is_empty() { spoon.kit.note(mut v, k, "alt", "If the link does not open, the phone may not find this Mac by name. Try its address, which changes when the router gives the Mac a new one: ${a.web_alt}") }
 }
 
 /// The label printer's one setting: the length of the labels on its roll.

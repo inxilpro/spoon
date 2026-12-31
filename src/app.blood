@@ -24,6 +24,12 @@ pub extern service Native {
     /// The QR code of `text`, one byte per module (1 dark), row by row; returns the modules on
     /// a side, or 0 when it could not make one.
     pub fn qr_modules(text: [u8], mut out: [u8]) -> i32 = "spoon_qr_modules"
+    /// Spoon.app's folder (or the binary's, outside a bundle); returns its length in bytes.
+    pub fn app_path(mut out: [u8]) -> i32 = "spoon_app_path"
+    /// What Spoon asks of macOS while the phone page is on: 0 nothing, 1
+    /// no App Nap, so the window keeps writing the page on time with the display asleep, 2
+    /// also no idle sleep, so the page stays reachable while a job runs.
+    pub fn keep_awake(level: i32) -> i32 = "spoon_keep_awake"
 }
 
 /// The app's windows: the main one and Settings.
@@ -205,6 +211,9 @@ pub struct App {
     pub web_on: bool = false
     pub web_url: str = ""
     pub web_note: str = ""
+    /// The page by the Mac's address, and when a phone last opened it.
+    pub web_alt: str = ""
+    pub web_seen: str = ""
     pub web_qr: Vec<u8> = []
     pub web_qr_n: u64 = 0
     pub web_qr_for: str = ""
@@ -931,13 +940,10 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
         .PhoneNewLink => {
             let fresh = new_token()
             if fresh.is_empty() { return }
-            // The server listens again at the next look, under the new secret.
-            std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
-                w.token = fresh.clone()
-                w.url = ""
-            })
+            // The server answers only the new secret from its next request on.
+            std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| { w.token = fresh.clone() })
             if !save_web(a.web_on, fresh) { a.problem = "Cannot save the phone page's setting in ${phone_settings_path()}." }
-            a.web_url = ""
+            a.sync_web(web)
         },
         .PickClear(i) => {
             if i >= copies.len() || i >= a.copies.len() { return }
@@ -952,20 +958,27 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
     }
 }
 
-/// Hands the phone page what the window shows, and takes its address and the QR code for it.
-priv fn App.sync_web(mut a: App, web: std.sync.Shared<std.sync.Mutex<Web>>) needs { Native, std.sys.Env } {
+/// Hands the phone page what the window shows, and takes its links and the QR code for them.
+priv fn App.sync_web(mut a: App, web: std.sync.Shared<std.sync.Mutex<Web>>) needs { Native, std.sys.Env, std.sys.Clock } {
     let root = home_for(a.practice).root
     let view = if a.web_on { phone_view(a) } else { PhoneView {} }
-    let (on, url, note) = std.sync.Shared.with_mutex<Web, (bool, str, str)>(web, |mut w: Web| -> (bool, str, str) {
+    let now = std.sys.Clock.now()
+    let (on, links, seen_ns, seen_from) = std.sync.Shared.with_mutex<Web, (bool, PhoneLinks, u64, str)>(web, |mut w: Web| -> (bool, PhoneLinks, u64, str) {
         if w.on {
             w.view = view.clone()
+            w.view_ns = now
             if w.space.root != root { w.space = PhoneSpace { root: root.clone() } }
         }
-        (w.on, w.url.clone(), w.note.clone())
+        (w.on, phone_links(w), w.seen_ns, w.seen_from.clone())
     })
     a.web_on = on
-    a.web_url = url
-    a.web_note = note
+    // A phone checking in finds the page current with the display asleep, and the Mac awake
+    // while a job runs.
+    let _ = Native.keep_awake(if !on { 0 } else if a.busy() || a.burn.active { 2 } else { 1 })
+    a.web_url = links.url
+    a.web_alt = links.alt
+    a.web_note = links.note
+    a.web_seen = if seen_ns == 0 || now < seen_ns { "" } else { "A phone at $seen_from last loaded the page ${if now - seen_ns < 2_000_000_000 { "just now" } else { "${fmt_duration(now - seen_ns)} ago" }}." }
     if a.web_url == a.web_qr_for { return }
     a.web_qr_for = a.web_url.clone()
     a.web_qr = []

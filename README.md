@@ -70,11 +70,14 @@ drag Spoon to Applications. It is signed and notarized.
   It is off until you turn it on; then scan the QR code or open the address shown, and
   bookmark it. The address names the Mac by its network name (such as
   `http://Chris-Mac-mini.local:8642/…`), so it stays the same when you turn the page off and
-  on, restart or update Spoon, or the router gives the Mac a new address. The page listens
-  only on the Mac's home network addresses (192.168.x, 172.16-31.x or 10.x), never on the
-  internet, and its address carries a secret, since it shows drive and file names. New link
-  changes the secret, so old links stop working. The setting is kept in
-  `~/Spoon/phone-page.txt`.
+  on, restart or update Spoon, or the router gives the Mac a new address; Settings also
+  shows the address itself, for a phone that cannot find the Mac by name. The page answers
+  only phones on a private network (192.168.x, 172.16-31.x or 10.x), never the internet, and
+  its address carries a secret, since it shows drive and file names. New link changes the
+  secret, so old links stop working. While the page is on, Spoon keeps updating it with the
+  display asleep and keeps the Mac awake during copies and burns. When the phone cannot
+  reach the Mac, the page says so, and Settings says when the Mac's firewall blocks phones
+  and when a phone last loaded the page. The setting is kept in `~/Spoon/phone-page.txt`.
 
 Each run's log is in `~/Spoon/spoon.log` (or `~/Spoon/Practice/spoon.log`). Quitting while
 Spoon copies resumes the copy next time; quitting while it burns ruins that disc, so the app

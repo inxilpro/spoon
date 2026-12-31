@@ -76,9 +76,12 @@ Layout (all `namespace spoon` except `src/gui/`):
   (prompts wait for the window's Continue or Stop). Practice mode is a separate home and the
   fake burner.
 - `web.blood`: the read-only phone progress page. The window writes a `PhoneView` (`phone_view`)
-  each poll; `web_server` serves it on the Mac's private LAN addresses only, at a secret path,
-  linked by the Mac's Bonjour name (`local_host`) so a bookmark survives a new address,
-  and `web_measure` sizes staging and images. Off until turned on in Settings.
+  each poll; `web_server` serves it on every address but only to phones on a private network
+  (`phone_peer_ok`), at a secret path, many requests side by side so a quiet one holds up none.
+  `web_watch` finds the Mac's Bonjour name (`local_host`, so a bookmark survives a new address),
+  address and firewall state on its own thread, and `web_measure` sizes staging and images.
+  While the page is on, `Native.keep_awake` keeps App Nap off and, during jobs, idle sleep.
+  Off until turned on in Settings.
 - `kit/` (`namespace spoon.kit`): the window's component library: colours, text styles,
   buttons, toolbars, switches, sidebar items and jobs, banners, sections, tables, and the
   Settings window's tabs and rows. It knows nothing of `App` or `Msg`; change the look here.
