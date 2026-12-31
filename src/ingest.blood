@@ -265,7 +265,8 @@ pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Sc
             }
             let rs = scopes[scope]
             let rule_rel = if rs.base.is_empty() { child.clone() } else { child[rs.base.len() + 1..].clone() }
-            if skip_rule(rs.rules, rule_rel) is .Some(rule) {
+            let rule_root = if rs.base.is_empty() { root.clone() } else { std.path.join(root, rs.base.clone()) }
+            if skip_rule(rs.rules, rule_root, rule_rel) is .Some(rule) {
                 let each = !startup_disk_rule(rs.rules, rule)
                 let (files, bytes) = match e.kind {
                     .Dir => measure(root, child, each, mut out.left_out, mut meter, mut tm_seen, backup),
@@ -750,6 +751,12 @@ pub fn ingest_shared(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Ho
 priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, space: CopySpace, h: Home, source: str, label: str) -> IngestReport needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error, Stop } {
     if !Source.exists(source)? { fail Stop { reason: "source $source does not exist" } }
     let rules_text = load_rules(h)?
+    let missing = missing_defaults(rules_text.clone())
+    if !missing.is_empty() {
+        let names = ""
+        for m in missing { names = if names.is_empty() { m.clone() } else { "$names, $m" } }
+        say_err("note: ${h.rules()} has its own rules, so Spoon's new default rules are not applied: $names. Add them to that file to skip them.")
+    }
     let rules = parse_rules(rules_text)
     finish_renames(h)?
     let _ = adopt_moved_home(h)?
@@ -1058,7 +1065,7 @@ priv fn show_skips(skipped: [Skip]) needs { std.sys.Stdio } {
 
 /// Fails when files the catalog already holds for this drive look different on `source`: a
 /// different drive mounted at the same path, or a drive that changed since the copy began.
-priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str, Known>, rules: [Rule]) fails { Stop } {
+priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str, Known>, rules: [Rule]) needs { Source } fails { Stop } {
     if known.is_empty() { return }
     let differ: Vec<str> = []
     let seen: u64 = 0
@@ -1071,7 +1078,7 @@ priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str
     // 0.0.2 copied, and files in folders a newer skip rule covers. They stay archived.
     let left_out: u64 = 0
     for k in known.keys_view() {
-        if known_left_out(rules, k) { left_out += 1 }
+        if known_left_out(rules, source, k) { left_out += 1 }
     }
     let missing = known.len() - seen - left_out
     if differ.is_empty() && missing == 0 { return }
@@ -1081,12 +1088,12 @@ priv fn check_same_drive(label: str, source: str, files: [Entry], known: Map<str
 
 /// Whether a scan with `rules` leaves out `rel`: a Finder settings file, or a file in a folder
 /// a rule skips.
-priv fn known_left_out(rules: [Rule], rel: str) -> bool {
+priv fn known_left_out(rules: [Rule], source: str, rel: str) -> bool needs { Source } {
     if finder_settings(rel) { return true }
     let prefix = ""
     for part in rel.split("/") {
         prefix = join_rel(prefix, part)
-        if skip_rule(rules, prefix) is .Some(_) { return true }
+        if skip_rule(rules, source, prefix) is .Some(_) { return true }
     }
     false
 }

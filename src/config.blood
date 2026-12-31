@@ -40,6 +40,7 @@ pub const DEFAULT_RULES: str = """
 # "@when /a /b" makes the rules below it apply only when the drive has every
 # listed path (so they only skip system folders on a system disk). "@always"
 # ends that.
+# "name @has FILE" skips a folder of that name only when it holds FILE inside it.
 
 # Any drive
 .Spotlight-V100
@@ -51,6 +52,27 @@ pub const DEFAULT_RULES: str = """
 $$Recycle.Bin
 System Volume Information
 DerivedData
+node_modules
+vendor @has autoload.php
+/RECYCLER
+/Users/*/Library/Containers/com.docker.docker
+/Users/*/Documents/Virtual Machines.localized
+/Library/Application Support/ArqAgent/cache.noindex
+/opt/homebrew
+/Users/*/miniconda3
+/Users/*/.gradle
+/Users/*/Library/Application Support/com.wizards.mtga
+/usr/local/Cellar
+/Users/*/Library/Application Support/Google
+/Users/*/.npm
+/Users/*/Library/Application Support/JetBrains
+/Library/Application Support/Adobe
+/Users/*/.cargo
+/Users/*/.rustup
+/Users/*/.config/yarn/global/node_modules
+/Users/*/.cricut-design-space
+/Users/*/.vagrant.d
+/Users/*/.sdkman
 
 # A macOS system disk
 @when /System/Library/CoreServices
@@ -197,6 +219,91 @@ System Volume Information
 /var/cache
 """
 
+/// The rules spoon 0.0.11 to 0.0.45 wrote. A rules file still holding exactly this text is
+/// replaced with `DEFAULT_RULES`, which adds the developer folders.
+pub const V3_DEFAULT_RULES: str = """
+# spoon skip rules. Skipped folders are still listed in the catalog with
+# their size and file count, and spoon prints the biggest before copying.
+#
+# A bare name matches a file or folder with that name anywhere on the drive.
+# A pattern starting with / is matched from the drive root; * is one folder name.
+# "@when /a /b" makes the rules below it apply only when the drive has every
+# listed path (so they only skip system folders on a system disk). "@always"
+# ends that.
+
+# Any drive
+.Spotlight-V100
+.fseventsd
+.Trashes
+.DocumentRevisions-V100
+.TemporaryItems
+.MobileBackups
+$$Recycle.Bin
+System Volume Information
+DerivedData
+
+# A macOS system disk
+@when /System/Library/CoreServices
+/System
+/Library/Caches
+/private/var/vm
+/Users/*/Library/Caches
+/Users/*/Library/Application Support/iPhone Simulator
+# Apps and the content Apple installs with them
+/Applications
+/Developer
+/Platforms
+/Library/Printers
+/Library/Documentation
+/Library/Dictionaries
+/Library/Desktop Pictures
+/Library/Audio/Apple Loops
+/Library/Application Support/GarageBand
+/Library/Application Support/iLife
+/Library/Application Support/iDVD
+/Library/Application Support/iPhoto
+/Library/Application Support/iLifeSlideshow
+/Library/Application Support/iLifeMediaBrowser
+/Library/Image Capture
+/Library/Internet Plug-Ins
+/Library/PreferencePanes
+/Library/Widgets
+/Library/Frameworks
+/Library/Receipts
+/Library/Updates
+# Unix system files; /usr/local holds what you installed, such as databases
+/usr/bin
+/usr/sbin
+/usr/lib
+/usr/libexec
+/usr/share
+/usr/X11
+/usr/X11R6
+/usr/include
+/usr/standalone
+/bin
+/sbin
+/mach_kernel
+/private/var/db
+/private/var/folders
+
+# A Windows system disk
+@when /Windows/System32
+/Windows
+/pagefile.sys
+/hiberfil.sys
+/swapfile.sys
+
+# A Linux system disk
+@when /etc /bin
+/proc
+/sys
+/dev
+/tmp
+/var/cache
+@always
+"""
+
 /// A parsed skip rule.
 @derive(Eq, Show)
 pub struct Rule {
@@ -206,6 +313,9 @@ pub struct Rule {
     pub parts: Vec<str>,
     /// Paths, relative to the drive root, that must all exist for the rule to apply.
     pub when: Vec<str>,
+    /// For `name @has FILE`: a file or folder that must exist inside the folder the name matches.
+    /// Empty for a rule without one.
+    pub has: str,
 }
 
 pub fn parse_rules(text: str) -> Vec<Rule> {
@@ -228,13 +338,16 @@ pub fn parse_rules(text: str) -> Vec<Rule> {
             }
             continue
         }
+        let halves = t.split(" @has ")
+        let body = halves[0].trim()
+        let has: str = if halves.len() > 1 { halves[1].trim() } else { "" }
         let parts: Vec<str> = []
-        if t.contains("/") {
-            for p in t.split("/") {
+        if body.contains("/") {
+            for p in body.split("/") {
                 if !p.is_empty() { parts.push(p.clone()) }
             }
         }
-        rules.push(Rule { text: t.clone(), parts, when: when.clone() })
+        rules.push(Rule { text: body.clone(), parts, when: when.clone(), has: has.clone() })
     }
     rules
 }
@@ -253,13 +366,19 @@ pub fn rules_for(rules: [Rule], root: str) -> Vec<Rule> needs { Source } {
     out
 }
 
-/// The rule that skips `rel` (a path relative to the drive root, `/`-separated), if any.
-pub fn skip_rule(rules: [Rule], rel: str) -> Option<str> {
+/// Whether `folder` holds the file a rule's `@has` names; a rule without one always applies.
+priv fn has_file(has: str, folder: str) -> bool needs { Source } {
+    has.is_empty() || (Source.exists(std.path.join(folder, has)) ?? false)
+}
+
+/// The rule that skips `rel` (a path relative to `root`, `/`-separated), if any.
+pub fn skip_rule(rules: [Rule], root: str, rel: str) -> Option<str> needs { Source } {
     let parts = rel.split("/")
     let name = parts[parts.len() - 1].clone()
+    let folder = std.path.join(root, rel)
     for r in rules {
         if r.parts.is_empty() {
-            if name == r.text { return .Some(r.text.clone()) }
+            if name == r.text && has_file(r.has.clone(), folder.clone()) { return .Some(r.text.clone()) }
         } else if r.parts.len() == parts.len() {
             let all = true
             for i in 0..parts.len() {
@@ -269,7 +388,7 @@ pub fn skip_rule(rules: [Rule], rel: str) -> Option<str> {
                 all = false
                 break
             }
-            if all { return .Some(r.text.clone()) }
+            if all && has_file(r.has.clone(), folder.clone()) { return .Some(r.text.clone()) }
         }
     }
     .None
@@ -287,11 +406,28 @@ pub fn startup_disk_rule(rules: [Rule], text: str) -> bool {
 pub fn load_rules(h: Home) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = h.rules()
     let old = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { V1_DEFAULT_RULES.clone() }
-    if old == V1_DEFAULT_RULES || old == V2_DEFAULT_RULES {
+    if old == V1_DEFAULT_RULES || old == V2_DEFAULT_RULES || old == V3_DEFAULT_RULES {
         std.sys.Fs.make_dir_all(h.root)?
         std.sys.write_text(path, DEFAULT_RULES)?
     }
     std.sys.Fs.read_text(path)?
+}
+
+/// The rule lines `DEFAULT_RULES` added since the last release that `text`, a rules file the
+/// person has changed, does not have. Those rules are not applied to it, so Spoon says so. A
+/// line the last release had and the person removed is not reported.
+pub fn missing_defaults(text: str) -> Vec<str> {
+    let have: Set<str> = Set.new()
+    for l in text.lines() { have.insert(l.trim()) }
+    let released: Set<str> = Set.new()
+    for l in V3_DEFAULT_RULES.lines() { released.insert(l.trim()) }
+    let out: Vec<str> = []
+    for l in DEFAULT_RULES.lines() {
+        let t = l.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with("@") { continue }
+        if !have.contains(t) && !released.contains(t) { out.push(t.clone()) }
+    }
+    out
 }
 
 /// A drive label becomes a folder name on every disc, so keep it to safe characters.
@@ -308,33 +444,73 @@ pub fn valid_label(label: str) -> bool {
 }
 
 test "default rules skip system folders at the root and caches anywhere they belong" {
+    provide { std.sys.MemFs, std.sys.Process.Test, FileMeta.None, Source.Local } {
     let all = parse_rules(DEFAULT_RULES)
     // As on a system disk that has every OS's marker folders.
     let rules: Vec<Rule> = []
     for r in all {
-        rules.push(Rule { text: r.text.clone(), parts: r.parts.clone(), when: [] })
+        rules.push(Rule { text: r.text.clone(), parts: r.parts.clone(), when: [], has: r.has.clone() })
     }
-    assert skip_rule(rules, "System") == .Some("/System")
-    assert skip_rule(rules, "Users/ann/Library/Caches") == .Some("/Users/*/Library/Caches")
-    assert skip_rule(rules, "Volumes/Old/.Spotlight-V100") == .Some(".Spotlight-V100")
-    assert skip_rule(rules, "$$Recycle.Bin") == .Some("$$Recycle.Bin")
-    assert skip_rule(rules, "pagefile.sys") == .Some("/pagefile.sys")
-    assert skip_rule(rules, "Applications") == .Some("/Applications")
-    assert skip_rule(rules, "usr/bin") == .Some("/usr/bin")
-    assert skip_rule(rules, "Projects/App/build/DerivedData") == .Some("DerivedData")
+    let root = "/drive"
+    assert skip_rule(rules, root, "System") == .Some("/System")
+    assert skip_rule(rules, root, "Users/ann/Library/Caches") == .Some("/Users/*/Library/Caches")
+    assert skip_rule(rules, root, "Volumes/Old/.Spotlight-V100") == .Some(".Spotlight-V100")
+    assert skip_rule(rules, root, "$$Recycle.Bin") == .Some("$$Recycle.Bin")
+    assert skip_rule(rules, root, "pagefile.sys") == .Some("/pagefile.sys")
+    assert skip_rule(rules, root, "Applications") == .Some("/Applications")
+    assert skip_rule(rules, root, "usr/bin") == .Some("/usr/bin")
+    assert skip_rule(rules, root, "Projects/App/build/DerivedData") == .Some("DerivedData")
     // A Mac keeps what people add outside their home folder: databases and tools in
     // /usr/local, bought fonts, web roots.
-    assert skip_rule(rules, "usr/local") is .None
-    assert skip_rule(rules, "usr") is .None
-    assert skip_rule(rules, "Library") is .None
-    assert skip_rule(rules, "Library/Fonts") is .None
-    assert skip_rule(rules, "Library/WebServer") is .None
-    assert skip_rule(rules, "Library/Application Support/MySQL") is .None
+    assert skip_rule(rules, root, "usr/local") is .None
+    assert skip_rule(rules, root, "usr") is .None
+    assert skip_rule(rules, root, "Library") is .None
+    assert skip_rule(rules, root, "Library/Fonts") is .None
+    assert skip_rule(rules, root, "Library/WebServer") is .None
+    assert skip_rule(rules, root, "Library/Application Support/MySQL") is .None
     // Anchored rules only match at their own depth.
-    assert skip_rule(rules, "Projects/System") is .None
-    assert skip_rule(rules, "Users/ann/Library/Preferences") is .None
-    assert skip_rule(rules, "Users/ann/Applications") is .None
-    assert skip_rule(rules, "Program Files") is .None
+    assert skip_rule(rules, root, "Projects/System") is .None
+    assert skip_rule(rules, root, "Users/ann/Library/Preferences") is .None
+    assert skip_rule(rules, root, "Users/ann/Applications") is .None
+    assert skip_rule(rules, root, "Program Files") is .None
+    // Tool folders and caches are anchored at the drive root too, as a path with a / is.
+    assert skip_rule(rules, root, "Users/ann/.npm") == .Some("/Users/*/.npm")
+    assert skip_rule(rules, root, "Users/ann/Library/Application Support/Google") == .Some("/Users/*/Library/Application Support/Google")
+    assert skip_rule(rules, root, "Users/ann/Library/Application Support/Adobe") is .None
+    assert skip_rule(rules, root, "Library/Application Support/Adobe") == .Some("/Library/Application Support/Adobe")
+    assert skip_rule(rules, root, "opt/homebrew") == .Some("/opt/homebrew")
+    assert skip_rule(rules, root, "usr/local/Cellar") == .Some("/usr/local/Cellar")
+    assert skip_rule(rules, root, "usr/local/bin") is .None
+    // RECYCLER counts only at the root of a drive.
+    assert skip_rule(rules, root, "RECYCLER") == .Some("/RECYCLER")
+    assert skip_rule(rules, root, "Backups/RECYCLER") is .None
+    }
+}
+
+test "a changed rules file is told which new default rules it lacks" {
+    // A rule the last release had is not reported: the person removed it on purpose.
+    let missing = missing_defaults("# mine\n/dev\nnode_modules\n")
+    assert missing.contains("vendor @has autoload.php")
+    assert missing.contains("/RECYCLER")
+    assert !missing.contains("node_modules")
+    assert !missing.contains("DerivedData")
+    assert missing_defaults(DEFAULT_RULES).is_empty()
+}
+
+test "node_modules is skipped anywhere; vendor only where it holds autoload.php" {
+    provide { std.sys.MemFs, std.sys.Process.Test, FileMeta.None, Source.Local } {
+        let rules = parse_rules(DEFAULT_RULES)
+        std.sys.Fs.make_dir_all("/d/app/node_modules/x")?
+        std.sys.Fs.make_dir_all("/d/app/vendor/composer")?
+        std.sys.Fs.write("/d/app/vendor/autoload.php", b"<?php")?
+        std.sys.Fs.make_dir_all("/d/lib/vendor")?
+        assert skip_rule(rules, "/d", "node_modules") == .Some("node_modules")
+        assert skip_rule(rules, "/d", "app/node_modules") == .Some("node_modules")
+        assert skip_rule(rules, "/d", "app/vendor") == .Some("vendor")
+        // A vendor folder without autoload.php is someone's own folder.
+        assert skip_rule(rules, "/d", "lib/vendor") is .None
+        assert skip_rule(rules, "/d", "app/vendor/composer") is .None
+    }
 }
 
 test "system-folder rules apply only to a drive that looks like that system" {
@@ -346,33 +522,33 @@ test "system-folder rules apply only to a drive that looks like that system" {
         std.sys.Fs.make_dir_all("/data/Windows")?
         std.sys.Fs.make_dir_all("/data/etc")?
         let data = rules_for(rules, "/data")
-        assert skip_rule(data, "dev") is .None
-        assert skip_rule(data, "System") is .None
-        assert skip_rule(data, "Windows") is .None
-        assert skip_rule(data, "Applications") is .None
-        assert skip_rule(data, "usr/bin") is .None
-        assert skip_rule(data, ".Trashes") == .Some(".Trashes")
+        assert skip_rule(data, "/data", "dev") is .None
+        assert skip_rule(data, "/data", "System") is .None
+        assert skip_rule(data, "/data", "Windows") is .None
+        assert skip_rule(data, "/data", "Applications") is .None
+        assert skip_rule(data, "/data", "usr/bin") is .None
+        assert skip_rule(data, "/data", ".Trashes") == .Some(".Trashes")
         std.sys.Fs.make_dir_all("/xp/Windows/System32")?
         let xp = rules_for(rules, "/xp")
-        assert skip_rule(xp, "WINDOWS") == .Some("/Windows")
-        assert skip_rule(xp, "PAGEFILE.SYS") == .Some("/pagefile.sys")
-        assert skip_rule(xp, "Windows.old") is .None
-        assert skip_rule(xp, "Backups/WINDOWS") is .None
-        assert skip_rule(data, "WINDOWS") is .None
+        assert skip_rule(xp, "/xp", "WINDOWS") == .Some("/Windows")
+        assert skip_rule(xp, "/xp", "PAGEFILE.SYS") == .Some("/pagefile.sys")
+        assert skip_rule(xp, "/xp", "Windows.old") is .None
+        assert skip_rule(xp, "/xp", "Backups/WINDOWS") is .None
+        assert skip_rule(data, "/data", "WINDOWS") is .None
         // A Linux system disk has /etc and /bin.
         std.sys.Fs.make_dir_all("/linux/etc")?
         std.sys.Fs.make_dir_all("/linux/bin")?
         let linux = rules_for(rules, "/linux")
-        assert skip_rule(linux, "dev") == .Some("/dev")
-        assert skip_rule(linux, "System") is .None
+        assert skip_rule(linux, "/linux", "dev") == .Some("/dev")
+        assert skip_rule(linux, "/linux", "System") is .None
         // A macOS system disk.
         std.sys.Fs.make_dir_all("/mac/System/Library/CoreServices")?
         let mac = rules_for(rules, "/mac")
-        assert skip_rule(mac, "System") == .Some("/System")
+        assert skip_rule(mac, "/mac", "System") == .Some("/System")
         // Files under startup-disk rules are not recorded one by one; other rules' files are.
         assert startup_disk_rule(rules, "/System") && startup_disk_rule(rules, "/Windows")
         assert !startup_disk_rule(rules, ".Trashes") && !startup_disk_rule(rules, "DerivedData")
-        assert skip_rule(mac, "dev") is .None
+        assert skip_rule(mac, "/mac", "dev") is .None
     }
 }
 
@@ -383,6 +559,8 @@ test "an earlier version's untouched rules file is replaced; an edited one is ke
         std.sys.write_text("/h/skip-rules.txt", V1_DEFAULT_RULES)?
         assert load_rules(h)? == DEFAULT_RULES
         std.sys.write_text("/h/skip-rules.txt", V2_DEFAULT_RULES)?
+        assert load_rules(h)? == DEFAULT_RULES
+        std.sys.write_text("/h/skip-rules.txt", V3_DEFAULT_RULES)?
         assert load_rules(h)? == DEFAULT_RULES
         std.sys.write_text("/h/skip-rules.txt", "# mine\n/dev\n")?
         assert load_rules(h)? == "# mine\n/dev\n"
