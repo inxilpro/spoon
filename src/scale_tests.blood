@@ -105,6 +105,7 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             // Browsing and searching.
             let root = list_folder(big_id, "", true)?
             assert root.folders.len() == 1 && root.folders[0].files == s.n("files_big_drive")
+            assert root.unread.len().to_i64() == std.num.min(s.n("problems_big_drive"), LIST_MAX)
             s.done("list_folder, a drive's root")
             let folder = s.text_of("folder")
             assert list_folder(big_id, folder, true)?.files.len().to_i64() == s.n("files_in_folder")
@@ -114,7 +115,7 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             let found = search("item-${s.n("sample_file")}", 300)?
             assert found.len() == 1 && found[0].path == s.text_of("sample_path") && found[0].discs == "DISC-0001" && found[0].state == "verified"
             for text in ["jpg", "someone", "jpg OR plist", "size:>1mb", "skipped:yes cache", "skipped:only skipped-17", "disc:DISC-0002 OR type:video", "drive:$big jpg"] {
-                assert search(text, 300)?.len() == 300
+                assert search(text, SEARCH_MAX)?.len() >= 300
                 s.done("search $text")
             }
             // The filtered tree counts every match, up to `TREE_MAX` of them.

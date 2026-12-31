@@ -382,15 +382,55 @@ pub fn practice_banner<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, title: str, t
 
 // ---- Tables -------------------------------------------------------------------------------
 
-/// A table column: its title, its width, and whether its cells align right (numbers).
+/// A table column: its title, its width, whether its cells align right (numbers), and
+/// whether its title sorts the table by it.
 pub struct Col {
     pub title: str
     pub w: ui.Sizing = .Fill
     pub end: bool = false
+    pub sorts: bool = false
+}
+
+/// How a table is sorted: by column `col` (below 0: the table's own order), and which way.
+@derive(Copy, Eq, Show)
+pub struct Sort {
+    pub col: i64 = -1
+    pub desc: bool = false
+}
+
+/// The sort after a click on column `col`'s title: the other way round when the table is
+/// sorted by it already, else by it, biggest or newest first when `desc_first`.
+pub fn Sort.click(s: Sort, col: u64, desc_first: bool) -> Sort {
+    if s.col == col.to_i64() { return Sort { col: s.col, desc: !s.desc } }
+    Sort { col: col.to_i64(), desc: desc_first }
+}
+
+/// A one-line row of a long table, its line included, and a row with a smaller line under
+/// its first (`cell_two`).
+pub const ROW_H: f32 = 36.0
+pub const ROW_TWO_H: f32 = 54.0
+
+/// What a long table shows: `n` rows of `h` points, at most `max_h` points of them before it
+/// scrolls, scrolled `top` points down from its first row (see `long_table`), and what it
+/// says when it has no rows.
+pub struct Rows {
+    pub n: u64
+    pub h: f32 = ROW_H
+    pub max_h: f32 = 520.0
+    pub top: f64 = 0.0
+    pub empty: str = ""
+}
+
+/// Where a long table can be scrolled to: its rows' height past what it shows.
+pub fn Rows.most(r: Rows) -> f64 {
+    let all = r.n.to_f64() * r.h.to_f64()
+    let shown = std.num.min(all, r.max_h.to_f64())
+    all - shown
 }
 
 /// A grouped table: a card with the column titles at the top (none when `cols` is empty)
-/// and `body`'s rows under them.
+/// and `body`'s rows under them, all of them drawn. For a few rows, and rows that open a
+/// form under them; `long_table` draws any number.
 pub fn table<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, cols: [Col], body: |mut ui.View<Msg>| -> ()) {
     v.col(key, ui.Box { gap: 0.0, style: k.card, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
         if !cols.is_empty() {
@@ -404,6 +444,106 @@ pub fn table<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, cols: [Col], body: |mut
     }
 }
 
+/// `table` with titles that sort it: a click on a sorting column's title sends `sort(i)`.
+pub fn sorted_table<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, cols: [Col], s: Sort, sort: |u64| -> Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 0.0, style: k.card, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        head(mut v, k, cols, s, sort)
+        body(mut v)
+    }
+}
+
+/// The column titles; a sorting column's title is a button, with an arrow while it sorts.
+priv fn head<Msg>(mut v: ui.View<Msg>, k: Kit, cols: [Col], s: Sort, sort: |u64| -> Msg) {
+    v.row("head", ui.Box { gap: 16.0, align: .Center, style: k.row }) { mut v =>
+        for i in 0..cols.len() {
+            let c = cols[i]
+            let on = c.sorts && s.col == i.to_i64()
+            v.row_ix(i, ui.Box { w: c.w, gap: 4.0, align: .Center, justify: if c.end { .End } else { .Start } }) { mut v =>
+                if c.sorts {
+                    v.on_click(sort(i))
+                    v.describe(0u8, if on { "${c.title}, sorted ${if s.desc { "descending" } else { "ascending" }}" } else { "Sort by ${c.title}" })
+                }
+                v.text("t", c.title, if on { k.column_on } else if c.sorts { k.column_sorts } else { k.column })
+                if on { v.system_symbol("dir", if s.desc { "chevron.down" } else { "chevron.up" }, 12.0, 9.0, 2u8, .Color { color: rgb(SECONDARY) }) }
+            }
+        }
+    }
+}
+
+/// A table of any number of rows of one height: it draws only the rows in view, so ten or a
+/// million cost the same. Up to `rows.max_h` it is as tall as its rows; past that it scrolls
+/// on its own, with the wheel or trackpad over it and with the bar at its right. The wheel
+/// scrolls the table, and the page past either end of it; scrolling down, the page first
+/// brings the table's bottom into view. Its titles sort it like `sorted_table`'s.
+/// `scroll(top)` reports where it scrolled to, for the caller to pass back as `rows.top`;
+/// `row(v, r)` draws row `r` (with `line`).
+pub fn long_table<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, cols: [Col], rows: Rows, s: Sort, sort: |u64| -> Msg, scroll: |f64| -> Msg, row: |mut ui.View<Msg>, u64| -> ()) {
+    v.col(key, ui.Box { gap: 0.0, style: k.card, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        head(mut v, k, cols, s, sort)
+        v.rect("head-line", ui.Box { h: .Fixed { pt: 1.0 }, style: k.line })
+        if rows.n == 0 {
+            v.row("empty", ui.Box { h: .Fixed { pt: ROW_H - 1.0 }, align: .Center, style: k.list }) { mut v => v.text("t", rows.empty, k.muted) }
+            return
+        }
+        let h = rows.h.to_f64()
+        let most = rows.most()
+        let shown = rows.n.to_f64() * h - most
+        let top = std.num.max(0.0, std.num.min(rows.top, most))
+        let first = std.num.min((top / h).to_u64(), rows.n - 1)
+        let end = std.num.min(rows.n, ((top + shown) / h).to_u64() + 1)
+        let at = ui.ListAt { first, end, anchor: first, top: (first.to_f64() * h - top).to_f32(), sticky: .None, count: rows.n }
+        v.stack("body", ui.Box { h: .Fixed { pt: shown.to_f32() } }) { mut v =>
+            v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+                for r in first..end {
+                    v.col_ix(r, ui.Box { h: .Fixed { pt: rows.h }, gap: 0.0 }) { mut v =>
+                        v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: if r == 0 { k.gap } else { k.line } })
+                        row(mut v, r)
+                    }
+                }
+            }
+            if most > 0.0 {
+                // The bar: a thumb as long as the share in view, which the pointer drags.
+                let view = shown.to_f32()
+                let thumb = std.num.max(28.0, view * view / (rows.n.to_f64() * h).to_f32())
+                let y = ((top / most).to_f32() * (view - thumb))
+                v.row("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    v.col("track", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, pad: ui.Insets { left: 3.0, top: y, right: 3.0, bottom: 0.0 } }) { mut v =>
+                        v.on_drag { ev =>
+                            if ev.kind is .End | .Cancel { return .None }
+                            let span = ev.rect.h - thumb
+                            let f = if span > 0.0 { std.num.max(0.0, std.num.min(1.0, (ev.y - ev.rect.y - thumb * 0.5) / span)) } else { 0.0 }
+                            .Some(scroll(f.to_f64() * most))
+                        }
+                        v.describe(0u8, "Scroll bar")
+                        v.rect("thumb", ui.Box { h: .Fixed { pt: thumb }, style: k.thumb })
+                    }
+                }
+            }
+        }
+        if most > 0.0 {
+            let win_h = v.height()
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => {
+                        // Scrolling down, the page first brings a table cut off at the
+                        // window's bottom into view.
+                        if dy > 0.0 && ev.rect.y + ev.rect.h > win_h + 0.5 { return .Pass }
+                        let next = std.num.max(0.0, std.num.min(top + dy.to_f64(), most))
+                        if next == top { .Pass } else { .Send(scroll(next)) }
+                    },
+                    _ => .Pass,
+                }
+            }
+        }
+    }
+}
+
+/// A row of a long table: `body`'s cells across its height, lit under the pointer when
+/// `hover`, for a row the caller makes clickable with `on_click` right after it.
+pub fn line<Msg>(mut v: ui.View<Msg>, k: Kit, hover: bool, body: |mut ui.View<Msg>| -> ()) {
+    v.row("r", ui.Box { h: .Fill, gap: 16.0, align: .Center, style: if hover { k.hover_cells } else { k.cells } }) { mut v => body(mut v) }
+}
+
 /// One row of a table, under a line unless it is the first and the table has no titles.
 /// `hover` lights it under the pointer, for a row the caller makes clickable with `on_click`
 /// right after it.
@@ -412,29 +552,38 @@ pub fn row<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, line: bool, hover: bool, 
     v.row(key, ui.Box { gap: 16.0, align: .Center, h: .Hug, min_h: 44.0, style: if hover { k.hover_row } else { k.row } }) { mut v => body(mut v) }
 }
 
-/// A compact row for long lists of one-line items, such as a folder's files.
-pub fn list_row<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, line: bool, hover: bool, body: |mut ui.View<Msg>| -> ()) {
-    if line { v.rect("$key-line", ui.Box { h: .Fixed { pt: 1.0 }, style: k.line }) }
-    v.row(key, ui.Box { gap: 16.0, align: .Center, h: .Hug, min_h: 34.0, style: if hover { k.hover_list } else { k.list } }) { mut v => body(mut v) }
-}
-
 /// A cell of `col`'s width and alignment.
 pub fn cell<Msg>(mut v: ui.View<Msg>, key: str, col: Col, body: |mut ui.View<Msg>| -> ()) {
     v.col(key, ui.Box { w: col.w, gap: 2.0, align: if col.end { .End } else { .Start } }) { mut v => body(mut v) }
 }
 
-/// A cell with one line of text.
+/// A cell with one line of text. In a long table's fixed-height row a longer line is cut at
+/// the cell's edge instead of wrapping.
 pub fn cell_text<Msg>(mut v: ui.View<Msg>, key: str, col: Col, text: str, style: ui.StyleId) {
-    v.col(key, ui.Box { w: col.w, align: if col.end { .End } else { .Start } }) { mut v => v.text("t", text, style) }
+    v.col(key, ui.Box { w: col.w, align: if col.end { .End } else { .Start } }) { mut v => one_line(mut v, "t", col.end, text, style) }
 }
 
 /// A cell with a line and a smaller line under it (skipped when empty).
 pub fn cell_two<Msg>(mut v: ui.View<Msg>, k: Kit, key: str, col: Col, text: str, under: str, style: ui.StyleId) {
     v.col(key, ui.Box { w: col.w, gap: 2.0, align: if col.end { .End } else { .Start } }) { mut v =>
-        v.text("t", text, style)
-        if !under.is_empty() { v.text("u", under, k.small) }
+        one_line(mut v, "t", col.end, text, style)
+        if !under.is_empty() { one_line(mut v, "u", col.end, under, k.small) }
     }
 }
+
+/// Text on one line, cut at its container's edge, or for end-aligned text (numbers, which
+/// are short) as wide as it is.
+pub fn one_line<Msg>(mut v: ui.View<Msg>, key: str, end: bool, text: str, style: ui.StyleId) {
+    if end {
+        v.text(key, text, style)
+        return
+    }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { style: clip }) { mut v => v.text_box("t", text, .Fixed { pt: LINE_W }, .Hug, style) }
+}
+
+/// Wider than any window, so `one_line`'s text never wraps.
+priv const LINE_W: f32 = 4000.0
 
 // ---- Settings -----------------------------------------------------------------------------
 

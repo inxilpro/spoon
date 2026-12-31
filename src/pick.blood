@@ -85,9 +85,8 @@ pub struct PickView {
     /// The folders from the root to `folder`, the root first.
     pub crumbs: Vec<PickCrumb> = [],
     pub rows: Vec<PickRow> = [],
-    /// The folder's items past the rows shown, and their bytes.
-    pub more: u64 = 0,
-    pub more_bytes: u64 = 0,
+    /// The biggest row's size, at least 1, for the bars beside them.
+    pub biggest: u64 = 1,
     /// The folder's own size and what the picks keep of it, whether it is skipped (itself or
     /// with a folder above it), the nearest pick at or above it, and how it stands.
     pub folder_bytes: u64 = 0,
@@ -107,9 +106,6 @@ pub struct PickView {
     /// Every pick and keep, biggest first, for review.
     pub chosen: Vec<PickRow> = [],
 }
-
-/// Most rows a folder shows; the rest are summed in one line.
-pub const PICK_ROWS: u64 = 300
 
 /// Builds the tree from a scan's files. `known` holds the files earlier passes copied.
 pub fn pick_tree(label: str, files: [Entry], known: Map<str, Known>) -> PickTree {
@@ -423,14 +419,8 @@ priv fn PickTree.view_in(t: PickTree, folder: u64, order: Vec<u64>) -> PickView 
         i -= 1
         out.crumbs.push(PickCrumb { node: up[i], name: t.nodes[up[i]].name.clone() })
     }
-    for c in order {
-        if out.rows.len() < PICK_ROWS {
-            out.rows.push(t.row(c))
-        } else {
-            out.more += 1
-            out.more_bytes += t.nodes[c].bytes
-        }
-    }
+    for c in order { out.rows.push(t.row(c)) }
+    for r in out.rows { out.biggest = std.num.max(out.biggest, r.bytes) }
     let marked: Vec<u64> = []
     for n in 0..t.nodes.len() { if t.nodes[n].picked || t.nodes[n].kept { marked.push(n) } }
     marked.sort_by { a, b => t.nodes[b].bytes.cmp(t.nodes[a].bytes) }

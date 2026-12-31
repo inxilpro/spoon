@@ -1,0 +1,256 @@
+namespace spoon
+
+// The window's long tables (see `spoon.kit.long_table`): which one is which, where each is
+// scrolled and how it is sorted, and the orders their columns sort by. The window sorts a
+// table's rows in place when its sort changes or new rows arrive, so drawing reads them in
+// order and never sorts. Every order here is a plain sort of rows already in memory: the
+// catalog is read as before, a page at a time (see lookup.blood), and never asked to sort.
+
+pub const T_DRIVES: u64 = 0
+pub const T_FOLDER: u64 = 1
+pub const T_PROBLEMS: u64 = 2
+pub const T_HITS: u64 = 3
+pub const T_TREE_DRIVES: u64 = 4
+pub const T_TREE: u64 = 5
+pub const T_UNSTAGED: u64 = 6
+pub const T_UNSTAGED_KEPT: u64 = 7
+pub const T_PICK: u64 = 8
+pub const T_CHOSEN: u64 = 9
+pub const T_DISCS: u64 = 10
+pub const T_UNSTAGED_WIDE: u64 = 11
+pub const TABLES: u64 = 12
+
+/// One table's sort, and where it is scrolled: `at` names what it showed then (a folder, a
+/// search), and a table showing something else starts at its top.
+@derive(Eq, Show)
+pub struct TableView {
+    pub sort: spoon.kit.Sort = spoon.kit.Sort {}
+    pub top: f64 = 0.0
+    pub at: str = ""
+}
+
+/// How table `t` is sorted until the person clicks a title: folders and drives by name, the
+/// rest in the order Spoon reads them (search hits by drive and path, the pick step biggest
+/// first, discs newest first).
+pub fn first_sort(t: u64) -> spoon.kit.Sort {
+    if t == T_DRIVES || t == T_FOLDER || t == T_TREE || t == T_TREE_DRIVES { return spoon.kit.Sort { col: 0 } }
+    spoon.kit.Sort {}
+}
+
+/// Whether column `col` of table `t` sorts biggest or newest first on its first click.
+pub fn desc_first(t: u64, col: u64) -> bool {
+    if t == T_DRIVES { return col == 1 || col == 2 || col == 4 || col == 5 }
+    if t == T_TREE_DRIVES { return col == 1 || col == 2 }
+    if t == T_FOLDER || t == T_TREE || t == T_HITS { return col == 1 }
+    if t == T_UNSTAGED || t == T_UNSTAGED_WIDE || t == T_CHOSEN { return col == 1 }
+    if t == T_PICK { return col == 2 || col == 4 }
+    if t == T_DISCS { return col == 1 || col == 2 }
+    false
+}
+
+/// `a` against `b`, the other way round when `desc`.
+priv fn way(o: Ordering, desc: bool) -> Ordering {
+    if !desc { return o }
+    match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}
+
+/// The first of `o` and `then` that is not equal.
+priv fn or_else(o: Ordering, then: Ordering) -> Ordering { if o == Ordering.Equal { then } else { o } }
+
+/// A folder's listing in the order of the folder table's columns (name, size, status),
+/// folders first, then files, then what was left out, each sorted on its own. `own` is the
+/// order the catalog lists them in: by name.
+pub fn sort_listing(mut l: Listing, s: spoon.kit.Sort) {
+    let c = s.col
+    let d = s.desc
+    l.folders.sort_by { a, b =>
+        let o = if c == 1 { a.bytes.cmp(b.bytes) } else if c == 2 { a.files.cmp(b.files) } else { Ordering.Equal }
+        way(or_else(o, a.name.cmp(b.name)), d)
+    }
+    l.files.sort_by { a, b =>
+        let o = if c == 1 { a.size.cmp(b.size) } else if c == 2 { or_else(a.state.cmp(b.state), a.discs.cmp(b.discs)) } else { Ordering.Equal }
+        way(or_else(o, a.name.cmp(b.name)), d)
+    }
+    l.skipped.sort_by { a, b =>
+        let o = if c == 1 { a.bytes.cmp(b.bytes) } else if c == 2 { or_else(a.kind.cmp(b.kind), a.reason.cmp(b.reason)) } else { Ordering.Equal }
+        way(or_else(o, a.path.cmp(b.path)), d)
+    }
+}
+
+/// A drive's copy problems by path (column 0, the order they are read in) or reason.
+pub fn sort_problems(mut rows: Vec<SkippedRow>, s: spoon.kit.Sort) {
+    if s.col < 0 { rows.sort_by { a, b => a.path.cmp(b.path) }; return }
+    let d = s.desc
+    let by_reason = s.col == 1
+    rows.sort_by { a, b =>
+        let o = if by_reason { a.reason.cmp(b.reason) } else { Ordering.Equal }
+        way(or_else(o, a.path.cmp(b.path)), d)
+    }
+}
+
+/// Search hits by name, size or where their bytes are; below 0, by drive and path, as the
+/// search reads them.
+pub fn sort_hits(mut hits: Vec<Hit>, s: spoon.kit.Sort) {
+    let c = s.col
+    let d = s.desc
+    hits.sort_by { a, b =>
+        let at = or_else(a.drive.cmp(b.drive), a.path.cmp(b.path))
+        let o = if c == 0 {
+            name_cmp(a.path, b.path)
+        } else if c == 1 {
+            a.size.cmp(b.size)
+        } else if c == 2 {
+            or_else(a.state.cmp(b.state), a.discs.cmp(b.discs))
+        } else {
+            Ordering.Equal
+        }
+        way(or_else(o, at), d)
+    }
+}
+
+/// `a` against `b` by their file names (after the last `/`), byte by byte, without copying
+/// them: a sort of 50,000 hits compares about a million times.
+priv fn name_cmp(a: str, b: str) -> Ordering {
+    let i = after_slash(a)
+    let j = after_slash(b)
+    while i < a.len() && j < b.len() {
+        let o = a.byte(i).cmp(b.byte(j))
+        if o != Ordering.Equal { return o }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+priv fn after_slash(p: str) -> u64 {
+    let i = p.len()
+    while i > 0 && p.byte(i - 1) != 0x2F { i -= 1 }
+    i
+}
+
+/// Files deleted from staging by path, or by column 1: their size, or with `why` why they
+/// stay archived; below 0, by path.
+pub fn sort_unstaged(mut rows: Vec<Unstaged>, s: spoon.kit.Sort, why: bool) {
+    let c = s.col
+    let d = s.desc
+    rows.sort_by { a, b =>
+        let o = if c != 1 { Ordering.Equal } else if why { a.why.cmp(b.why) } else { a.size.cmp(b.size) }
+        way(or_else(o, a.path.cmp(b.path)), d)
+    }
+}
+
+/// The files on other drives that hold deleted bytes by name (drive and path) or size; below
+/// 0, as Skip Deleted lists them: each gone file, then the files that share its bytes.
+pub fn sort_wide(mut rows: Vec<Unstaged>, s: spoon.kit.Sort) {
+    let c = s.col
+    if c < 0 { return }
+    let d = s.desc
+    rows.sort_by { a, b =>
+        let o = if c == 1 { a.size.cmp(b.size) } else { Ordering.Equal }
+        way(or_else(o, or_else(a.drive.cmp(b.drive), a.path.cmp(b.path))), d)
+    }
+}
+
+/// The pick step's rows by name (column 1), what the picks skip of them (2) or size (4);
+/// below 0, as `PickTree.view` gives them: what is kept, biggest first.
+pub fn sort_picks(mut rows: Vec<PickRow>, s: spoon.kit.Sort) {
+    let c = s.col
+    if c < 0 { return }
+    let d = s.desc
+    rows.sort_by { a, b =>
+        let o = if c == 2 { (a.bytes - a.left).cmp(b.bytes - b.left) } else if c == 4 { a.bytes.cmp(b.bytes) } else { Ordering.Equal }
+        way(or_else(o, or_else(a.name.cmp(b.name), a.node.cmp(b.node))), d)
+    }
+}
+
+/// Every pick and keep by path (column 0) or size (1); below 0, biggest first.
+pub fn sort_chosen(mut rows: Vec<PickRow>, s: spoon.kit.Sort) {
+    let c = s.col
+    if c < 0 { return }
+    let d = s.desc
+    rows.sort_by { a, b =>
+        let o = if c == 1 { a.bytes.cmp(b.bytes) } else { Ordering.Equal }
+        way(or_else(o, a.path.cmp(b.path)), d)
+    }
+}
+
+/// The catalog's drives, as positions in `drives`, in the drive table's order: label, size,
+/// files, status, copy problems (`problems` of each drive), left out (`left`).
+pub fn drive_order(drives: [DriveRow], problems: [i64], left: [i64], s: spoon.kit.Sort) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..drives.len()]
+    let c = s.col
+    let d = s.desc
+    order.sort_by { x, y =>
+        let a = drives[x]
+        let b = drives[y]
+        let o = if c == 1 { a.bytes.cmp(b.bytes) } else if c == 2 { a.files.cmp(b.files) } else if c == 3 { a.state.cmp(b.state) } else if c == 4 { problems[x].cmp(problems[y]) } else if c == 5 { left[x].cmp(left[y]) } else { Ordering.Equal }
+        way(or_else(o, a.label.cmp(b.label)), d)
+    }
+    order
+}
+
+/// The drives with a search's matches, as positions in `drives` (with their matches in
+/// `found`), by label, matching files, their size or the drive's status.
+pub fn tree_drive_order(drives: [DriveRow], found: [MatchDrive], s: spoon.kit.Sort) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..drives.len()]
+    let c = s.col
+    let d = s.desc
+    order.sort_by { x, y =>
+        let o = if c == 1 { found[x].files.cmp(found[y].files) } else if c == 2 { found[x].bytes.cmp(found[y].bytes) } else if c == 3 { drives[x].state.cmp(drives[y].state) } else { Ordering.Equal }
+        way(or_else(o, drives[x].label.cmp(drives[y].label)), d)
+    }
+    order
+}
+
+/// The verified discs and the rest, as positions in `discs`, by label, size or date; below 0,
+/// newest first, as the catalog lists them.
+pub fn disc_order(discs: [DiscInfo], s: spoon.kit.Sort) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..discs.len()]
+    let c = s.col
+    if c < 0 { return order }
+    let d = s.desc
+    order.sort_by { x, y =>
+        let a = discs[x]
+        let b = discs[y]
+        let o = if c == 1 { a.used.cmp(b.used) } else if c == 2 { a.at.cmp(b.at) } else { Ordering.Equal }
+        way(or_else(o, a.label.cmp(b.label)), d)
+    }
+    order
+}
+
+test "a folder sorts folders, files and left-out items each by the column, ties by name" {
+    let l = Listing {
+        folders: [FolderRow { name: "b", files: 1, bytes: 10 }, FolderRow { name: "a", files: 5, bytes: 10 }, FolderRow { name: "c", files: 2, bytes: 30 }],
+        files: [FileRow { name: "x.jpg", size: 3, state: "queued", discs: "", stage: "" }, FileRow { name: "y.jpg", size: 9, state: "verified", discs: "DISC-0001", stage: "" }, FileRow { name: "w.jpg", size: 3, state: "queued", discs: "", stage: "" }],
+    }
+    sort_listing(mut l, spoon.kit.Sort { col: 1, desc: true })
+    assert [f.name.clone() for f in l.folders] == ["c", "b", "a"]
+    assert [f.name.clone() for f in l.files] == ["y.jpg", "x.jpg", "w.jpg"]
+    sort_listing(mut l, spoon.kit.Sort { col: 1 })
+    assert [f.name.clone() for f in l.folders] == ["a", "b", "c"]
+    assert [f.name.clone() for f in l.files] == ["w.jpg", "x.jpg", "y.jpg"]
+    sort_listing(mut l, spoon.kit.Sort { col: 2 })
+    assert [f.name.clone() for f in l.folders] == ["b", "c", "a"]
+    assert [f.name.clone() for f in l.files] == ["w.jpg", "x.jpg", "y.jpg"]
+    sort_listing(mut l, spoon.kit.Sort { col: 0, desc: true })
+    assert [f.name.clone() for f in l.folders] == ["c", "b", "a"]
+}
+
+priv fn test_hit(drive: str, path: str, size: i64) -> Hit { Hit { id: 0, drive: drive.clone(), path: path.clone(), size, mtime_ns: 0, state: "verified", discs: "", stage: "" } }
+
+test "search hits sort by file name, not their folder, and fall back to drive and path" {
+    let hits: Vec<Hit> = [test_hit("HDD-002", "a/zebra.jpg", 5), test_hit("HDD-001", "z/apple.jpg", 5), test_hit("HDD-001", "b/apple.jpg", 7)]
+    sort_hits(mut hits, spoon.kit.Sort { col: 0 })
+    assert [h.path.clone() for h in hits] == ["b/apple.jpg", "z/apple.jpg", "a/zebra.jpg"]
+    sort_hits(mut hits, spoon.kit.Sort { col: 1, desc: true })
+    assert [h.path.clone() for h in hits] == ["b/apple.jpg", "a/zebra.jpg", "z/apple.jpg"]
+    sort_hits(mut hits, spoon.kit.Sort {})
+    assert [h.path.clone() for h in hits] == ["b/apple.jpg", "z/apple.jpg", "a/zebra.jpg"]
+}
+
+test "a second click on a sorted column turns it round; another column starts its own way" {
+    let s = spoon.kit.Sort { col: 0 }
+    assert s.click(0, false) == spoon.kit.Sort { col: 0, desc: true }
+    assert s.click(1, desc_first(T_FOLDER, 1)) == spoon.kit.Sort { col: 1, desc: true }
+    assert s.click(2, desc_first(T_FOLDER, 2)) == spoon.kit.Sort { col: 2, desc: false }
+}

@@ -67,6 +67,9 @@ pub struct Kit {
     pub muted: ui.StyleId
     pub small: ui.StyleId
     pub column: ui.StyleId
+    /// A column title that sorts its table, and the one it is sorted by.
+    pub column_sorts: ui.StyleId
+    pub column_on: ui.StyleId
     pub mono: ui.StyleId
     pub stat: ui.StyleId
     pub good: ui.StyleId
@@ -79,7 +82,14 @@ pub struct Kit {
     pub hover_row: ui.StyleId
     pub list: ui.StyleId
     pub hover_list: ui.StyleId
+    /// A long table's fixed-height row (see `long_table`), which clips what does not fit, and
+    /// its scroll bar's thumb.
+    pub cells: ui.StyleId
+    pub hover_cells: ui.StyleId
+    pub thumb: ui.StyleId
     pub line: ui.StyleId
+    /// Where a line would be, left clear.
+    pub gap: ui.StyleId
     pub inset: ui.StyleId
     pub field: ui.StyleId
     /// Padded cards: plain, asking for something, warning, and the practice-mode banner.
@@ -102,6 +112,8 @@ pub fn Kit.new<Msg>(mut v: ui.View<Msg>) -> Kit {
         muted: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(rgb(SECONDARY)) }),
         small: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(SECONDARY)) }),
         column: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(rgb(TERTIARY)) }),
+        column_sorts: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(rgb(TERTIARY)), hover_color: .Some(rgb(TEXT)), inherit_hover: true }),
+        column_on: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }),
         mono: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(rgb(SECONDARY)) }),
         stat: v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(rgb(TEXT)) }),
         good: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(rgb(GREEN)) }),
@@ -113,7 +125,11 @@ pub fn Kit.new<Msg>(mut v: ui.View<Msg>) -> Kit {
         hover_row: v.style(ui.Style { pad: ui.Insets.xy(16.0, 9.0), radius: 7.0, hover_bg: .Some(rgb(0x2F2F32)), pressed_bg: .Some(rgb(0x353538)) }),
         list: v.style(ui.Style { pad: ui.Insets.xy(16.0, 5.0) }),
         hover_list: v.style(ui.Style { pad: ui.Insets.xy(16.0, 5.0), radius: 7.0, hover_bg: .Some(rgb(0x2F2F32)), pressed_bg: .Some(rgb(0x353538)) }),
+        cells: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), clip_children: true }),
+        hover_cells: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), clip_children: true, radius: 7.0, hover_bg: .Some(rgb(0x2F2F32)), pressed_bg: .Some(rgb(0x353538)) }),
+        thumb: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x5A5A5F)), hover_bg: .Some(rgb(0x7A7A80)) }),
         line: v.style(ui.Style { bg: .Some(rgb(SEPARATOR)) }),
+        gap: v.style(ui.Style {}),
         inset: v.style(ui.Style { radius: 8.0, bg: .Some(rgb(0x1A1A1C)), border_w: 1.0, border: .Some(rgb(0x2C2C2F)), pad: ui.Insets.xy(12.0, 10.0) }),
         field: v.style(ui.Style { radius: 7.0, bg: .Some(rgb(0x1A1A1C)), border_w: 1.0, border: .Some(rgb(0x45454A)), pad: ui.Insets.xy(10.0, 0.0) }),
         panel: v.style(hero),
