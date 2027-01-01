@@ -1212,10 +1212,18 @@ priv fn check_same_drive(label: str, source: str, tm_root: str, files: [Entry], 
     if known.is_empty() { return }
     let differ: Vec<str> = []
     let seen: u64 = 0
+    let shifted: u64 = 0
     for e in files {
         let .Some(k) = known.lookup(e.rel) else { continue }
         seen += 1
-        if k.size.to_u64() != e.size || k.mtime_ns != e.mtime_ns { differ.push(e.rel.clone()) }
+        if k.size.to_u64() == e.size && k.mtime_ns != e.mtime_ns && clock_shift(k.mtime_ns, e.mtime_ns) {
+            shifted += 1
+        } else if k.size.to_u64() != e.size || k.mtime_ns != e.mtime_ns {
+            differ.push(e.rel.clone())
+        }
+    }
+    if shifted > 0 && differ.is_empty() {
+        say_err("$label: ${count(shifted.to_i64(), "file")} of the same size read a date a whole number of quarter hours from the one recorded, as files on a FAT drive do after this Mac's time zone or daylight saving changes; they count as the same files, and the catalog keeps the dates it recorded")
     }
     // Files an earlier pass copied that scans now leave out are not missing: .DS_Store files
     // 0.0.2 copied, and files in folders a newer skip rule covers. They stay archived.
@@ -1243,6 +1251,18 @@ priv fn check_same_drive(label: str, source: str, tm_root: str, files: [Entry], 
     if differ.is_empty() && missing == 0 { return }
     let first = if differ.is_empty() { "" } else { " (first: ${differ[0]})" }
     fail Stop { reason: "$source does not match what $label recorded: ${differ.len()} files differ in size or date$first and $missing are gone. Is this the same drive? Use a new label for a different drive." }
+}
+
+/// Whether two dates of one file differ as they do on a FAT volume when the clock of the Mac
+/// reading it changes. FAT keeps a file's date as local time with no time zone, to 2 seconds,
+/// and macOS reads every date with the offset the Mac has now: after daylight saving starts or
+/// ends, or in another time zone, each date reads a whole number of quarter hours away.
+priv fn clock_shift(recorded_ns: i64, now_ns: i64) -> bool {
+    let two_s: i64 = 2_000_000_000
+    let quarter: i64 = 900_000_000_000
+    let d = if recorded_ns > now_ns { recorded_ns - now_ns } else { now_ns - recorded_ns }
+    // Time zones run from 12 hours behind to 14 ahead.
+    recorded_ns % two_s == 0 && now_ns % two_s == 0 && d % quarter == 0 && d <= 26 * 4 * quarter
 }
 
 /// Whether the file recorded as `rel` is still under `root` with the size and date recorded.
@@ -1341,6 +1361,8 @@ priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMete
         std.sys.IoError { kind, path } => fail Stop { reason: "the staged copy of ${e.rel} is gone and the drive copy cannot be read (${kind.message()}: $path)" },
     }
     if got.0.sha256 != k.sha256 {
+        // What was just written there is not the file the catalog recorded.
+        let _ = try std.sys.Fs.remove(k.stage_path)
         fail Stop { reason: "${e.rel} on the drive no longer matches the catalog, and its staged copy is gone. Copy it again under a new label." }
     }
     got.1
@@ -1736,6 +1758,36 @@ test "retrying another file cannot clear a lost staging copy" {
         assert ingest(h, "/src", d.label)?.failed == 2
         assert problem_count(d.id)? == 2
         assert find_drive(d.label)?.get()?.state == "ingesting"
+    }
+}
+
+test "a FAT drive whose dates all read an hour off after the clock changed is still the same drive" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        let hour: i64 = 3_600_000_000_000
+        let at: i64 = 1_782_907_200_000_000_000
+        std.sys.Fs.make_dir_all("/src")?
+        for name in ["a.txt", "b.txt"] {
+            std.sys.write_text("/src/$name", "file $name")?
+            std.sys.Fs.set_times("/src/$name", std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: at } })?
+        }
+        assert ingest(h, "/src", "FAT-001")?.copied == 2
+        // Daylight saving ends: every date on the drive reads an hour later.
+        for name in ["a.txt", "b.txt"] {
+            std.sys.Fs.set_times("/src/$name", std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: at + hour } })?
+        }
+        let again = ingest(h, "/src", "FAT-001")?
+        assert again.copied == 0 && again.already == 2
+        assert sql"SELECT count(*) FROM files WHERE mtime_ns = $at".scalar<i64>()? == 2
+        // A date that moved by any other amount is a different file, as before.
+        std.sys.Fs.set_times("/src/b.txt", std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: at + hour + 2_000_000_000 } })?
+        let why = try { let _ = ingest(h, "/src", "FAT-001")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert why.contains("1 files differ in size or date (first: b.txt)")
+        assert clock_shift(at, at - 26 * hour) && !clock_shift(at, at + 27 * hour)
+        assert clock_shift(at, at + hour / 4) && !clock_shift(at, at + hour / 8)
+        // A date kept to the second or finer is not a FAT date.
+        assert !clock_shift(at + 1_000_000_000, at + 1_000_000_000 + hour)
     }
 }
 
