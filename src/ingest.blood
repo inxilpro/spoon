@@ -955,8 +955,14 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
         // when a newer backup holds every folder and file in it.
         let noted: Vec<Skip> = []
         for k in sc.skipped {
-            let back = k.kind == .Unreadable && k.reason.starts_with("gone from the drive") && tm.backups.contains(k.rel) && !unmounted.contains(k.rel)
-            if !back { noted.push(k.clone()) }
+            let gone = (k.kind == .Unreadable || k.kind == .Failed) && k.reason.starts_with("gone from the drive")
+            let back = gone && k.kind == .Unreadable && tm.backups.contains(k.rel) && !unmounted.contains(k.rel)
+            // An item inside a backup that could not be read, and that a newer backup mounted
+            // since also holds, is not listed where it was: the scan reads it in the newer
+            // backup, and notes it there if it still cannot be read. It is not gone while it
+            // is still where it was.
+            let repeat = gone && !back && !tm.backups.contains(k.rel) && (try Source.stat(std.path.join(tm.root, k.rel))) is .Ok(_)
+            if !back && !repeat { noted.push(k.clone()) }
         }
         sc.skipped = noted
     }
@@ -2622,10 +2628,16 @@ test "a Time Machine backup that is listed but not mounted stops the copy, or co
         std.sys.Fs.make_dir_all("$u/$n/Docs")?
         std.sys.Fs.link_os(std.path.OsPath.from_str("$u/$o/Docs/notes.txt"), std.path.OsPath.from_str("$u/$n/Docs/notes.txt"))?
         std.sys.Fs.write("$u/$n/Docs/report.txt", b"draft two")?
+        // A file of the older backup that pass could not read is the newer backup's file too.
+        record_skip(d.id, "$o/Docs/notes.txt", .Failed, "could not copy: I/O error", 1, 4)?
+        record_skip(d.id, "$o/Docs/lost.txt", .Failed, "could not copy: I/O error", 1, 4)?
         let whole = provide { Operator.Auto } { ingest(h, "/src", "TM-003")? }
-        assert whole.failed == 0 && whole.already == 1
+        // What is truly gone stays a problem until the person accepts it.
+        assert whole.failed == 1 && whole.already == 1
+        let left = unread_reports(d.id)?
+        assert left.len() == 1 && left[0].path == "$o/Docs/lost.txt" && left[0].reason.starts_with("gone from the drive")
+        assert accept_failures("TM-003")? == 1
         assert find_drive("TM-003")?.get()?.state == "staged"
-        assert problem_count(d.id)? == 0
         let paths: Vec<str> = []
         for row in sql"SELECT path FROM files ORDER BY path".query_as<TmPath>()? { paths.push(row.path.clone()) }
         assert paths == ["$o/Docs/notes.txt", "$o/Docs/report.txt", "$n/Docs/notes.txt", "$n/Docs/report.txt"]
