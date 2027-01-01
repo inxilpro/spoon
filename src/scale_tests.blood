@@ -104,6 +104,12 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             let back = restore_page(1, s.text_of("sample_path"), 0, 0)?
             assert back.len() == 1 && back[0].label == "DISC-0001" && back[0].sha256 == s.text_of("sample_sha256")
             s.done("restore_page")
+            // What a restore looks up for each file after copying it; a quarter of them have one.
+            assert file_at(1, s.text_of("sample_path"))? is .Some(_)
+            let marks: u64 = 0
+            for id in 1..10001i64 { marks += xattrs_of(id)?.len() }
+            assert marks == 2500
+            s.done("xattrs_of, 10,000 files")
 
             // Browsing and searching.
             let root = list_folder(big_id, "", true)?

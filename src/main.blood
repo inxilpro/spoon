@@ -162,7 +162,7 @@ pub fn run(cmd: Cmd) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pro
         },
         .Restore { drive, path, to } => {
             let h = home_from_env()
-            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS), Operator.Live } {
+            provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS), FileMeta.Live, Operator.Live } {
                 prepare_catalog()?
                 say(restore_files(h, drive, if path == "." { "" } else { path.clone() }, to)?)?
             }

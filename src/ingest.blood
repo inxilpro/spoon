@@ -595,12 +595,7 @@ priv fn clock_shift(recorded_ns: i64, now_ns: i64) -> bool {
 priv fn still_recorded(root: str, rel: str, k: Known) -> bool needs { Source } {
     let plain = std.path.join(root, rel)
     if (try Source.stat(plain)) is .Ok(s) { return s.len == k.size.to_u64() && s.modified.ns == k.mtime_ns }
-    let name = rel.clone()
-    let parts = rel.split("~fork")
-    let n = parts[parts.len() - 1]
-    if parts.len() > 1 && (try std.num.parse_u64(n)).ok() is .Some(_) { name = rel[..rel.len() - n.len() - 5].clone() }
-    if !name.ends_with(FORK_SUFFIX) { return false }
-    let file: str = name[..name.len() - FORK_SUFFIX.len()].clone()
+    let .Some(file) = fork_owner(rel) else { return false }
     match try Source.stat("${std.path.join(root, file)}$FORK_PATH") { .Ok(s) => s.len == k.size.to_u64(), .Err(_) => false }
 }
 

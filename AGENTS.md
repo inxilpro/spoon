@@ -76,7 +76,15 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `source.blood`: the `Source` service, the drive ingest reads (listing, stats, bytes at an offset,
   metadata, volume identity). `Source.Local` is a drive on this Mac; staging stays on `std.sys.Fs`.
 - `filemeta.blood`: the `FileMeta` service (creation time, extended attributes) over `lstat` and
-  `listxattr`/`getxattr`; `main` provides the C services, tests use `FileMeta.None`.
+  `listxattr`/`getxattr`, and for a restore `setattrlist`/`setxattr`; `main` provides the C
+  services, tests use `FileMeta.None`, which reads nothing and refuses to set anything.
+- `restore.blood`: `restore_files` copies a drive's files from discs into a new folder and checks
+  them against the catalog, then puts back what else the catalog holds (`restore_meta`:
+  resource fork, modified date, attributes, creation date, permissions, in that order), and
+  last makes empty folders and links, so nothing is written through a link. What a destination
+  refuses is counted by kind (`lack`) and named in the log; nothing after the check stops a
+  restore. On a disk that keeps attributes in `._NAME` files (`keeps_twins`: FAT, exFAT) a fork
+  stays its `NAME.rsrcfork` file, and a file beside a restored `._NAME` gets no attributes.
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
   After `settle` commits, `retire_staged` deletes the disc's staged copies, or with Keep Burned
   Files (`keep-burned` in the home) renames them into `burned/`; nothing in the catalog points

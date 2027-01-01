@@ -50,7 +50,8 @@ drag Spoon to Applications. It is signed and notarized.
   drive you no longer have, archive it without them. Files on other verified discs stay
   archived.
 - **Restore** in Catalog copies a search result, file, folder or drive into a new folder at
-  the location you choose. Insert the requested discs as prompted.
+  the location you choose, with each file's dates, permissions, tags and other attributes,
+  resource forks, links and empty folders. Insert the requested discs as prompted.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
   builds and checks real disc images but never writes a disc. Try a whole drive there first.
 - **Linux companion**, on Archive, reads drives the Mac cannot (ext4, XFS, Btrfs, RAID and
@@ -337,8 +338,24 @@ Restore uses the local catalog. Pass an exact original file path, a folder endin
 folder there, assembles split files by byte offset, recreates duplicates, checks the output
 against the original SHA-256 and sets modification times. It reports skipped, damaged and
 unverified items. If interrupted, treat the output as incomplete and start a fresh restore.
-This is file recovery, not a bootable clone: resource forks stay separate, and links, empty
-folders, permissions and extended attributes are not automatically reapplied.
+
+Once every file is checked, restore puts back what else the catalog holds about each one: its
+resource fork (from the `NAME.rsrcfork` file on the disc, which then goes away), extended
+attributes such as Finder info and tags, creation date, and who may read, write and run it.
+Last it makes the drive's empty folders and symbolic links, each pointing where it did. Three
+attributes are left off on purpose, because they record what the old Mac decided about a file
+and not the file itself: `com.apple.quarantine` (downloaded, ask before opening),
+`com.apple.macl` and `com.apple.provenance`.
+
+A destination that cannot take something still gets the files, and the restore log says what
+it could not put back and why: every link, empty folder and resource fork by name, the first
+few files of each other kind, and a count of each on the last line. An exFAT or FAT disk keeps
+no permissions, and macOS keeps attributes there in a `._NAME` file beside each file. Spoon
+does not put a resource fork into such a file, where it could not check it, so the fork stays
+beside its file as `NAME.rsrcfork`. The catalog holds nothing about folders themselves or
+about who owned a file, so folder dates and permissions, owners, and set-user-ID bits do not
+come back, and a hard link comes back as a file of its own. This is file recovery, not a
+bootable clone.
 
 ## Before you trust it
 

@@ -26,9 +26,17 @@ priv fn restore_dir(path: str) needs { std.sys.Fs } fails { Stop, std.sys.IoErro
     }
 }
 
+/// What a restore makes at a path.
+priv enum Make {
+    File,
+    Folder,
+    /// A symbolic link to `to`.
+    Link { to: str },
+}
+
 /// Exclusive creation lets the destination itself decide which names collide
 /// (case and Unicode normalization vary by volume). Never adopt an existing name.
-priv fn reserve_restore(parent: str, name: str, directory: bool) -> (str, Option<std.sys.FileId>) needs { std.sys.Fs, Operator } fails { Stop, std.sys.IoError } {
+priv fn reserve_restore(parent: str, name: str, make: Make) -> (str, Option<std.sys.FileId>) needs { std.sys.Fs, Operator } fails { Stop, std.sys.IoError } {
     let n: u64 = 1
     loop {
         Operator.check_pause()?
@@ -37,12 +45,14 @@ priv fn reserve_restore(parent: str, name: str, directory: bool) -> (str, Option
         let path = std.path.join(parent, leaf)
         let id: Option<std.sys.FileId> = .None
         let made = try {
-            if directory {
-                std.sys.Fs.create_dir_mode(path, 448)?
-            } else {
-                let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
-                defer std.sys.Fs.close_quiet(move fd)
-                id = std.sys.Fs.stat_fd(fd)?.file_id()
+            match make {
+                .Folder => std.sys.Fs.create_dir_mode(path, 448)?,
+                .Link { to } => std.sys.Fs.symlink(to, path)?,
+                .File => {
+                    let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    id = std.sys.Fs.stat_fd(fd)?.file_id()
+                },
             }
         }
         if made is .Err(e) {
@@ -54,32 +64,38 @@ priv fn reserve_restore(parent: str, name: str, directory: bool) -> (str, Option
     }
 }
 
-priv fn reserve_original(root: str, path: str, mut dirs: Map<str, str>) -> (str, Option<std.sys.FileId>) needs { std.sys.Fs, Operator } fails { Stop, std.sys.IoError } {
+/// Makes `make` at the original `path` under `root`, and the folders above it that this
+/// restore has not made yet (`dirs` holds those it has, by original path).
+priv fn reserve_original(root: str, path: str, make: Make, mut dirs: Map<str, str>) -> (str, Option<std.sys.FileId>) needs { std.sys.Fs, Operator } fails { Stop, std.sys.IoError } {
     restore_relative(path)?
     let parent = root.clone()
     let rel = ""
     for name in path.split("/") {
         if !rel.is_empty() { rel.push("/") }
         rel.push(name)
-        if rel == path { return reserve_restore(parent, name, false)? }
+        let last = rel == path
+        if last && !(make is .Folder) { return reserve_restore(parent, name, make)? }
         if dirs.lookup(rel) is .Some(existing) {
             parent = existing.clone()
         } else {
-            parent = reserve_restore(parent, name, true)?.0
+            parent = reserve_restore(parent, name, .Folder)?.0
             let _ = dirs.insert(rel.clone(), parent.clone())
         }
+        if last { return (parent, .None) }
     }
     fail Stop { reason: "Missing file name: $path" }
 }
 
 @derive(sql.Row)
 priv struct RestoreRow {
-    id: i64, path: str, mtime_ns: i64, content_id: i64, size: i64, sha256: str,
+    id: i64, path: str, mtime_ns: i64, mode: i64, birth_ns: i64, content_id: i64, size: i64, sha256: str,
     label: str, disc_path: str, offset: i64, length: i64, piece_sha: str,
 }
 
+/// One file of the restore. `file` is its catalog row; `mode` and `birth_ns` are 0 where the
+/// catalog does not hold them.
 priv struct RestoreTarget {
-    path: str, id: std.sys.FileId, mtime_ns: i64, size: u64, sha256: str, first: u64,
+    path: str, id: std.sys.FileId, file: i64, mtime_ns: i64, mode: u16, birth_ns: i64, size: u64, sha256: str, first: u64,
 }
 
 priv struct RestorePiece {
@@ -87,7 +103,7 @@ priv struct RestorePiece {
 }
 
 @derive(sql.Row)
-priv struct RestoreFile { id: i64, path: str, mtime_ns: i64, content_id: i64, size: i64 }
+priv struct RestoreFile { id: i64, path: str, mtime_ns: i64, mode: i64, birth_ns: i64, content_id: i64, size: i64 }
 
 /// Page by original files, not joined rows: even a split file at the end
 /// of a page comes with all its ranges. Coasters never participate.
@@ -97,7 +113,7 @@ priv struct RestoreFile { id: i64, path: str, mtime_ns: i64, content_id: i64, si
 /// looked up apart from the files (see lookup.blood).
 priv fn restore_page(did: i64, path: str, folder: i64, after: i64) -> Vec<RestoreRow> needs { sql.Db } fails { sql.Error } {
     let files = sql"""
-SELECT id, path, mtime_ns, content_id, size FROM files
+SELECT id, path, mtime_ns, mode, birth_ns, content_id, size FROM files
 WHERE drive_id = $did AND id > $after AND
   (path = $path OR ($folder = 1 AND substr(path, 1, length($path)) = $path))
 ORDER BY id LIMIT $PAGE_ROWS
@@ -109,7 +125,7 @@ ORDER BY id LIMIT $PAGE_ROWS
     let discs = disc_names()?
     let out: Vec<RestoreRow> = []
     for f in files {
-        let none = RestoreRow { id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, content_id: f.content_id, size: f.size, sha256: "", label: "", disc_path: "", offset: 0, length: 0, piece_sha: "" }
+        let none = RestoreRow { id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, mode: f.mode, birth_ns: f.birth_ns, content_id: f.content_id, size: f.size, sha256: "", label: "", disc_path: "", offset: 0, length: 0, piece_sha: "" }
         let .Some(c) = contents.lookup(f.content_id) else { out.push(none); continue }
         if c.state != "verified" || c.size != f.size { out.push(none); continue }
         let on: Vec<RestoreRow> = []
@@ -118,7 +134,7 @@ ORDER BY id LIMIT $PAGE_ROWS
             let .Some(d) = discs.lookup(p.disc_id) else { continue }
             if d.state != "verified" { continue }
             on.push(RestoreRow {
-                id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, content_id: f.content_id, size: f.size, sha256: c.sha256.clone(),
+                id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, mode: f.mode, birth_ns: f.birth_ns, content_id: f.content_id, size: f.size, sha256: c.sha256.clone(),
                 label: d.label.clone(), disc_path: p.disc_path.clone(), offset: p.offset, length: p.length,
                 piece_sha: if p.part == 0 { c.sha256.clone() } else { p.sha256.clone() },
             })
@@ -198,9 +214,256 @@ priv fn restore_bytes(input: std.os.Fd, output: std.os.Fd, copying: bool, offset
     if std.enc.hex_32(hash.finish()) != sha { fail Stop { reason: "SHA-256 mismatch: ${p.detail}. Restore incomplete." } }
 }
 
+/// The attributes a restore leaves off on purpose. Each records what the Mac a file came from
+/// decided about it, not anything about the file: that it was downloaded and must be approved
+/// before it opens, which app may read it, and which app wrote it.
+priv fn left_off(name: str) -> bool {
+    name == "com.apple.quarantine" || name == "com.apple.macl" || name == "com.apple.provenance"
+}
+
+/// One kind of thing a restore could not put back: how many, and the first with its reason.
+priv struct Lack { what: str, count: u64, first: str, why: str }
+
+/// How many of one kind the log names before it only counts them. A disk that keeps no
+/// permissions refuses every file's, and one line each would bury the rest of the log.
+const LACK_LINES: u64 = 5
+
+/// Records that `what` (a creation date, an attribute, a link) could not be put back at `path`.
+/// The log names every link, empty folder and resource fork, which a person can put back by
+/// hand, and the first few of each other kind.
+priv fn lack(mut lacks: Vec<Lack>, what: str, path: str, why: str) needs { std.sys.Stdio } {
+    let at = lacks.len()
+    for i in 0..lacks.len() { if lacks[i].what == what { at = i } }
+    if at == lacks.len() { lacks.push(Lack { what: what.clone(), count: 0, first: path.clone(), why: why.clone() }) }
+    lacks[at].count += 1
+    let each = what == "link" || what == "empty folder" || what == "resource fork"
+    if each || lacks[at].count <= LACK_LINES {
+        say_err("Not put back: $what ($path): $why")
+    } else if lacks[at].count == LACK_LINES + 1 {
+        say_err("Not put back: $what, on more than these. The total follows at the end.")
+    }
+}
+
+/// What a restore put back besides files, and the attributes it left off on purpose.
+priv struct Extras { forks: u64 = 0, links: u64 = 0, folders: u64 = 0, left_off: u64 = 0 }
+
+/// An attribute's value from the hex the catalog keeps, or `.None` when it is not hex.
+priv fn unhex(hex: str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2)
+    let i: u64 = 0
+    while i < hex.len() {
+        let .Some(hi) = std.enc.hex_nibble(hex.byte(i)) else { return .None }
+        let .Some(lo) = std.enc.hex_nibble(hex.byte(i + 1)) else { return .None }
+        out.push(hi * 16 + lo)
+        i += 2
+    }
+    .Some(out)
+}
+
+@derive(sql.Row)
+priv struct RestoreAt { id: i64, mode: i64 }
+
+/// The file recorded at `path` on drive `did`: one row through the index on drive and path.
+priv fn file_at(did: i64, path: str) -> Option<RestoreAt> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, mode FROM files WHERE drive_id = $did AND path = $path".query_as<RestoreAt>()?
+    if rows.is_empty() { .None } else { .Some(rows[0]) }
+}
+
+/// The catalog path of the resource fork of the file at `path`, when it has one. A scan gives
+/// the fork the first free name (`add_fork`) and no mode; a real file of such a name has one.
+priv fn fork_of(did: i64, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(owner) = file_at(did, path)? else { return .None }
+    if owner.mode == 0 { return .None }
+    let name = "$path$FORK_SUFFIX"
+    let n: u64 = 2
+    loop {
+        let .Some(row) = file_at(did, name)? else { return .None }
+        if row.mode == 0 { return .Some(name) }
+        name = "$path$FORK_SUFFIX~fork$n"
+        n += 1
+    }
+}
+
+/// A resource fork among the restore's files: the target that holds its bytes (restored as
+/// the sidecar file the disc has) and the original path of the file it belongs to.
+priv struct ForkSide { side: u64, owner: str }
+
+/// The symbolic link's target in what a scan recorded about it, or `.None` when the scan
+/// could not read the link or an early version did not keep where it pointed.
+priv fn restore_link_to(reason: str) -> Option<str> {
+    let lead = "symbolic link to "
+    if !reason.starts_with(lead) { return .None }
+    let to: str = reason[lead.len()..].clone()
+    if to.is_empty() || to == "?" { .None } else { .Some(to) }
+}
+
+/// A creation date may come back this far from the one set and still count as kept: FAT and
+/// HFS+ keep whole seconds or less.
+const BIRTH_SLACK_NS: i64 = 2_000_000_000
+
+/// Where a disk without room for attributes in the file itself keeps them, and a resource
+/// fork with them: `._NAME` beside `NAME`.
+priv fn twin_of(path: str) -> str {
+    std.path.join(std.path.parent(path) ?? "/", "._${std.path.file_name(path) ?? ""}")
+}
+
+/// Whether the disk under `root` keeps a file's attributes in a `._NAME` file beside it, as
+/// macOS does on FAT and exFAT. There a restore may hold a `._NAME` file of its own, copied
+/// from a drive of the same kind, and a fork written through macOS cannot be read back from
+/// where it is kept, so `restore_meta` treats such a disk with more care.
+priv fn keeps_twins(root: str) -> bool needs { std.sys.Fs, FileMeta } {
+    let probe = std.path.join(root, ".spoon-probe")
+    if (try std.sys.write_text(probe, "")).is_err() { return false }
+    let _ = try FileMeta.set_xattr(probe, "com.cmorrell.spoon.probe", b"1")
+    let twins = std.sys.Fs.exists(twin_of(probe)) ?? false
+    let _ = try std.sys.Fs.remove(twin_of(probe))
+    let _ = try std.sys.Fs.remove(probe)
+    twins
+}
+
+/// Copies the restored sidecar `side` into the resource fork of `file` and reads the fork
+/// back against the catalog's hash.
+priv fn put_fork(side: RestoreTarget, file: str, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    restore_dir(std.path.parent(side.path) ?? "/")?
+    let input = std.sys.Fs.open(side.path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let st = std.sys.Fs.stat_fd(input)?
+    if st.kind != std.sys.FileKind.File || st.len != side.size || st.file_id() != .Some(side.id) { fail Stop { reason: "Restore file replaced: ${side.path}" } }
+    let fork = "$file$FORK_PATH"
+    let output = std.sys.Fs.open(fork, std.sys.OpenHow.Truncate)?
+    let failed: Option<std.sys.IoError> = .None
+    let at: u64 = 0
+    while at < side.size && failed is .None {
+        buf.clear()
+        match try std.sys.Fs.read_at(input, at, std.num.min(COPY_CHUNK, side.size - at), mut buf) {
+            .Err(e) => failed = .Some(e),
+            .Ok(n) => if n == 0 {
+                failed = .Some(std.sys.io(std.sys.IoKind.Invalid, side.path))
+            } else {
+                match try std.sys.Fs.write_at(output, at, buf.view_of()) {
+                    .Err(e) => failed = .Some(e),
+                    .Ok(_) => at += n,
+                }
+            },
+        }
+    }
+    // A disk may only store a fork's bytes when the fork is closed, and say so only then.
+    let closed = try std.sys.Fs.close(move output)
+    if failed is .Some(e) { fail e }
+    if closed is .Err(e) { fail e }
+    let back = std.sys.Fs.open(fork, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move back)
+    let hash = std.crypto.Sha256.new()
+    at = 0
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(back, at, COPY_CHUNK, mut buf)?
+        if n == 0 { break }
+        hash.update(buf.view_of())
+        at += n
+    }
+    if at != side.size || std.enc.hex_32(hash.finish()) != side.sha256 { fail std.sys.io(std.sys.IoKind.Invalid, fork) }
+}
+
+/// Puts back what the catalog holds about one restored and verified file beyond its bytes and
+/// modified date: its resource fork (from the sidecar file restored as target `fork`, which is
+/// then removed), its extended attributes, creation date and permissions. The order matters:
+/// writing a fork moves the modified date, and a file made read-only takes no more
+/// attributes. Whatever the destination refuses or does not keep goes in `lacks`, and the
+/// restore goes on.
+///
+/// On a disk that keeps attributes in `._NAME` files (`twins`), a fork stays the file it is:
+/// macOS would put it in `._NAME` when the fork is closed, where it cannot be read back. And a
+/// file beside a `._NAME` the restore already holds gets no attributes, since writing them
+/// would change that file.
+priv fn restore_meta(targets: [RestoreTarget], at: u64, fork: Option<u64>, twins: bool, mut lacks: Vec<Lack>, mut extras: Extras, mut buf: std.bytes.Bytes) needs { sql.Db, std.sys.Fs, FileMeta, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let t = targets[at]
+    restore_dir(std.path.parent(t.path) ?? "/")?
+    let fd = std.sys.Fs.open(t.path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != std.sys.FileKind.File || st.file_id() != .Some(t.id) { fail Stop { reason: "Restore file replaced: ${t.path}" } }
+    let twin = twins && (std.sys.Fs.exists(twin_of(t.path)) ?? true)
+    if fork is .Some(k) {
+        let side = targets[k]
+        let stays = "It stays beside the file as ${std.path.file_name(side.path) ?? side.path.clone()}"
+        if twins {
+            lack(mut lacks, "resource fork", t.path, "this disk keeps a fork in a ._ file, where Spoon cannot check it. $stays")
+        } else {
+            let failed: Option<str> = try { put_fork(side, t.path, mut buf)?; .None } catch {
+                std.sys.IoError { kind, path } => { let _ = path; .Some(kind.message()) },
+                e => fail e,
+            }
+            match failed {
+                .None => {
+                    extras.forks += 1
+                    if (try std.sys.Fs.remove(side.path)) is .Err(e) { lack(mut lacks, "resource fork", t.path, "it is put back, but its copy beside the file could not be removed (${e.kind.message()})") }
+                },
+                .Some(why) => {
+                    // Leave no part of a fork behind: the sidecar file still holds all of it.
+                    if (try std.sys.Fs.open("${t.path}$FORK_PATH", std.sys.OpenHow.Truncate)) is .Ok(part) { std.sys.Fs.close_quiet(move part) }
+                    lack(mut lacks, "resource fork", t.path, "the destination did not take it ($why). $stays")
+                },
+            }
+            if (try std.sys.Fs.set_times_fd(fd, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: t.mtime_ns } })) is .Err(e) { lack(mut lacks, "modified date", t.path, e.kind.message()) }
+        }
+    }
+    match try xattrs_of(t.file) {
+        .Err(_) => lack(mut lacks, "attributes", t.path, "the catalog could not be read for them"),
+        .Ok(attrs) => {
+            let held = false
+            for x in attrs {
+                if left_off(x.name) {
+                    extras.left_off += 1
+                    continue
+                }
+                if twin {
+                    held = true
+                    continue
+                }
+                let .Some(value) = unhex(x.value_hex) else {
+                    lack(mut lacks, "attribute ${x.name}", t.path, "the catalog's copy of it cannot be read")
+                    continue
+                }
+                if (try FileMeta.set_xattr(t.path, x.name, value)) is .Err(e) { lack(mut lacks, "attribute ${x.name}", t.path, e.kind.message()) }
+            }
+            if held { lack(mut lacks, "attributes", t.path, "this disk keeps them in a ._ file, and the restore holds a file of that name from the drive") }
+        },
+    }
+    if t.birth_ns != 0 {
+        match try FileMeta.set_birth(t.path, t.birth_ns) {
+            .Err(e) => lack(mut lacks, "creation date", t.path, e.kind.message()),
+            .Ok(_) => {
+                let back = FileMeta.birth_ns(t.path)
+                let off = if back > t.birth_ns { back - t.birth_ns } else { t.birth_ns - back }
+                if off > BIRTH_SLACK_NS { lack(mut lacks, "creation date", t.path, "the destination did not keep it") }
+            },
+        }
+    }
+    if t.mode != 0 {
+        // Who may read, write and run the file. Set-user-ID and the like are left off.
+        let want = t.mode % 512
+        match try std.sys.set_file_mode(fd, want.to_u32()) {
+            .Err(e) => lack(mut lacks, "permissions", t.path, e.kind.message()),
+            .Ok(_) => if std.sys.Fs.stat_fd(fd)?.mode % 512 != want { lack(mut lacks, "permissions", t.path, "the destination did not keep them") },
+        }
+    }
+}
+
 /// Restore under a fresh private directory. A stopped run leaves its partial
 /// tree for inspection; another run always creates a different one.
-pub fn restore_files(h: Home, drive: str, path: str, dest: str) -> str needs { sql.Db, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+///
+/// Files come first: copied from the discs, then checked against the catalog. Only then does
+/// each get what else the catalog holds about it (`restore_meta`), and last come the drive's
+/// empty folders and symbolic links, so nothing is ever written through a link. The catalog
+/// holds nothing about folders themselves or about who owned a file, so those are not put back.
+pub fn restore_files(h: Home, drive: str, path: str, dest: str) -> str needs { sql.Db, Operator, FileMeta, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+    restore_from(h, drive, path, dest, "/Volumes")?
+}
+
+/// `restore_files` with the folder where discs mount.
+priv fn restore_from(h: Home, drive: str, path: str, dest: str, volumes: str) -> str needs { sql.Db, Operator, FileMeta, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
     if !valid_label(drive) { fail Stop { reason: "No drive is labelled $drive." } }
     let optical = take_lock(h, "optical")?
     defer std.sys.Fs.Lock.release(move optical)
@@ -212,55 +475,64 @@ pub fn restore_files(h: Home, drive: str, path: str, dest: str) -> str needs { s
     if !path.is_empty() {
         if folder == 1 { restore_relative(path[..path.len() - 1])? } else { restore_relative(path)? }
     }
-    let root = reserve_restore(dest, "Spoon Restore", true)?.0
+    let root = reserve_restore(dest, "Spoon Restore", .Folder)?.0
     say_err("Restoring to $root. If stopped, this folder is incomplete.")
     let plan = Progress.start("plan restore", 0, false)
     let dirs: Map<str, str> = Map.new()
     let firsts: Map<i64, u64> = Map.new()
     let targets: Vec<RestoreTarget> = []
     let pieces: Vec<RestorePiece> = []
+    let forks: Vec<ForkSide> = []
     let total: u64 = 0
     let omitted: u64 = 0
     let renamed: u64 = 0
-    let after: i64 = 0
-    loop {
-        Operator.check_pause()?
-        let page = restore_page(did, path, folder, after)?
-        if page.is_empty() { break }
-        let i: u64 = 0
-        while i < page.len() {
-            let r = page[i]
-            after = r.id
-            let start = i
-            while i < page.len() && page[i].id == after { i += 1 }
-            plan.detail = r.path.clone()
-            plan.add(1)
-            if !restore_complete(page[start..i])? {
-                omitted += 1
-                say_err("Not fully verified; omitted ${r.path}")
-                continue
-            }
-            let (out, identity) = reserve_original(root, r.path, mut dirs)?
-            let .Some(id) = identity else { fail Stop { reason: "Cannot identify the new file: $out" } }
-            if out != std.path.join(root, r.path) {
-                renamed += 1
-                say_err("Name collision: ${r.path} restored as $out")
-            }
-            let first = firsts.lookup(r.content_id) ?? targets.len()
-            if first == targets.len() {
-                let _ = firsts.insert(r.content_id, first)
-                for part in page[start..i] {
-                    pieces.push(RestorePiece { target: first, label: part.label.clone(), disc_path: part.disc_path.clone(), offset: part.offset.to_u64(), length: part.length.to_u64(), sha256: part.piece_sha.clone() })
+    // One file brings its resource fork with it; a folder's files include theirs.
+    let wanted: Vec<str> = [path.clone()]
+    if folder == 0 { if fork_of(did, path)? is .Some(fork) { wanted.push(fork) } }
+    for want in wanted {
+        let after: i64 = 0
+        loop {
+            Operator.check_pause()?
+            let page = restore_page(did, want, folder, after)?
+            if page.is_empty() { break }
+            let i: u64 = 0
+            while i < page.len() {
+                let r = page[i]
+                after = r.id
+                let start = i
+                while i < page.len() && page[i].id == after { i += 1 }
+                plan.detail = r.path.clone()
+                plan.add(1)
+                if !restore_complete(page[start..i])? {
+                    omitted += 1
+                    say_err("Not fully verified; omitted ${r.path}")
+                    continue
                 }
+                let (out, identity) = reserve_original(root, r.path, .File, mut dirs)?
+                let .Some(id) = identity else { fail Stop { reason: "Cannot identify the new file: $out" } }
+                if out != std.path.join(root, r.path) {
+                    renamed += 1
+                    say_err("Name collision: ${r.path} restored as $out")
+                }
+                let first = firsts.lookup(r.content_id) ?? targets.len()
+                if first == targets.len() {
+                    let _ = firsts.insert(r.content_id, first)
+                    for part in page[start..i] {
+                        pieces.push(RestorePiece { target: first, label: part.label.clone(), disc_path: part.disc_path.clone(), offset: part.offset.to_u64(), length: part.length.to_u64(), sha256: part.piece_sha.clone() })
+                    }
+                }
+                total += r.size.to_u64()
+                if r.mode == 0 && fork_owner(r.path) is .Some(owner) { forks.push(ForkSide { side: targets.len(), owner }) }
+                targets.push(RestoreTarget { path: out, id, file: r.id, mtime_ns: r.mtime_ns, mode: (r.mode % 65536).to_u16(), birth_ns: r.birth_ns, size: r.size.to_u64(), sha256: r.sha256.clone(), first })
             }
-            total += r.size.to_u64()
-            targets.push(RestoreTarget { path: out, id, mtime_ns: r.mtime_ns, size: r.size.to_u64(), sha256: r.sha256.clone(), first })
         }
     }
     plan.finish("${targets.len()} files, $omitted unavailable")
     let damaged: u64 = 0
     let skipped: u64 = 0
-    after = 0
+    let links: Vec<RestoreSkip> = []
+    let empties: Vec<str> = []
+    let after: i64 = 0
     loop {
         Operator.check_pause()?
         let page = sql"""
@@ -269,23 +541,32 @@ SELECT id, path, kind, reason FROM skipped WHERE drive_id = $did AND id > $after
 ORDER BY id LIMIT $PAGE_ROWS
 """.query_as<RestoreSkip>()?
         if page.is_empty() { break }
-        for s in page {
+        for s in move page {
             after = s.id
+            if s.kind == "link" {
+                links.push(move s)
+                continue
+            }
+            if s.kind == "empty folder" {
+                empties.push(s.path.clone())
+                continue
+            }
             if s.kind == "damaged" { damaged += 1 } else { skipped += 1 }
             say_err("${s.path}: ${s.kind} during archive: ${s.reason}")
         }
     }
-    if targets.is_empty() { fail Stop { reason: "No complete verified files for $drive/$path ($omitted unavailable, $skipped skipped)." } }
+    // Links and empty folders alone are a restore only when no file is missing from it.
+    if targets.is_empty() && (omitted > 0 || (links.is_empty() && empties.is_empty())) { fail Stop { reason: "No complete verified files for $drive/$path ($omitted unavailable, $skipped skipped)." } }
     pieces.sort_by { a, b => if a.label != b.label { a.label.cmp(b.label) } else { a.disc_path.cmp(b.disc_path) } }
     let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
     let p = Progress.start("restore $drive", total, true)
     let disc = ""
     for piece in pieces {
         Operator.check_pause()?
-        let mount = "/Volumes/${piece.label}"
+        let mount = std.path.join(volumes, piece.label)
         if disc != piece.label {
             disc = piece.label.clone()
-            restore_dir("/Volumes")?
+            restore_dir(volumes)?
             while !std.sys.Fs.exists(mount)? {
                 Operator.wait_for("Insert $disc and continue when it appears at $mount.")?
             }
@@ -307,7 +588,94 @@ ORDER BY id LIMIT $PAGE_ROWS
         check.files_done += 1
     }
     check.finish("${targets.len()} files checked against the catalog")
-    let message = "Restored and verified ${targets.len()} files against the catalog in $root."
+    let lacks: Vec<Lack> = []
+    let extras = Extras {}
+    // Which restored file each fork belongs to. A file recorded before files had a mode cannot
+    // own one: forks and modes came to the catalog together.
+    let fork_at: Map<u64, u64> = Map.new()
+    let sides: Set<u64> = Set.new()
+    if !forks.is_empty() {
+        let owners: Map<i64, u64> = Map.new()
+        for k in 0..forks.len() {
+            let found: Option<RestoreAt> = (try file_at(did, forks[k].owner)).ok() ?? .None
+            let .Some(owner) = found else { continue }
+            if owner.mode != 0 { let _ = owners.insert(owner.id, k) }
+        }
+        for i in 0..targets.len() {
+            if owners.lookup(targets[i].file) is .Some(k) {
+                let _ = fork_at.insert(i, forks[k].side)
+                sides.insert(forks[k].side)
+            }
+        }
+        for f in forks {
+            if !sides.contains(f.side) { lack(mut lacks, "resource fork", targets[f.side].path, "Spoon did not find the file it belongs to in this restore, so it stays a file of its own") }
+        }
+    }
+    let twins = keeps_twins(root)
+    let meta = Progress.start("restore attributes", targets.len() + empties.len() + links.len(), false)
+    for i in 0..targets.len() {
+        Operator.check_pause()?
+        meta.add(1)
+        if sides.contains(i) { continue }
+        meta.detail = targets[i].path.clone()
+        let failed: Option<str> = try { restore_meta(targets, i, fork_at.lookup(i), twins, mut lacks, mut extras, mut buf)?; .None } catch {
+            std.sys.IoError { kind, path } => { let _ = path; .Some(kind.message()) },
+            e => fail e,
+        }
+        if failed is .Some(why) { lack(mut lacks, "attributes", targets[i].path, why) }
+    }
+    for rel in empties {
+        Operator.check_pause()?
+        meta.add(1)
+        meta.detail = rel.clone()
+        if (try restore_relative(rel)) is .Err(_) {
+            lack(mut lacks, "empty folder", rel, "its path is not one a restore can make")
+            continue
+        }
+        let made = try { reserve_original(root, rel, .Folder, mut dirs)?.0 } catch {
+            std.sys.IoError { kind, path } => { let _ = path; lack(mut lacks, "empty folder", rel, kind.message()); "" },
+            e => fail e,
+        }
+        if !made.is_empty() { extras.folders += 1 }
+    }
+    for l in links {
+        Operator.check_pause()?
+        meta.add(1)
+        meta.detail = l.path.clone()
+        let .Some(to) = restore_link_to(l.reason) else {
+            lack(mut lacks, "link", l.path, "the catalog does not hold where it pointed")
+            continue
+        }
+        if (try restore_relative(l.path)) is .Err(_) {
+            lack(mut lacks, "link", l.path, "its path is not one a restore can make. It pointed to $to")
+            continue
+        }
+        let made = try { reserve_original(root, l.path, .Link { to: to.clone() }, mut dirs)?.0 } catch {
+            std.sys.IoError { kind, path } => { let _ = path; lack(mut lacks, "link", l.path, "${kind.message()}. It pointed to $to"); "" },
+            e => fail e,
+        }
+        if made.is_empty() { continue }
+        if made != std.path.join(root, l.path) {
+            renamed += 1
+            say_err("Name collision: ${l.path} restored as $made")
+        }
+        extras.links += 1
+    }
+    meta.finish("${count(extras.forks.to_i64(), "resource fork")}, ${count(extras.links.to_i64(), "link")}, ${count(extras.folders.to_i64(), "empty folder")}")
+    if extras.left_off > 0 { say_err("Left off on purpose: ${count(extras.left_off.to_i64(), "download or privacy mark")} (com.apple.quarantine, com.apple.macl, com.apple.provenance).") }
+    let missing: Vec<str> = []
+    for l in lacks {
+        say_err("Not put back: ${l.what}, ${count(l.count.to_i64(), "time")}. The first was ${l.first}: ${l.why}.")
+        missing.push("${l.what} (${l.count})")
+    }
+    let files = targets.len() - extras.forks
+    let message = "Restored and verified $files files against the catalog in $root."
+    let also: Vec<str> = []
+    if extras.forks > 0 { also.push(count(extras.forks.to_i64(), "resource fork")) }
+    if extras.links > 0 { also.push(count(extras.links.to_i64(), "link")) }
+    if extras.folders > 0 { also.push(count(extras.folders.to_i64(), "empty folder")) }
+    if !also.is_empty() { message.push(" Also put back ${std.text.join(also, ", ")}.") }
+    if !missing.is_empty() { message.push(" Not put back: ${std.text.join(missing, ", ")}. The log says why.") }
     if renamed > 0 { message.push(" $renamed paths renamed to avoid collisions.") }
     if damaged > 0 { message.push(" WARNING: $damaged files damaged at archive time contain zero-filled gaps.") }
     if omitted > 0 || skipped > 0 { message.push(" Omitted: $omitted not fully verified, $skipped files or folders skipped at archive time.") }
@@ -318,7 +686,7 @@ ORDER BY id LIMIT $PAGE_ROWS
 priv struct RestoreSkip { id: i64, path: str, kind: str, reason: str }
 
 test "restore checks each occurrence, recut offsets, original times and omissions" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, sql.sqlite.Memory, Operator.Auto } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, sql.sqlite.Memory, FileMeta.None, Operator.Auto } {
         migrate()?
         let whole = hash_bytes(b"abcdef").sha256
         let left = hash_bytes(b"abc").sha256
@@ -364,11 +732,183 @@ test "restore rejects traversal and never reuses an existing name" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, Operator.Auto } {
         std.sys.Fs.make_dir_all("/out")?
         std.sys.Fs.write("/out/a", b"original")?
-        assert reserve_restore("/out", "a", false)?.0 == "/out/a~case2"
+        assert reserve_restore("/out", "a", .File)?.0 == "/out/a~case2"
         assert std.sys.Fs.read_text("/out/a")? == "original"
         std.sys.Fs.symlink("/out", "/alias")?
         let accepted = try { restore_dir("/alias")?; true } catch { _ => false }
         assert !accepted
-        assert reserve_restore("/", "alias", true)?.0 == "/alias~case2"
+        assert reserve_restore("/", "alias", .Folder)?.0 == "/alias~case2"
+    }
+}
+
+test "a restore onto a Mac folder puts back forks, attributes, dates, permissions, links and empty folders" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, XattrSys, FileMeta.Live, sql.sqlite.Memory, Operator.Auto } {
+        let t = std.r#test.TempDir.with_prefix("spoon-restore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // `restore_dir` refuses a link on the way, and macOS's temporary folder is behind one.
+        let dir = std.sys.Fs.resolve(t.path())?
+        migrate()?
+        let letter = hash_bytes(b"letter").sha256
+        let fork = hash_bytes(b"fork").sha256
+        let second = hash_bytes(b"second").sha256
+        let y2000: i64 = 946_684_800_000_000_000
+        let y2001: i64 = 978_307_200_000_000_000
+        let _ = sql"INSERT INTO drives(id,label,source,state,added_at) VALUES(1,'HDD-001','/src','staged','')".exec()?
+        let _ = sql"INSERT INTO contents(id,sha256,blake3,size,disc_path,state) VALUES(1,$letter,'',6,'a','verified'),(2,$fork,'',4,'b','verified'),(3,$second,'',6,'c','verified')".exec()?
+        // `letter` was made before it was last changed; `newer` and `plain` after, as a copy
+        // is, and `newer` is read-only. `plain.rsrcfork` is a real file of that name (it has
+        // a mode), so the fork of `plain` took the next name.
+        let _ = sql"""
+INSERT INTO files(id,drive_id,path,size,mtime_ns,mode,birth_ns,content_id) VALUES
+  (1,1,'Docs/letter',6,$y2001,33184,$y2000,1),
+  (2,1,'Docs/letter.rsrcfork',4,$y2001,0,0,2),
+  (3,1,'Docs/newer',6,$y2000,33060,$y2001,1),
+  (4,1,'Docs/plain.rsrcfork',4,$y2000,33188,0,2),
+  (5,1,'Docs/plain',6,$y2000,33188,$y2001,1),
+  (6,1,'Docs/plain.rsrcfork~fork2',6,$y2000,0,0,3)
+""".exec()?
+        // A classic Mac file's type and creator: TEXT, ttxt.
+        let finder = "5445585474747874000000000000000000000000000000000000000000000000"
+        let _ = sql"""
+INSERT INTO xattrs(file_id,name,value_hex) VALUES
+  (1,'com.apple.FinderInfo',$finder),
+  (1,'com.apple.metadata:_kMDItemUserTags','74616773'),
+  (1,'com.apple.quarantine','303038333b'),
+  (3,'user.note','6b657074')
+""".exec()?
+        let _ = sql"INSERT INTO discs(id,label,state,capacity,created_at) VALUES(1,'DISC-0001','verified',100,'')".exec()?
+        let _ = sql"INSERT INTO pieces(content_id,disc_id,part,parts,offset,length,disc_path,verified) VALUES(1,1,0,1,0,6,'a',1),(2,1,0,1,0,4,'b',1),(3,1,0,1,0,6,'c',1)".exec()?
+        record_skip(1, "Docs/latest", SkipKind.Link, "symbolic link to letter", 0, 0)?
+        record_skip(1, "Docs/old", SkipKind.Link, "symbolic link", 0, 0)?
+        record_skip(1, "Docs/Empty/Inner", SkipKind.EmptyFolder, "empty folder", 0, 0)?
+        std.sys.Fs.make_dir_all("$dir/vol/DISC-0001")?
+        std.sys.Fs.write("$dir/vol/DISC-0001/a", b"letter")?
+        std.sys.Fs.write("$dir/vol/DISC-0001/b", b"fork")?
+        std.sys.Fs.write("$dir/vol/DISC-0001/c", b"second")?
+        std.sys.Fs.make_dir_all("$dir/out")?
+        std.sys.Fs.make_dir_all("$dir/home")?
+        let result = restore_from(Home { root: "$dir/home" }, "HDD-001", "", "$dir/out", "$dir/vol")?
+        let docs = "$dir/out/Spoon Restore/Docs"
+        assert result.contains("verified 4 files") && result.contains("Also put back 2 resource forks, 1 link, 1 empty folder.")
+        assert result.contains("Not put back: link (1).") && !result.contains("renamed")
+        assert std.sys.Fs.read_text("$docs/letter")? == "letter"
+        assert std.sys.Fs.read_text("$docs/letter$FORK_PATH")? == "fork"
+        assert !std.sys.Fs.exists("$docs/letter.rsrcfork")?
+        assert own_xattrs("$docs/letter") == [
+            Xattr { name: "com.apple.FinderInfo", hex: finder },
+            Xattr { name: "com.apple.metadata:_kMDItemUserTags", hex: "74616773" },
+        ]
+        let st = std.sys.Fs.stat("$docs/letter")?
+        assert st.modified.ns == y2001 && st.mode % 512 == 416
+        assert FileMeta.birth_ns("$docs/letter") == y2000
+        let newer = std.sys.Fs.stat("$docs/newer")?
+        assert newer.modified.ns == y2000 && newer.mode % 512 == 292
+        assert FileMeta.birth_ns("$docs/newer") == y2001
+        assert own_xattrs("$docs/newer") == [Xattr { name: "user.note", hex: "6b657074" }]
+        // The file of that name stays a file, and the fork goes to its file with both dates.
+        assert std.sys.Fs.read_text("$docs/plain.rsrcfork")? == "fork"
+        assert std.sys.Fs.read_text("$docs/plain$FORK_PATH")? == "second"
+        assert !std.sys.Fs.exists("$docs/plain.rsrcfork~fork2")?
+        assert std.sys.Fs.stat("$docs/plain")?.modified.ns == y2000 && FileMeta.birth_ns("$docs/plain") == y2001
+        assert std.sys.Fs.read_link("$docs/latest")? == "letter"
+        assert !std.sys.Fs.exists("$docs/old")?
+        assert std.sys.Fs.stat("$docs/Empty/Inner")?.kind == std.sys.FileKind.Dir
+        // One file brings its fork with it.
+        let one = restore_from(Home { root: "$dir/home" }, "HDD-001", "Docs/plain", "$dir/out", "$dir/vol")?
+        assert one.contains("verified 1 files") && one.contains("Also put back 1 resource fork.")
+        assert std.sys.Fs.read_text("$dir/out/Spoon Restore~case2/Docs/plain$FORK_PATH")? == "second"
+    } }
+}
+
+test "a restore onto a destination that takes no dates, attributes or forks says what is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, sql.sqlite.Memory, FileMeta.None, Operator.Auto } {
+        migrate()?
+        let letter = hash_bytes(b"letter").sha256
+        let fork = hash_bytes(b"fork").sha256
+        let _ = sql"INSERT INTO drives(id,label,source,state,added_at) VALUES(1,'HDD-001','/src','staged','')".exec()?
+        let _ = sql"INSERT INTO contents(id,sha256,blake3,size,disc_path,state) VALUES(1,$letter,'',6,'a','verified'),(2,$fork,'',4,'b','verified'),(3,'later','',1,'c','queued')".exec()?
+        let _ = sql"INSERT INTO files(id,drive_id,path,size,mtime_ns,mode,birth_ns,content_id) VALUES(1,1,'Docs/letter',6,123,33184,99,1),(2,1,'Docs/letter.rsrcfork',4,123,0,0,2),(3,1,'Later/file',1,0,33188,0,3)".exec()?
+        let _ = sql"INSERT INTO xattrs(file_id,name,value_hex) VALUES(1,'user.note','6b657074'),(1,'user.bad','xyz'),(1,'com.apple.quarantine','30')".exec()?
+        let _ = sql"INSERT INTO discs(id,label,state,capacity,created_at) VALUES(1,'DISC-0001','verified',100,'')".exec()?
+        let _ = sql"INSERT INTO pieces(content_id,disc_id,part,parts,offset,length,disc_path,verified) VALUES(1,1,0,1,0,6,'a',1),(2,1,0,1,0,4,'b',1)".exec()?
+        record_skip(1, "Docs/latest", SkipKind.Link, "symbolic link to ../elsewhere", 0, 0)?
+        record_skip(1, "Links", SkipKind.Link, "symbolic link to ?", 0, 0)?
+        record_skip(1, "Later/link", SkipKind.Link, "symbolic link to file", 0, 0)?
+        std.sys.Fs.make_dir_all("/Volumes/DISC-0001")?
+        std.sys.Fs.write("/Volumes/DISC-0001/a", b"letter")?
+        std.sys.Fs.write("/Volumes/DISC-0001/b", b"fork")?
+        std.sys.Fs.make_dir_all("/out")?
+        let h = Home { root: "/home" }
+        let result = restore_files(h, "HDD-001", "Docs/", "/out")?
+        // The files are whole and checked, the fork stays the file the disc holds, and the
+        // result names each thing that did not come back.
+        assert std.sys.Fs.read_text("/out/Spoon Restore/Docs/letter")? == "letter"
+        assert std.sys.Fs.read_text("/out/Spoon Restore/Docs/letter.rsrcfork")? == "fork"
+        assert std.sys.Fs.read_link("/out/Spoon Restore/Docs/latest")? == "../elsewhere"
+        assert result.contains("verified 2 files") && result.contains("Also put back 1 link.")
+        for what in ["resource fork (1)", "attribute user.note (1)", "attribute user.bad (1)", "creation date (1)", "permissions (1)"] {
+            assert result.contains(what)
+        }
+        assert !result.contains("quarantine")
+        // A link with nothing behind it is reported, and a link alone is a restore...
+        assert restore_files(h, "HDD-001", "Links", "/out")?.contains("Not put back: link (1).")
+        assert restore_files(h, "HDD-001", "Docs/latest", "/out")?.contains("verified 0 files against the catalog in /out/Spoon Restore~case3. Also put back 1 link.")
+        // ...but not beside a file that is on no disc yet.
+        let later: Option<str> = try restore_files(h, "HDD-001", "Later/", "/out")
+        assert later is .None
+    }
+}
+
+/// A disk that keeps a file's attributes in a `._NAME` file beside it, as macOS does on exFAT.
+priv layer TwinMeta: FileMeta needs { std.sys.Fs } {
+    fn birth_ns(path: str) -> i64 {
+        let _ = path
+        0
+    }
+    fn xattrs(path: str) -> Vec<Xattr> {
+        let _ = path
+        []
+    }
+    fn set_xattr(path: str, name: str, value: [u8]) fails { std.sys.IoError } {
+        let _ = value
+        let kept = (try std.sys.Fs.read_text(twin_of(path))).ok() ?? ""
+        std.sys.write_text(twin_of(path), "$kept$name\n")?
+    }
+}
+
+test "on a disk that keeps attributes in ._ files, a restore changes no file it has checked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, sql.sqlite.Memory, TwinMeta, Operator.Auto } {
+        migrate()?
+        let photo = hash_bytes(b"photo").sha256
+        let twin = hash_bytes(b"twin").sha256
+        let _ = sql"INSERT INTO drives(id,label,source,state,added_at) VALUES(1,'HDD-001','/src','staged','')".exec()?
+        let _ = sql"INSERT INTO contents(id,sha256,blake3,size,disc_path,state) VALUES(1,$photo,'',5,'a','verified'),(2,$twin,'',4,'b','verified')".exec()?
+        // The drive was such a disk too: it held `._photo.jpg`, which the copy took as a file.
+        let _ = sql"""
+INSERT INTO files(id,drive_id,path,size,mtime_ns,mode,birth_ns,content_id) VALUES
+  (1,1,'photo.jpg',5,1,33188,0,1),
+  (2,1,'._photo.jpg',4,1,33188,0,2),
+  (3,1,'song',5,1,33188,0,1),
+  (4,1,'song.rsrcfork',4,1,0,0,2)
+""".exec()?
+        let _ = sql"INSERT INTO xattrs(file_id,name,value_hex) VALUES(1,'user.note','6b657074'),(3,'user.note','6b657074')".exec()?
+        let _ = sql"INSERT INTO discs(id,label,state,capacity,created_at) VALUES(1,'DISC-0001','verified',100,'')".exec()?
+        let _ = sql"INSERT INTO pieces(content_id,disc_id,part,parts,offset,length,disc_path,verified) VALUES(1,1,0,1,0,5,'a',1),(2,1,0,1,0,4,'b',1)".exec()?
+        std.sys.Fs.make_dir_all("/Volumes/DISC-0001")?
+        std.sys.Fs.write("/Volumes/DISC-0001/a", b"photo")?
+        std.sys.Fs.write("/Volumes/DISC-0001/b", b"twin")?
+        std.sys.Fs.make_dir_all("/out")?
+        let result = restore_files(Home { root: "/home" }, "HDD-001", "", "/out")?
+        let root = "/out/Spoon Restore"
+        // The restored `._photo.jpg` is as the catalog has it, and the result says its file
+        // went without attributes. A file with no such twin gets its attribute.
+        assert std.sys.Fs.read_text("$root/._photo.jpg")? == "twin"
+        assert std.sys.Fs.read_text("$root/._song")? == "user.note\n"
+        assert result.contains("attributes (1)") && !result.contains("attribute user.note")
+        // A fork stays the file the disc holds, and the probe for such a disk leaves nothing.
+        assert std.sys.Fs.read_text("$root/song.rsrcfork")? == "twin"
+        assert result.contains("resource fork (1)") && !result.contains("Also put back")
+        assert std.sys.Fs.list(root)?.len() == 5
     }
 }

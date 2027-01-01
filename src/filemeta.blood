@@ -14,12 +14,21 @@ pub service FileMeta {
     fn birth_ns(path: str) -> i64;
     /// Every extended attribute except the resource fork, which ingest copies as its own file.
     fn xattrs(path: str) -> Vec<Xattr>;
+    /// Sets the creation time of the file at `path` (never of a link's target). Fails where
+    /// the file system keeps none or does not let it be set.
+    fn set_birth(path: str, _ns: i64) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, path) }
+    /// Sets one extended attribute of the file at `path` (never of a link's target). Fails
+    /// where the file system takes none.
+    fn set_xattr(path: str, _name: str, _value: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, path) }
 }
 
-/// macOS's `listxattr` and `getxattr`. A `[u8]` argument passes as a pointer and a length.
+/// macOS's calls for extended attributes and for the attributes `utimensat` cannot set. A
+/// `[u8]` argument passes as a pointer and a length, a `@ptr` one as the pointer alone.
 pub shareable extern service XattrSys {
     @target(os = "macos") fn listxattr(path: std.ffi.CStr, mut names: [u8], options: i32) -> i64 fails { std.os.Errno } = "listxattr";
     @target(os = "macos") fn getxattr(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8], position: u32, options: i32) -> i64 fails { std.os.Errno } = "getxattr";
+    @target(os = "macos") fn setxattr(path: std.ffi.CStr, name: std.ffi.CStr, value: [u8], position: u32, options: i32) -> i32 fails { std.os.Errno } = "setxattr";
+    @target(os = "macos") fn setattrlist(path: std.ffi.CStr, @ptr attrs: [u8], values: [u8], options: u32) -> i32 fails { std.os.Errno } = "setattrlist";
 }
 
 /// Do not follow a symbolic link.
@@ -52,7 +61,49 @@ pub layer FileMeta.Live: FileMeta needs { std.os.Libc, XattrSys } {
         }
         out
     }
+    fn set_birth(path: str, ns: i64) fails { std.sys.IoError } {
+        if !std.os.macos() { fail std.sys.io_of(std.os.ENOTSUP, path) }
+        // `struct attrlist` asking for the creation time alone, then a `struct timespec`.
+        let attrs = std.bytes.Bytes.new()
+        attrs.push_u16_le(ATTR_BIT_MAP_COUNT)
+        attrs.push_u16_le(0u16)
+        attrs.push_u32_le(ATTR_CMN_CRTIME)
+        for _ in 0..4u64 { attrs.push_u32_le(0u32) }
+        let billion: i64 = 1_000_000_000
+        let sec = if ns >= 0 || ns % billion == 0 { ns / billion } else { ns / billion - 1 }
+        let when = std.bytes.Bytes.new()
+        // Two's complement for a time before 1970.
+        when.push_u64_le(if sec < 0 { std.u64.MAX - (-(sec + 1)).to_u64() } else { sec.to_u64() })
+        when.push_u64_le((ns - sec * billion).to_u64())
+        provide { Arena } {
+            try {
+                let cpath = std.ffi.CStr.from_str(path)?
+                let _ = XattrSys.setattrlist(cpath, attrs.view_of(), when.view_of(), FSOPT_NOFOLLOW)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+                _ => fail std.sys.io(std.sys.IoKind.Invalid, path),
+            }
+        }
+    }
+    fn set_xattr(path: str, name: str, value: [u8]) fails { std.sys.IoError } {
+        if !std.os.macos() { fail std.sys.io_of(std.os.ENOTSUP, path) }
+        provide { Arena } {
+            try {
+                let cpath = std.ffi.CStr.from_str(path)?
+                let cname = std.ffi.CStr.from_str(name)?
+                let _ = XattrSys.setxattr(cpath, cname, value, 0u32, XATTR_NOFOLLOW)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+                _ => fail std.sys.io(std.sys.IoKind.Invalid, path),
+            }
+        }
+    }
 }
+
+/// `ATTR_BIT_MAP_COUNT`, `ATTR_CMN_CRTIME` and `FSOPT_NOFOLLOW` of `setattrlist`.
+const ATTR_BIT_MAP_COUNT: u16 = 5
+const ATTR_CMN_CRTIME: u32 = 512
+const FSOPT_NOFOLLOW: u32 = 1
 
 /// `ERANGE`: the buffer was too small.
 const ERANGE: i32 = 34
@@ -126,5 +177,42 @@ pub layer FileMeta.None: FileMeta {
     fn xattrs(path: str) -> Vec<Xattr> {
         let _ = path
         []
+    }
+}
+
+/// A file's attributes without the one macOS may add by itself to a file a test makes.
+priv fn own_xattrs(path: str) -> Vec<Xattr> needs { FileMeta } {
+    let out: Vec<Xattr> = []
+    for x in FileMeta.xattrs(path) { if x.name != "com.apple.provenance" { out.push(x.clone()) } }
+    out
+}
+
+test "a creation date and an attribute set on a file read back, and neither follows a link" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.os.Libc, XattrSys, FileMeta.Live } {
+        let t = std.r#test.TempDir.with_prefix("spoon-meta")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = "${t.path()}/letter"
+        std.sys.write_text(file, "dear")?
+        // 1999-12-31, before the file's own dates, and a time before 1970 with a fraction.
+        for ns in [946_598_400_123_000_000i64, -86_399_500_000_000i64] {
+            FileMeta.set_birth(file, ns)?
+            assert FileMeta.birth_ns(file) == ns
+        }
+        FileMeta.set_xattr(file, "com.apple.metadata:_kMDItemUserTags", b"tags")?
+        FileMeta.set_xattr(file, "user.empty", b"")?
+        let set = [
+            Xattr { name: "com.apple.metadata:_kMDItemUserTags", hex: "74616773" },
+            Xattr { name: "user.empty", hex: "" },
+        ]
+        assert own_xattrs(file) == set
+        // Set on a link, they change the link or nothing, never the file it names.
+        let link = "${t.path()}/link"
+        std.sys.Fs.symlink(file, link)?
+        let born = FileMeta.birth_ns(file)
+        let _ = try FileMeta.set_xattr(link, "user.link", b"x")
+        let _ = try FileMeta.set_birth(link, 86_400_000_000_000)
+        assert own_xattrs(file) == set && FileMeta.birth_ns(file) == born
+        assert (try FileMeta.set_birth("${t.path()}/missing", 0)) is .Err(_)
     }
 }

@@ -352,6 +352,18 @@ priv fn add_fork(mut out: Scan, mut taken: Set<str>, rel: str, store: str, abs: 
     out.files.push(Entry { rel: "$rel$suffix", store: s, src: fork, size: st.len, mtime_ns, mode: 0 })
 }
 
+/// The path of the file whose resource fork the name `rel` would be: `rel` without
+/// `.rsrcfork`, or without `.rsrcfork~fork2` and the like. `.None` for any other name.
+pub fn fork_owner(rel: str) -> Option<str> {
+    let name = rel.clone()
+    let parts = rel.split("~fork")
+    let n = parts[parts.len() - 1]
+    if parts.len() > 1 && (try std.num.parse_u64(n)).ok() is .Some(_) { name = rel[..rel.len() - n.len() - 5].clone() }
+    if !name.ends_with(FORK_SUFFIX) { return .None }
+    let file: str = name[..name.len() - FORK_SUFFIX.len()].clone()
+    if file.is_empty() || file.ends_with("/") { .None } else { .Some(file) }
+}
+
 priv fn size_of(st: Result<std.sys.Stat, std.sys.IoError>) -> u64 {
     match st { .Ok(s) => s.len, .Err(_) => 0 }
 }
