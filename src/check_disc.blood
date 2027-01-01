@@ -43,9 +43,9 @@ priv fn check_mounted(label: str, mount: str, meta: str) -> u64 needs { std.sys.
     let dir = run_ok("/usr/bin/mktemp", ["-d"])?.trim().clone()
     defer discard_snapshot(dir)
     let file = "$dir/catalog.sqlite"
-    let data = try std.compress.gzip.decompress(std.sys.Fs.read("$mount/catalog.sqlite.gz")?, 16u64 << 30)
-    let .Ok(bytes) = move data else { fail Stop { reason: "$label: the catalog could not be decompressed." } }
-    std.sys.Fs.write(file, bytes)?
+    try {
+        let _ = gunzip_file("unpack $label's catalog", "$mount/catalog.sqlite.gz", file, CATALOG_MAX)?
+    } catch { _ => fail Stop { reason: "$label: the catalog could not be decompressed." } }
     // SQLite creates WAL sidecars even for integrity_check on these snapshots.
     let check = run_ok("/usr/bin/sqlite3", [file.clone(), "PRAGMA integrity_check"])?
     if check.trim() != "ok" { fail Stop { reason: "$label: the catalog failed SQLite's integrity check." } }

@@ -65,7 +65,7 @@ pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite
     let catalog_copy = std.path.join(src, "catalog.sqlite.gz")
     write_inventory(inventory, d.label)?
     std.sys.write_text(readme_path, readme(d.label, placed, now_text()))?
-    let (raw, gz) = copy_catalog(h, catalog_copy)?
+    let (raw, gz) = copy_catalog(h, d.label, catalog_copy)?
     set_catalog_sizes(d.id, raw, gz)?
     let meta = ""
     for name in ["README.txt", "INVENTORY.tsv", "XATTRS.tsv", "catalog.sqlite.gz"] {
@@ -445,26 +445,60 @@ pub fn write_inventory(path: str, label: str) needs { sql.Db, std.sys.Fs } fails
 
 /// Copies the catalog, compressed, onto the disc, and checks the copy with Apple's own sqlite3.
 /// Returns the catalog's size and its gzipped copy's.
-priv fn copy_catalog(h: Home, to: str) -> (u64, u64) needs { sql.Db, sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ToolError, Stop } {
+///
+/// The catalog is never held in memory: a catalog of millions of files is gigabytes, and held
+/// whole, packed and unpacked, it took twice its size. Its snapshot goes to a file beside the
+/// disc's folder, and is packed from there a piece at a time.
+priv fn copy_catalog(h: Home, label: str, to: str) -> (u64, u64) needs { sql.Db, sql.sqlite.Sqlite, Burner, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, ToolError, Stop } {
     let file = h.catalog()
     if !std.sys.Fs.exists(file)? { return (0, 0) }
-    let bytes = catalog_snapshot(file)?
-    let raw = bytes.len()
-    let packed = std.compress.gzip.compress(bytes)
-    let gz = packed.len()
-    std.sys.Fs.write(to, packed)?
+    let snapshot = "${std.path.parent(to) ?? to.clone()}.catalog-snapshot.sqlite"
+    defer { let _ = try std.sys.Fs.remove(snapshot) }
+    let raw = catalog_snapshot(file, snapshot)?
+    let gz = gzip_file("pack the catalog for $label", snapshot, to)?
+    // The check unpacks the copy beside it: not two whole catalogs at once.
+    let _ = try std.sys.Fs.remove(snapshot)
     Burner.check_catalog(to)?
     (raw, gz)
+}
+
+/// Packs `from` into the gzip file `to` a piece at a time. Each piece is a gzip member of its
+/// own, and members one after another are one gzip file: `gunzip`, and Spoon (`gunzip_file`,
+/// and every version before it), unpack them as the whole. Returns the packed size.
+priv fn gzip_file(what: str, from: str, to: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let src = std.sys.Fs.open(from, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move src)
+    let dst = std.sys.Fs.open(to, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move dst)
+    let meter = Progress.start(what, std.sys.Fs.stat(from)?.len, true)
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let packed: Vec<u8> = []
+    let total: u64 = 0
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(src, mut buf)?
+        // An empty file still packs to a gzip file.
+        if n == 0 && total > 0 { break }
+        packed.clear()
+        let _ = std.compress.gzip.compress_into(buf.view_of(), mut packed)
+        std.sys.Fs.write_all(dst, packed)?
+        total += packed.len()
+        meter.add(n)
+        if n == 0 { break }
+    }
+    meter.finish("packed the catalog into ${fmt_bytes(total)}")
+    total
 }
 
 /// A write-ahead log that holds no commit is empty, or only its header.
 priv const WAL_HEADER: u64 = 32
 
-/// The catalog file's bytes as of one moment. The write-ahead log is folded into the main file
-/// first (and must fold in completely), and the file is read with the catalog's write lock
-/// held: a copy running alongside commits every couple of seconds, and a commit folded into
-/// the file while it is being read would leave a copy that is part old and part new.
-priv fn catalog_snapshot(file: str) -> Vec<u8> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Stop } {
+/// Copies the catalog file's bytes as of one moment to `to`; returns their number. The
+/// write-ahead log is folded into the main file first (and must fold in completely), and the
+/// file is read with the catalog's write lock held: a copy running alongside commits every
+/// couple of seconds, and a commit folded into the file while it is being read would leave a
+/// copy that is part old and part new.
+priv fn catalog_snapshot(file: str, to: str) -> u64 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Stop } {
     for _ in 0..60 {
         let st = try sql.sqlite.Sqlite.wal_checkpoint_mode(sql.sqlite.CheckpointMode.Truncate)
         let folded = match st { .Ok(c) => c.busy == 0 && c.log == c.checkpointed, .Err(_) => false }
@@ -472,7 +506,9 @@ priv fn catalog_snapshot(file: str) -> Vec<u8> needs { sql.Db, sql.sqlite.Sqlite
             if (try sql.Db.begin(sql.TxMode.Immediate)) is .Ok(tx) {
                 // A commit between the checkpoint and the lock sits in the log, not the file.
                 let quiet = match try std.sys.Fs.stat("$file-wal") { .Ok(w) => w.len <= WAL_HEADER, .Err(e) => e.kind is .NotFound }
-                let got: Option<Result<Vec<u8>, std.sys.IoError>> = if quiet { .Some(try std.sys.Fs.read(file)) } else { .None }
+                // On APFS the copy shares the file's blocks, so the lock is held for a moment.
+                let _ = try std.sys.Fs.remove(to)
+                let got: Option<Result<u64, std.sys.IoError>> = if quiet { .Some(try std.sys.Fs.copy_file(file, to)) } else { .None }
                 let _ = try sql.Db.rollback(tx)
                 if move got is .Some(r) { return r? }
             }
@@ -590,9 +626,8 @@ test "the catalog copy for a disc is one moment's catalog, even while a copy com
                     }
                 }
                 for _ in 0..25 {
-                    let taken = try { catalog_snapshot(file)? } catch { _ => Vec<u8>.new() }
                     let _ = try std.sys.Fs.remove(copy)
-                    let _ = try std.sys.Fs.write(copy, taken)
+                    let _ = try { catalog_snapshot(file, copy)? } catch { _ => 0 }
                     // A copy that will not open is as bad as one that is part old and part new.
                     let apart: Option<i64> = try {
                         provide { sql.sqlite.Open(copy, .{}) } {
@@ -609,5 +644,42 @@ test "the catalog copy for a disc is one moment's catalog, even while a copy com
         let commits = provide { sql.sqlite.Open(file, .{}) } { sql"SELECT n FROM pair WHERE id = 1".scalar<i64>()? }
         assert commits >= 25
         assert torn == 0
+    }
+}
+
+test "a catalog copy packed a piece at a time unpacks to the same bytes, here and with one read as older versions do" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        // More than two pieces, and not a whole number of them.
+        let raw: Vec<u8> = Vec.filled(2 * COPY_CHUNK + 12_345, 0)
+        for i in 0..raw.len() { raw[i] = (i * 31 % 251 + i / 65_521).to_u8() }
+        std.sys.Fs.write("/raw", raw)?
+        let gz = gzip_file("pack", "/raw", "/copy.gz")?
+        let packed = std.sys.Fs.read("/copy.gz")?
+        assert gz == packed.len() && gz < raw.len()
+        assert gunzip_file("unpack", "/copy.gz", "/back", 1u64 << 30)? == raw.len()
+        assert std.sys.Fs.read("/back")? == raw
+        assert std.compress.gzip.decompress(packed, 1u64 << 30)? == raw
+        // A copy cut short, a copy with a changed byte and a copy too big to unpack all fail.
+        std.sys.Fs.write("/short.gz", packed[..gz - 9].to_vec())?
+        let short: Option<u64> = try gunzip_file("unpack", "/short.gz", "/back", 1u64 << 30)
+        assert short is .None
+        let bad = packed.clone()
+        bad[gz / 2] = bad[gz / 2] ^ 0x55
+        std.sys.Fs.write("/bad.gz", bad)?
+        let changed: Option<u64> = try gunzip_file("unpack", "/bad.gz", "/back", 1u64 << 30)
+        assert changed is .None
+        let big: Option<u64> = try gunzip_file("unpack", "/copy.gz", "/back", COPY_CHUNK)
+        assert big is .None
+        // Bytes that are not gzip where the second piece's member should begin fail too.
+        let first = std.compress.gzip.compress(raw[..COPY_CHUNK].to_vec()).len()
+        let broken = packed.clone()
+        for i in first..first + 4 { broken[i] = 0x55 }
+        std.sys.Fs.write("/broken.gz", broken)?
+        let later: Option<u64> = try gunzip_file("unpack", "/broken.gz", "/back", 1u64 << 30)
+        assert later is .None
+        // An empty catalog file still packs to a gzip file.
+        std.sys.Fs.write("/none", [])?
+        let _ = gzip_file("pack", "/none", "/none.gz")?
+        assert gunzip_file("unpack", "/none.gz", "/back", 1u64 << 30)? == 0
     }
 }

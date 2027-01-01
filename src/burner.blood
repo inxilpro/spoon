@@ -68,21 +68,69 @@ pub fn raw_sha256(label: str, device: str, bytes: u64) -> str needs { std.sys.Fs
 /// 4 MiB: a whole number of 2048-byte blocks.
 const RAW_CHUNK: u64 = 4_194_304
 
+/// The most a disc's catalog copy may unpack to: 1 TiB, far past any catalog, so only a copy
+/// that is not a catalog is refused for its size.
+pub const CATALOG_MAX: u64 = 1u64 << 40
+
 /// Unpacks a gzipped catalog copy and runs `PRAGMA integrity_check` on it with macOS's own
 /// sqlite3, a different SQLite engine from the one that wrote it.
-pub fn sqlite3_check(gz: str) needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+pub fn sqlite3_check(gz: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ToolError } {
     // Outside the disc's folder, since sqlite3 may leave -wal and -shm files beside it.
     let tmp = "${std.path.parent(gz) ?? gz.clone()}.catalog-check.sqlite"
     try {
-        let bytes = std.compress.gzip.decompress(std.sys.Fs.read(gz)?, 1u64 << 40)?
-        std.sys.Fs.write(tmp, bytes)?
-    } catch { _ => fail ToolError { tool: "catalog copy", detail: "$gz does not unpack" } }
+        let _ = gunzip_file("check the catalog copy", gz, tmp, CATALOG_MAX)?
+    } catch { _ => {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail ToolError { tool: "catalog copy", detail: "$gz does not unpack" }
+    } }
     let out = try run_tool("/usr/bin/sqlite3", [tmp.clone(), "PRAGMA integrity_check"])
     for f in [tmp.clone(), "$tmp-wal", "$tmp-shm"] { let _ = try std.sys.Fs.remove(f) }
     let o = out?
     if o.status != (std.sys.Exit.Code { code: 0 }) || o.stdout.trim() != "ok" {
         fail ToolError { tool: "sqlite3 integrity_check", detail: "the catalog copy is not sound: ${o.stdout.trim()} ${o.stderr.trim()}" }
     }
+}
+
+/// Unpacks the gzip file `gz` into `to` a piece at a time, so a catalog copy of gigabytes is
+/// never held in memory. A file of several gzip members, as `gzip_file` writes, unpacks as
+/// one. Fails when it is not gzip, is cut short, fails its checksum, or unpacks to more than
+/// `max_out` bytes. Returns the unpacked size.
+pub fn gunzip_file(what: str, gz: str, to: str, max_out: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let src = std.sys.Fs.open(gz, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move src)
+    let dst = std.sys.Fs.open(to, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move dst)
+    let meter = Progress.start(what, std.sys.Fs.stat(gz)?.len, true)
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out })
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let out: Vec<u8> = []
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(src, mut buf)?
+        if n == 0 { break }
+        // The decoder takes the piece in, and gives out what it unpacks to a step at a time.
+        let at: u64 = 0
+        loop {
+            let (took, made) = d.push_bounded(buf.view_of()[at..], COPY_CHUNK, mut out)?
+            at += took
+            if made > 0 {
+                std.sys.Fs.write_all(dst, out)?
+                out.clear()
+            }
+            if took == 0 && made == 0 { break }
+        }
+        // Never go on past bytes the decoder would not take: the copy would unpack short.
+        if at < n { fail std.sys.io(std.sys.IoKind.Invalid, gz) }
+        meter.add(n)
+    }
+    loop {
+        let made = d.finish_bounded(COPY_CHUNK, mut out)?
+        if made == 0 { break }
+        std.sys.Fs.write_all(dst, out)?
+        out.clear()
+    }
+    meter.finish("unpacked ${fmt_bytes(d.bytes_out())}")
+    d.bytes_out()
 }
 
 priv fn tool(what: str, e: std.sys.IoError) -> ToolError {
