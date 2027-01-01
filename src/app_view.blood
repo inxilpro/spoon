@@ -414,7 +414,7 @@ priv fn draw_ready(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if !a.ov.pending.is_empty() {
         v.text("pending", "${a.ov.pending} is waiting to be burned and checked.", k.hero)
         spoon.kit.button(mut v, "resume", "Continue with ${a.ov.pending}", primary(busy), Msg.Burn(false))
-        if a.ov.pending_state == "planned" || a.ov.pending_state == "built" {
+        if a.ov.pending_state == DISC_PLANNED || a.ov.pending_state == DISC_BUILT {
             v.text("undo-n", "Not burned yet. Putting it back deletes its image and keeps its files in the queue until there is a full disc's worth; nothing is copied again.", lk.muted)
             spoon.kit.button(mut v, "undo", "Put ${a.ov.pending} Back in the Queue", secondary(a.maintenance_busy() || a.burn.active), Msg.Requeue(a.ov.pending.clone()))
         }
@@ -491,17 +491,17 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     spoon.kit.cell_text(mut v, "disc", cols[0], d.label, k.strong)
                     spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(d.used.to_u64()), k.body)
                     spoon.kit.cell(mut v, "state", cols[2]) { mut v =>
-                        if d.state == "verified" {
+                        if d.state == DISC_VERIFIED {
                             spoon.kit.status(mut v, k, "s", short_time(d.at), .Good)
-                        } else if d.state == "coaster" {
+                        } else if d.state == DISC_COASTER {
                             spoon.kit.status(mut v, k, "s", "Set aside · ${short_time(d.at)}", .Bad)
                         } else {
                             spoon.kit.status(mut v, k, "s", "${sentence(d.state)} · ${short_time(d.at)}", .Plain)
                         }
                         if !d.recheck.is_empty() { v.text("check", d.recheck, if d.recheck.starts_with("Check failed") { lk.bad } else { lk.good }) }
-                        if d.state == "coaster" && !d.note.is_empty() { v.text("note", d.note, lk.mono) }
+                        if d.state == DISC_COASTER && !d.note.is_empty() { v.text("note", d.note, lk.mono) }
                     }
-                    if d.state == "verified" {
+                    if d.state == DISC_VERIFIED {
                         v.row("actions", ui.Box { w: cols[3].w, gap: 8.0, align: .Center, justify: .End }) { mut v =>
                             spoon.kit.button(mut v, "verify", "Verify", small(a.optical_busy()), Msg.CheckDisc(d.label.clone()))
                             print_button(a, mut v, "print", Msg.PrintLabel(d.label.clone()))
@@ -509,7 +509,7 @@ priv fn draw_discs(a: App, mut v: ui.View<Msg>, lk: Looks) {
                         }
                     }
                 }
-                if d.state == "verified" && a.confirm_lost == d.label {
+                if d.state == DISC_VERIFIED && a.confirm_lost == d.label {
                     v.col("lost-${d.label}", ui.Box { gap: 10.0, style: lk.warn }) { mut v =>
                         v.text("t", "Mark ${d.label} lost or damaged?", lk.big)
                         v.text("b", "Do this only when the disc is gone or no longer reads. Files that are on no other verified disc will show as not archived, and Spoon will ask you to connect their drives and archive them again for a new disc. This cannot be undone.", lk.body)
@@ -875,19 +875,22 @@ priv fn draw_drive_group(a: App, host: str, mut v: ui.View<Msg>, lk: Looks, full
                 let copying = a.copies.any(|c| !c.running.is_empty() && c.source == vol.path)
                 spoon.kit.cell_two(mut v, k, "n", cols[0], vol.name, vol.detail, lk.k.strong)
                 v.col("st", ui.Box { w: cols[1].w, gap: 2.0 }) { mut v =>
-                    let note = if !vol.problem.is_empty() { "Spoon cannot archive this: ${vol.problem}" } else if copying { vol.label.clone() } else { match vol.state {
-                        "" => "Not archived yet",
-                        "ingesting" => "${vol.label}: not finished. Archive it again to resume or retry missing files.",
-                        "backed_up" => "${vol.label}: every copied file is on verified discs",
-                        _ => "${vol.label}: copied, waiting for discs",
-                    } }
+                    let note = if !vol.problem.is_empty() { "Spoon cannot archive this: ${vol.problem}" } else if copying { vol.label.clone() } else if vol.state == "" {
+                        "Not archived yet"
+                    } else if vol.state == DRIVE_INGESTING {
+                        "${vol.label}: not finished. Archive it again to resume or retry missing files."
+                    } else if vol.state == DRIVE_BACKED_UP {
+                        "${vol.label}: every copied file is on verified discs"
+                    } else {
+                        "${vol.label}: copied, waiting for discs"
+                    }
                     let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
-                    v.text("state", if left > 0 { "$note · ${count(left, "item")} you skipped" } else { note.clone() }, if !vol.problem.is_empty() { lk.bad } else if vol.state == "backed_up" && !copying { lk.good } else { lk.muted })
+                    v.text("state", if left > 0 { "$note · ${count(left, "item")} you skipped" } else { note.clone() }, if !vol.problem.is_empty() { lk.bad } else if vol.state == DRIVE_BACKED_UP && !copying { lk.good } else { lk.muted })
                     let cv = a.companion
                     if !vol.host.is_empty() && !cv.said.is_empty() && cv.said_uuid == vol.uuid { v.text("said", cv.said, if cv.said_ok { lk.good } else { lk.bad }) }
                 }
                 // A copied drive can be archived again to copy what was skipped.
-                let again = vol.state != "" && vol.state != "ingesting"
+                let again = vol.state != "" && vol.state != DRIVE_INGESTING
                 let left = if vol.label.is_empty() { 0 } else { a.picked_on(vol.label) }
                 v.row("act", ui.Box { w: cols[2].w, gap: 8.0, align: .Center, justify: .End }) { mut v =>
                     if !vol.label.is_empty() && a.picked != vol.path { print_button(a, mut v, "print", Msg.PrintLabel(vol.label.clone())) }
@@ -903,7 +906,7 @@ priv fn draw_drive_group(a: App, host: str, mut v: ui.View<Msg>, lk: Looks, full
             }
             if a.picked == vol.path {
                 v.col("pick", ui.Box { gap: 10.0, style: lk.inset }) { mut v =>
-                    let again = vol.state != "" && vol.state != "ingesting"
+                    let again = vol.state != "" && vol.state != DRIVE_INGESTING
                     if again {
                         v.text("ph", "Spoon scans ${vol.name} again and shows what you skipped last time, still ticked. Untick anything you want after all, and Spoon copies just that.", lk.body)
                     } else {
@@ -1088,7 +1091,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     spoon.kit.one_line(mut v, "t", false, f.name, k.body)
                 }
                 spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(f.size.to_u64()), k.body)
-                spoon.kit.cell_text(mut v, "state", cols[2], sentence(where_text(f.state, f.discs)), if f.state == "verified" { k.body } else { k.muted })
+                spoon.kit.cell_text(mut v, "state", cols[2], sentence(where_text(f.state, f.discs)), if f.state == CONTENT_VERIFIED { k.body } else { k.muted })
                 v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => file_action(a, mut v, f.state, f.stage, a.drive_label, "${a.folder}${f.name}") }
             }
         } else {
@@ -1126,7 +1129,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
 
 /// A file's action: restore it from its discs, or show its staged copy while it has one.
 priv fn file_action(a: App, mut v: ui.View<Msg>, state: str, stage: str, drive: str, path: str) {
-    if state == "verified" {
+    if state == CONTENT_VERIFIED {
         restore_button(a, mut v, "Restore…", drive, path)
     } else if !stage.is_empty() {
         spoon.kit.button(mut v, "finder", "Show in Finder", small(false), Msg.RevealStaged(stage.clone()))
@@ -1177,7 +1180,7 @@ priv fn draw_drive_table(a: App, mut v: ui.View<Msg>, lk: Looks) {
             spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(d.bytes.to_u64()), k.body)
             spoon.kit.cell_text(mut v, "files", cols[2], count_number(d.files), k.body)
             spoon.kit.cell(mut v, "state", cols[3]) { mut v =>
-                spoon.kit.status(mut v, k, "s", sentence(drive_state_text(d.state)), if d.state == "backed_up" { .Good } else { .Plain })
+                spoon.kit.status(mut v, k, "s", sentence(drive_state_text(d.state)), if d.state == DRIVE_BACKED_UP { .Good } else { .Plain })
             }
             spoon.kit.cell_text(mut v, "problems", cols[4], if problems[i] == 0 { "–" } else { count_number(problems[i]) }, if problems[i] == 0 { k.muted } else { k.bad })
             spoon.kit.cell_text(mut v, "left", cols[5], if left[i] == 0 { "–" } else { count_number(left[i]) }, if left[i] == 0 { k.muted } else { k.warn })
@@ -1251,7 +1254,7 @@ priv fn draw_tree(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 spoon.kit.cell_text(mut v, "files", cols[1], count_number(m.files), k.body)
                 spoon.kit.cell_text(mut v, "size", cols[2], fmt_bytes(m.bytes.to_u64()), k.body)
                 spoon.kit.cell(mut v, "state", cols[3]) { mut v =>
-                    spoon.kit.status(mut v, k, "s", sentence(drive_state_text(d.state)), if d.state == "backed_up" { .Good } else { .Plain })
+                    spoon.kit.status(mut v, k, "s", sentence(drive_state_text(d.state)), if d.state == DRIVE_BACKED_UP { .Good } else { .Plain })
                 }
                 v.system_symbol("go", "chevron.right", 12.0, 12.0, 1u8, .Color { color: rgb(spoon.kit.TERTIARY) })
             }
@@ -1288,7 +1291,7 @@ priv fn draw_tree(a: App, mut v: ui.View<Msg>, lk: Looks) {
                     spoon.kit.one_line(mut v, "t", false, f.name, if skip { k.muted } else { k.body })
                 }
                 spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(f.size.to_u64()), k.body)
-                spoon.kit.cell_text(mut v, "state", cols[2], sentence(where_text(f.state, f.discs)), if f.state == "verified" { k.body } else if skip { lk.skip } else { k.muted })
+                spoon.kit.cell_text(mut v, "state", cols[2], sentence(where_text(f.state, f.discs)), if f.state == CONTENT_VERIFIED { k.body } else if skip { lk.skip } else { k.muted })
                 v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => file_action(a, mut v, f.state, f.stage, label, "${a.tree_folder}${f.name}") }
             }
         }
@@ -1330,7 +1333,7 @@ priv fn draw_hits(a: App, mut v: ui.View<Msg>, lk: Looks) {
                 spoon.kit.cell_two(mut v, k, "path", cols[0], std.path.file_name(h.path) ?? h.path.clone(), "${h.drive}/${parent_prefix(h.path)}$when", k.body)
                 spoon.kit.cell_text(mut v, "size", cols[1], fmt_bytes(h.size.to_u64()), k.body)
                 spoon.kit.cell(mut v, "location", cols[2]) { mut v =>
-                    spoon.kit.status(mut v, k, "s", sentence(where_text(h.state, h.discs)), if h.state == "verified" { .Good } else if h.state.starts_with("skip:") { .Warn } else { .Plain })
+                    spoon.kit.status(mut v, k, "s", sentence(where_text(h.state, h.discs)), if h.state == CONTENT_VERIFIED { .Good } else if h.state.starts_with("skip:") { .Warn } else { .Plain })
                 }
                 v.row("act", ui.Box { w: cols[3].w, justify: .End }) { mut v => file_action(a, mut v, h.state, h.stage, h.drive, h.path) }
             }
@@ -1791,11 +1794,14 @@ pub fn short_time(at: str) -> str {
 }
 
 pub fn drive_state_text(state: str) -> str {
-    match state {
-        "ingesting" => "partly copied",
-        "staged" => "copied, waiting for discs",
-        "backed_up" => "on verified discs",
-        _ => state.clone(),
+    if state == DRIVE_INGESTING {
+        "partly copied"
+    } else if state == DRIVE_STAGED {
+        "copied, waiting for discs"
+    } else if state == DRIVE_BACKED_UP {
+        "on verified discs"
+    } else {
+        state.clone()
     }
 }
 

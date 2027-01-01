@@ -66,7 +66,7 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str], everywhere:
     finish_renames(h)?
     let _ = adopt_moved_home(h)?
     let .Some(d) = find_drive(label)? else { fail Stop { reason: "No drive is labelled $label." } }
-    if d.state == "ingesting" {
+    if d.state == DRIVE_INGESTING {
         fail Stop { reason: "$label is still being copied. Finish its copy (or accept its copy problems) before checking its staging." }
     }
     let did = d.id
@@ -148,7 +148,7 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str], everywhere:
     let wide: Set<i64> = Set.new()
     let theirs: Vec<Unstaged> = []
     for r in gone {
-        let open = r.state == "queued" && r.pieces == 0 && !r.waiting
+        let open = r.state == CONTENT_QUEUED && r.pieces == 0 && !r.waiting
         let rest: Vec<UnstagedRow> = others.lookup(r.content_id) ?? []
         if open && rest.is_empty() {
             out.skipped_bytes += r.size
@@ -157,7 +157,7 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str], everywhere:
         }
         let copying = ""
         for o in rest {
-            if copying.is_empty() && drives.lookup(o.drive_id) is .Some(x) && x.state == "ingesting" { copying = x.label.clone() }
+            if copying.is_empty() && drives.lookup(o.drive_id) is .Some(x) && x.state == DRIVE_INGESTING { copying = x.label.clone() }
         }
         if open && copying.is_empty() {
             out.everywhere_bytes += r.size
@@ -174,7 +174,7 @@ pub fn skip_unstaged(h: Home, label: str, accept: bool, only: [str], everywhere:
         }
         let why = if open {
             "${held_by(rest)}, which still needs them, and $copying is still being copied"
-        } else if r.state == "packed" && !r.waiting && !part_verified(r.content_id)? {
+        } else if r.state == CONTENT_PACKED && !r.waiting && !part_verified(r.content_id)? {
             "it is planned for a disc that is not burned yet. Put that disc back in the queue, then check again"
         } else {
             "part of it is on a verified disc already, so it stays archived"
@@ -269,7 +269,7 @@ priv fn take_out(h: Home, label: str, did: i64, rows: [UnstagedRow], locks: [str
         let other = locks[i].clone()
         let lock = rename_lock(h, drive_lock(other), "Spoon is working on $other. Nothing was skipped. Skip on all drives once that finishes.")?
         defer std.sys.Fs.Lock.release(move lock)
-        if find_drive(other)? is .Some(o) && o.state == "ingesting" {
+        if find_drive(other)? is .Some(o) && o.state == DRIVE_INGESTING {
             fail Stop { reason: "$other is still being copied. Nothing was skipped. Skip on all drives once its copy finishes." }
         }
         return take_out(h, label, did, rows, locks, i + 1)?
@@ -376,7 +376,7 @@ priv fn take_out(h: Home, label: str, did: i64, rows: [UnstagedRow], locks: [str
 }
 
 priv fn part_verified(content_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $content_id AND (p.verified = 1 OR d.state = 'verified')".scalar<i64>()? > 0
+    sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $content_id AND (p.verified = 1 OR d.state = $DISC_VERIFIED)".scalar<i64>()? > 0
 }
 
 /// The pick marks for files deleted from staging: a folder whose every catalogued file is

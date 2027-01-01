@@ -626,7 +626,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             for v in a.volumes {
                 if v.path == a.picked {
                     mine = v.label.clone()
-                    again = v.state != "" && v.state != "ingesting"
+                    again = v.state != "" && v.state != DRIVE_INGESTING
                 }
             }
             for d in a.ov.drives {
@@ -2036,7 +2036,7 @@ pub fn drive_menu(a: App) -> Vec<DriveAction> {
     if a.listing.unread_mark > 0 && !a.problems_shown() { items.push(.Problems) }
     let state = ""
     for d in a.ov.drives { if d.id == a.drive_id { state = d.state.clone() } }
-    if state != "backed_up" { items.push(.Staging) }
+    if state != DRIVE_BACKED_UP { items.push(.Staging) }
     items
 }
 

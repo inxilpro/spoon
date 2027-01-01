@@ -322,7 +322,7 @@ priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.
         // Settlement commits before deleting the files. Give cleanup a turn, but do not wait
         // forever for a nearly 750 GB file that won't fit even after the last disc. Another
         // copy still copying a file, or not yet waiting, can still queue more for discs.
-        let queued = sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ('queued','packed'))".scalar<i64>()? == 0
+        let queued = sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ($CONTENT_QUEUED,$CONTENT_PACKED))".scalar<i64>()? == 0
         let (idle, room) = std.sync.Shared.with_mutex<Ledger, (bool, u64)>(ledger, |mut l: Ledger| -> (bool, u64) {
             (l.inflight() == 0 && l.queue.len() >= l.copying.len(), l.room)
         })
@@ -336,11 +336,11 @@ priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.
         empty = nothing
         let note = "Waiting for space for ${e.rel} (${fmt_bytes(e.size)}). Burn full discs to free room; if the queue cannot fill a disc, choose Burn everything queued now. Spoon uses ${fmt_bytes(used)} of 1 TB; 250 GB reserved for burning.${kept_note(h, free)}"
         // Poll the small disc table, not millions of staged paths, during a long burn.
-        let verified = sql"SELECT count(*) FROM discs WHERE state = 'verified'".scalar<i64>()?
+        let verified = sql"SELECT count(*) FROM discs WHERE state = $DISC_VERIFIED".scalar<i64>()?
         for _ in 0..20 {
             Operator.wait_space(note)?
-            if nothing || sql"SELECT count(*) FROM discs WHERE state = 'verified'".scalar<i64>()? != verified { break }
-            if sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ('queued','packed'))".scalar<i64>()? == 1 { break }
+            if nothing || sql"SELECT count(*) FROM discs WHERE state = $DISC_VERIFIED".scalar<i64>()? != verified { break }
+            if sql"SELECT NOT EXISTS(SELECT 1 FROM contents WHERE state IN ($CONTENT_QUEUED,$CONTENT_PACKED))".scalar<i64>()? == 1 { break }
         }
     }
 }
@@ -420,13 +420,13 @@ priv layer SmallVolume: std.sys.Process needs { std.sys.Fs } {
 /// Simulate just the effect of verification on the catalog and staging folder.
 priv layer ReleaseSpace: Operator needs { sql.Db, std.sys.Fs } {
     fn wait_space(message: str) fails { Stop } {
-        let path = sql"SELECT coalesce((SELECT stage_path FROM contents WHERE state = 'queued' LIMIT 1), '')".scalar<str>() ?? ""
+        let path = sql"SELECT coalesce((SELECT stage_path FROM contents WHERE state = $CONTENT_QUEUED LIMIT 1), '')".scalar<str>() ?? ""
         if path.is_empty() {
             if std.sys.Fs.exists("/empty") ?? false { fail Stop { reason: message.clone() } }
             let _ = try std.sys.write_text("/empty", "")
             return
         }
-        let _ = try sql"UPDATE contents SET state = 'verified', stage_path = NULL WHERE stage_path = $path".exec()
+        let _ = try sql"UPDATE contents SET state = $CONTENT_VERIFIED, stage_path = NULL WHERE stage_path = $path".exec()
         let _ = try std.sys.Fs.remove(path)
     }
     fn wait_for(prompt: str) fails { Stop } { fail Stop { reason: prompt.clone() } }

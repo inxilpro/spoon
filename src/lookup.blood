@@ -174,7 +174,7 @@ pub fn held_of(ids: [i64]) -> Map<i64, Held> needs { sql.Db } fails { sql.Error 
         let labels: Vec<str> = []
         for p in pieces.lookup(c.id) ?? [] {
             let .Some(d) = discs.lookup(p.disc_id) else { continue }
-            if d.state == "coaster" || labels.contains(d.label) { continue }
+            if d.state == DISC_COASTER || labels.contains(d.label) { continue }
             labels.push(d.label.clone())
         }
         let _ = out.insert(c.id, Held { state: c.state.clone(), discs: std.text.join(labels, ","), stage: c.stage_path.clone() })

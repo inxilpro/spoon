@@ -45,7 +45,7 @@ pub fn queued_items() -> Vec<Item> needs { sql.Db } fails { sql.Error } {
     let out: Vec<Item> = []
     let after: i64 = 0
     loop {
-        let page = sql"SELECT id AS content_id, size, disc_path FROM contents WHERE state = 'queued' AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<Item>()?
+        let page = sql"SELECT id AS content_id, size, disc_path FROM contents WHERE state = $CONTENT_QUEUED AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<Item>()?
         if page.is_empty() { break }
         after = page[page.len() - 1].content_id
         for it in move page { out.push(it) }
@@ -144,7 +144,7 @@ priv fn requeue(p: Placed) needs { sql.Db } fails { sql.Error } {
     let len = p.length.to_i64()
     let path = p.disc_path.clone()
     let _ = sql"INSERT INTO requeued(content_id, part, parts, offset, length, disc_path) VALUES($cid, $part, $parts, $off, $len, $path)".exec()?
-    let _ = sql"UPDATE contents SET state = 'packed' WHERE id = $cid".exec()?
+    let _ = sql"UPDATE contents SET state = $CONTENT_PACKED WHERE id = $cid".exec()?
 }
 
 priv fn write_disc(pieces: [Placed], capacity: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -161,7 +161,7 @@ SELECT COALESCE(MAX(CAST(CASE WHEN instr(label, ' ') > 0 THEN substr(label, 6, i
 FROM discs WHERE label LIKE 'DISC-%'
 """.scalar<i64>()?
     let label = disc_label(last + 1)
-    let row = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES($label, 'planned', $cap, $u, $at) RETURNING id".returning_one<IdOnly>()?
+    let row = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES($label, $DISC_PLANNED, $cap, $u, $at) RETURNING id".returning_one<IdOnly>()?
     let id = row.id
     for p in pieces {
         let cid = p.content_id
@@ -171,7 +171,7 @@ FROM discs WHERE label LIKE 'DISC-%'
         let len = p.length.to_i64()
         let path = p.disc_path.clone()
         let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path) VALUES($id, $cid, $part, $parts, $off, $len, $path)".exec()?
-        let _ = sql"UPDATE contents SET state = 'packed' WHERE id = $cid".exec()?
+        let _ = sql"UPDATE contents SET state = $CONTENT_PACKED WHERE id = $cid".exec()?
         let rq = p.requeued
         if rq != 0 { let _ = sql"DELETE FROM requeued WHERE id = $rq".exec()? }
     }
@@ -186,8 +186,8 @@ priv struct IdOnly { id: i64 }
 pub fn next_disc() -> Option<DiscRow> needs { sql.Db } fails { sql.Error } {
     sql"""
 SELECT id, label, state, capacity, used, image_path, image_bytes FROM discs
-WHERE state IN ('burning', 'burned', 'built', 'planned')
-ORDER BY CASE state WHEN 'burning' THEN 0 WHEN 'burned' THEN 1 WHEN 'built' THEN 2 ELSE 3 END, id
+WHERE state IN ($DISC_BURNING, $DISC_BURNED, $DISC_BUILT, $DISC_PLANNED)
+ORDER BY CASE state WHEN $DISC_BURNING THEN 0 WHEN $DISC_BURNED THEN 1 WHEN $DISC_BUILT THEN 2 ELSE 3 END, id
 LIMIT 1
 """.query_opt<DiscRow>()?
 }
@@ -228,7 +228,7 @@ pub fn set_disc_state(id: i64, state: str) needs { sql.Db, std.sys.Clock } fails
 
 pub fn set_image(id: i64, path: str, bytes: u64, sha256: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let b = bytes.to_i64()
-    let _ = sql"UPDATE discs SET image_path = $path, image_bytes = $b, image_sha256 = $sha256, state = 'built' WHERE id = $id".exec()?
+    let _ = sql"UPDATE discs SET image_path = $path, image_bytes = $b, image_sha256 = $sha256, state = $DISC_BUILT WHERE id = $id".exec()?
     let label = get_disc(id)?.label
     log_event("disc", "$label built, ${fmt_bytes(bytes)}")?
 }
@@ -267,7 +267,7 @@ pub fn set_piece_sha(piece_id: i64, sha: str) needs { sql.Db } fails { sql.Error
 
 pub fn mark_burned(id: i64, media_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now_text()
-    let _ = sql"UPDATE discs SET state = 'burned', burned_at = $at, media_id = $media_id WHERE id = $id".exec()?
+    let _ = sql"UPDATE discs SET state = $DISC_BURNED, burned_at = $at, media_id = $media_id WHERE id = $id".exec()?
     log_event("disc", "${get_disc(id)?.label} burned")?
 }
 
@@ -312,10 +312,10 @@ pub fn close_done_drives() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { s
 priv fn close_drives_in_tx() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now_text()
     let labels: Vec<str> = []
-    for d in sql"SELECT id, label FROM drives WHERE state = 'staged' ORDER BY id".query_as<LabelRow>()? {
+    for d in sql"SELECT id, label FROM drives WHERE state = $DRIVE_STAGED ORDER BY id".query_as<LabelRow>()? {
         if !all_archived(d.id)? { continue }
         let id = d.id
-        let _ = sql"UPDATE drives SET state = 'backed_up', done_at = $at WHERE id = $id AND state = 'staged'".exec()?
+        let _ = sql"UPDATE drives SET state = $DRIVE_BACKED_UP, done_at = $at WHERE id = $id AND state = $DRIVE_STAGED".exec()?
         labels.push(d.label.clone())
     }
     labels
@@ -332,7 +332,7 @@ priv fn all_archived(drive_id: i64) -> bool needs { sql.Db } fails { sql.Error }
         let ids: Vec<i64> = []
         for f in page { ids.push(f.content_id) }
         for c in contents_by_id(ids)?.values_view() {
-            if c.state != "verified" && c.state != "lost" { return false }
+            if c.state != CONTENT_VERIFIED && c.state != CONTENT_LOST { return false }
         }
     }
 }
@@ -342,7 +342,7 @@ priv fn all_archived(drive_id: i64) -> bool needs { sql.Db } fails { sql.Error }
 pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now_text()
     let done = in_tx(|tx| provide { sql.InTx(tx) } {
-        let _ = sql"UPDATE discs SET state = 'verified', verified_at = $at WHERE id = $disc_id".exec()?
+        let _ = sql"UPDATE discs SET state = $DISC_VERIFIED, verified_at = $at WHERE id = $disc_id".exec()?
         let _ = sql"UPDATE pieces SET verified = 1 WHERE disc_id = $disc_id".exec()?
         let candidates: Vec<DiscContent> = []
         let after: i64 = 0
@@ -350,15 +350,15 @@ pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { s
             let page = disc_contents(disc_id, after)?
             if page.last == 0 { break }
             after = page.last
-            for r in move page.rows { if r.state == "packed" { candidates.push(r) } }
+            for r in move page.rows { if r.state == CONTENT_PACKED { candidates.push(r) } }
         }
         let files: Vec<str> = []
         for r in candidates {
             let cid = r.content_id
-            let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified' ORDER BY p.offset".query_as<Range>()?
+            let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = $DISC_VERIFIED ORDER BY p.offset".query_as<Range>()?
             let size = sql"SELECT size FROM contents WHERE id = $cid".scalar<i64>()?
             if !covers(ranges, size) { continue }
-            let _ = sql"UPDATE contents SET state = 'verified', stage_path = NULL WHERE id = $cid".exec()?
+            let _ = sql"UPDATE contents SET state = $CONTENT_VERIFIED, stage_path = NULL WHERE id = $cid".exec()?
             if !r.stage_path.is_empty() { files.push(r.stage_path.clone()) }
         }
         Settled { stage_files: files, drives_done: close_drives_in_tx()? }
@@ -372,7 +372,7 @@ pub fn settle(disc_id: i64) -> Settled needs { sql.Db, std.sys.Clock } fails { s
 /// so other parts of that file, burned or planned, stay valid.
 pub fn coaster(disc_id: i64, note: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     in_tx(|tx| provide { sql.InTx(tx) } {
-        let _ = sql"UPDATE discs SET state = 'coaster', note = $note WHERE id = $disc_id".exec()?
+        let _ = sql"UPDATE discs SET state = $DISC_COASTER, note = $note WHERE id = $disc_id".exec()?
         release_pieces(disc_id)?
     })?
     log_event("disc", "${get_disc(disc_id)?.label} coaster: $note")?
@@ -391,9 +391,9 @@ SELECT content_id, part, parts, offset, length, disc_path FROM pieces WHERE disc
         after = page.last
         // One content at a time: the engine scans every content for an IN list.
         for p in page.rows {
-            if p.part != 0 || p.state != "packed" { continue }
+            if p.part != 0 || p.state != CONTENT_PACKED { continue }
             let cid = p.content_id
-            let _ = sql"UPDATE contents SET state = 'queued' WHERE id = $cid AND state = 'packed'".exec()?
+            let _ = sql"UPDATE contents SET state = $CONTENT_QUEUED WHERE id = $cid AND state = $CONTENT_PACKED".exec()?
         }
     }
 }
@@ -424,7 +424,7 @@ pub fn make_disc_paths_safe() -> u64 needs { sql.Db, std.sys.Clock } fails { sql
     let fixes: Vec<(i64, str, str)> = []
     let after: i64 = 0
     loop {
-        let page = sql"SELECT id, disc_path FROM contents WHERE state IN ('queued', 'packed') AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
+        let page = sql"SELECT id, disc_path FROM contents WHERE state IN ($CONTENT_QUEUED, $CONTENT_PACKED) AND id > $after ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
         if page.is_empty() { break }
         after = page[page.len() - 1].id
         for r in page {
@@ -436,7 +436,7 @@ pub fn make_disc_paths_safe() -> u64 needs { sql.Db, std.sys.Clock } fails { sql
     let discs: Set<i64> = Set.new()
     for f in fixes {
         let cid = f.0
-        for d in sql"SELECT DISTINCT p.disc_id AS id, '' AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state IN ('planned', 'built')".query_as<PathRow>()? {
+        for d in sql"SELECT DISTINCT p.disc_id AS id, '' AS disc_path FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state IN ($DISC_PLANNED, $DISC_BUILT)".query_as<PathRow>()? {
             let _ = discs.insert(d.id)
         }
     }
@@ -477,7 +477,7 @@ pub fn lose_piece(disc_id: i64, p: PieceRow, why: str) needs { sql.Db, std.sys.C
     in_tx(|tx| provide { sql.InTx(tx) } {
         let _ = sql"DELETE FROM pieces WHERE id = $pid".exec()?
         let _ = sql"UPDATE discs SET used = used - $c WHERE id = $disc_id".exec()?
-        let _ = sql"UPDATE contents SET state = 'lost' WHERE id = $cid".exec()?
+        let _ = sql"UPDATE contents SET state = $CONTENT_LOST WHERE id = $cid".exec()?
         for f in files { record_skip(f.drive_id, f.path, .Failed, "not archived: $why", 1, f.size.to_u64())? }
     })?
     log_event("lost", "${p.disc_path}: $why")?
@@ -487,9 +487,9 @@ pub fn lose_piece(disc_id: i64, p: PieceRow, why: str) needs { sql.Db, std.sys.C
 /// Returns whether its image is kept for a new blank (see `spoil_blank`).
 pub fn mark_coaster(label: str, note: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Stop } {
     let d = find_disc(label)?
-    if d.state == "coaster" { fail Stop { reason: "$label is already a coaster" } }
-    if d.state == "planned" || d.state == "built" { fail Stop { reason: "$label is not burned yet" } }
-    if d.state == "verified" { fail Stop { reason: "$label was verified. If it is lost or damaged, mark it lost instead: spoon lost $label" } }
+    if d.state == DISC_COASTER { fail Stop { reason: "$label is already a coaster" } }
+    if d.state == DISC_PLANNED || d.state == DISC_BUILT { fail Stop { reason: "$label is not burned yet" } }
+    if d.state == DISC_VERIFIED { fail Stop { reason: "$label was verified. If it is lost or damaged, mark it lost instead: spoon lost $label" } }
     spoil_blank(d, note)?
 }
 
@@ -530,12 +530,12 @@ pub struct LostDisc {
 /// another disc as after a coaster.
 pub fn lose_disc(label: str, note: str) -> LostDisc needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
     let d = find_disc(label)?
-    if d.state != "verified" { fail Stop { reason: "$label is ${d.state}, not verified: only a verified disc can be marked lost" } }
+    if d.state != DISC_VERIFIED { fail Stop { reason: "$label is ${d.state}, not verified: only a verified disc can be marked lost" } }
     let did = d.id
     let why = "not archived: $label was lost or damaged after it was verified"
     let out = LostDisc { label: label.clone(), files: 0, drives: [], kept: 0, waiting: 0 }
     in_tx(|tx| provide { sql.InTx(tx) } {
-        let _ = sql"UPDATE discs SET state = 'coaster', note = $note WHERE id = $did".exec()?
+        let _ = sql"UPDATE discs SET state = $DISC_COASTER, note = $note WHERE id = $did".exec()?
         let _ = sql"UPDATE pieces SET verified = 0 WHERE disc_id = $did".exec()?
         let drives: Set<i64> = Set.new()
         let after: i64 = 0
@@ -545,20 +545,20 @@ pub fn lose_disc(label: str, note: str) -> LostDisc needs { sql.Db, std.sys.Cloc
             after = page.last
             for c in page.rows {
                 // A part of a file still being burned waits for a later disc.
-                if c.part > 0 && c.state == "packed" {
+                if c.part > 0 && c.state == CONTENT_PACKED {
                     let (cid, part, parts, off, len, path) = (c.content_id, c.part, c.parts, c.offset, c.length, c.disc_path.clone())
                     let _ = sql"INSERT INTO requeued(content_id, part, parts, offset, length, disc_path) VALUES($cid, $part, $parts, $off, $len, $path)".exec()?
                     out.waiting += 1
                     continue
                 }
-                if c.state != "verified" { continue }
+                if c.state != CONTENT_VERIFIED { continue }
                 let cid = c.content_id
-                let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = 'verified' ORDER BY p.offset".query_as<Range>()?
+                let ranges = sql"SELECT p.offset AS offset, p.length AS length FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND p.verified = 1 AND d.state = $DISC_VERIFIED ORDER BY p.offset".query_as<Range>()?
                 if covers(ranges, c.size) {
                     out.kept += 1
                     continue
                 }
-                let _ = sql"UPDATE contents SET state = 'lost' WHERE id = $cid".exec()?
+                let _ = sql"UPDATE contents SET state = $CONTENT_LOST WHERE id = $cid".exec()?
                 let _ = sql"UPDATE pieces SET verified = 0 WHERE content_id = $cid".exec()?
                 for f in sql"SELECT drive_id, path, size FROM files WHERE content_id = $cid".query_as<FileOf>()? {
                     record_skip(f.drive_id, f.path, .Failed, why, 1, f.size.to_u64())?
@@ -569,7 +569,7 @@ pub fn lose_disc(label: str, note: str) -> LostDisc needs { sql.Db, std.sys.Cloc
         }
         for id in drives.items_view() {
             // A drive being copied right now finds the loss at the end of its pass.
-            let _ = sql"UPDATE drives SET state = 'ingesting', done_at = NULL, pass_done = 1 WHERE id = $id AND state IN ('staged', 'backed_up')".exec()?
+            let _ = sql"UPDATE drives SET state = $DRIVE_INGESTING, done_at = NULL, pass_done = 1 WHERE id = $id AND state IN ($DRIVE_STAGED, $DRIVE_BACKED_UP)".exec()?
             out.drives.push(sql"SELECT label FROM drives WHERE id = $id".scalar<str>()?)
         }
     })?
@@ -620,7 +620,7 @@ pub fn lost_text(l: LostDisc) -> str {
 /// never been planned. Returns the bytes of files that went back.
 pub fn requeue_disc(label: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Stop } {
     let d = find_disc(label)?
-    if d.state != "planned" && d.state != "built" {
+    if d.state != DISC_PLANNED && d.state != DISC_BUILT {
         fail Stop { reason: "$label is ${d.state}: only a disc that is not burned yet can go back in the queue" }
     }
     let did = d.id
@@ -660,8 +660,8 @@ pub fn spoil_blank(d: DiscRow, note: str) -> bool needs { sql.Db, std.sys.Fs, st
     let cap = d.capacity
     let blank = "${d.label} blank $attempts"
     in_tx(|tx| provide { sql.InTx(tx) } {
-        let _ = sql"INSERT INTO discs(label, state, capacity, used, created_at, note) VALUES($blank, 'coaster', $cap, 0, $at, $note)".exec()?
-        let _ = sql"UPDATE discs SET state = 'built', attempts = $attempts, media_id = '', burned_at = NULL WHERE id = $did".exec()?
+        let _ = sql"INSERT INTO discs(label, state, capacity, used, created_at, note) VALUES($blank, $DISC_COASTER, $cap, 0, $at, $note)".exec()?
+        let _ = sql"UPDATE discs SET state = $DISC_BUILT, attempts = $attempts, media_id = '', burned_at = NULL WHERE id = $did".exec()?
     })?
     log_event("disc", "$blank coaster: $note; ${d.label} keeps its image for the next blank")?
     true
@@ -675,8 +675,8 @@ pub fn image_sha(disc_id: i64) -> str needs { sql.Db } fails { sql.Error } {
 /// Images that earlier versions left behind for coasters; their paths are cleared.
 pub fn coaster_images() -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let out: Vec<str> = []
-    for r in sql"SELECT id, image_path AS label FROM discs WHERE state = 'coaster' AND image_path <> ''".query_as<LabelRow>()? { out.push(r.label.clone()) }
-    let _ = sql"UPDATE discs SET image_path = '' WHERE state = 'coaster'".exec()?
+    for r in sql"SELECT id, image_path AS label FROM discs WHERE state = $DISC_COASTER AND image_path <> ''".query_as<LabelRow>()? { out.push(r.label.clone()) }
+    let _ = sql"UPDATE discs SET image_path = '' WHERE state = $DISC_COASTER".exec()?
     out
 }
 

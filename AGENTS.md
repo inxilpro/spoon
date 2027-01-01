@@ -28,6 +28,9 @@ Layout (all `namespace spoon` except `src/gui/`):
   Write transactions go through `in_tx(|tx| provide { sql.InTx(tx) } { ... })?`, which commits
   when the block returns and rolls back when it fails. Begin one by hand only where it must
   stay open past the block, as the repair that swaps a staged file before its commit does.
+  The states a drive, content and disc can be in are the `DRIVE_`, `CONTENT_` and `DISC_`
+  constants at the top of the code; use them in Blood and in statements (`state = $DISC_BUILT`),
+  never the bare word. Tests keep the words, so they pin what the catalog stores.
   bsqlite holds all a statement reads in memory and fails it (`Error.Internal`) past 128 MiB,
   so read big tables in pages (`PAGE_ROWS`) and never join, group or sort them in SQL (see
   `lookup.blood`). An FTS5 word matching about a million paths fails the same way, so search

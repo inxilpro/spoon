@@ -189,6 +189,34 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
 }
 
+/// The states the catalog stores as text, in `drives.state`, `contents.state` and `discs.state`.
+/// Catalogs on discs hold these words, so a name may change and its text may not. In a
+/// statement write `state = $CONTENT_QUEUED`.
+///
+/// A drive is `ingesting` from its first pass until a pass finishes with nothing failed or
+/// its failures are accepted, then `staged`, then `backed_up` once every file of it is on
+/// verified discs. Archive Again and a lost disc take it back.
+pub const DRIVE_INGESTING: str = "ingesting"
+pub const DRIVE_STAGED: str = "staged"
+pub const DRIVE_BACKED_UP: str = "backed_up"
+
+/// A content (one row per unique SHA-256) is `queued` while it waits for a disc, `packed` once
+/// a planned disc holds any of it, `verified` when verified discs cover every byte, and `lost`
+/// when its only copy went with a lost disc or a changed staged file.
+pub const CONTENT_QUEUED: str = "queued"
+pub const CONTENT_PACKED: str = "packed"
+pub const CONTENT_VERIFIED: str = "verified"
+pub const CONTENT_LOST: str = "lost"
+
+/// A disc is `planned`, `built` when its image exists, `burning`, `burned`, then `verified`
+/// after the read-back. A `coaster` failed or was marked lost, and holds nothing.
+pub const DISC_PLANNED: str = "planned"
+pub const DISC_BUILT: str = "built"
+pub const DISC_BURNING: str = "burning"
+pub const DISC_BURNED: str = "burned"
+pub const DISC_VERIFIED: str = "verified"
+pub const DISC_COASTER: str = "coaster"
+
 /// Runs `body` as one write transaction, committed when `body` returns and rolled back when it
 /// fails, so nothing of a failed `body` stays in the catalog. A block reads `sql.Db` where it is
 /// written, so `body` gets the transaction and must put its statements in it:
@@ -270,7 +298,7 @@ pub fn begin_drive(label: str, source: str, id: VolumeId, rules: str) -> DriveRo
     let cap = id.capacity.to_i64()
     let uuid = id.volume_uuid.clone()
     let model = id.model.clone()
-    let _ = sql"INSERT INTO drives(label, source, model, capacity, volume_uuid, state, skip_rules, added_at) VALUES($label, $source, $model, $cap, $uuid, 'ingesting', $rules, $at)".exec()?
+    let _ = sql"INSERT INTO drives(label, source, model, capacity, volume_uuid, state, skip_rules, added_at) VALUES($label, $source, $model, $cap, $uuid, $DRIVE_INGESTING, $rules, $at)".exec()?
     // A new drive has no files, so its folders are complete: each file adds itself.
     let _ = sql"INSERT OR IGNORE INTO folders_built(drive_id) SELECT id FROM drives WHERE label = $label".exec()?
     log_event("drive", "began $label from $source")?
@@ -370,17 +398,17 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
             // a good copy from this drive: it is queued again, and the drives that held the
             // lost copy wait for it instead of counting it as settled.
             // A hard link brings no staged copy of its own, so it cannot rescue them.
-            if !stage_path.is_empty() && r.state == "lost" {
+            if !stage_path.is_empty() && r.state == CONTENT_LOST {
                 rescue_lost(cid, stage_path, disc_path)?
             } else {
-                result = Recorded.Duplicate { id: cid, queued_path: if r.state == "queued" { r.stage_path.clone() } else { "" } }
+                result = Recorded.Duplicate { id: cid, queued_path: if r.state == CONTENT_QUEUED { r.stage_path.clone() } else { "" } }
             }
             cid
         },
         .None => {
             let b3 = d.blake3.clone()
             let n = size.to_i64()
-            let r = sql"INSERT INTO contents(sha256, blake3, size, stage_path, disc_path, state) VALUES($sha, $b3, $n, $stage_path, $disc_path, 'queued') RETURNING id".returning_one<IdRow>()?
+            let r = sql"INSERT INTO contents(sha256, blake3, size, stage_path, disc_path, state) VALUES($sha, $b3, $n, $stage_path, $disc_path, $CONTENT_QUEUED) RETURNING id".returning_one<IdRow>()?
             r.id
         },
     }
@@ -534,16 +562,16 @@ priv fn close_folder(drive_id: i64, mut open: Vec<str>, mut files: Vec<i64>, mut
 /// Queues bytes the archive had lost, now that `stage_path` holds a good copy of them. The
 /// drives that held the lost copy drop their note about it and wait for it to be burned.
 pub fn rescue_lost(content_id: i64, stage_path: str, disc_path: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE contents SET stage_path = $stage_path, disc_path = $disc_path, state = 'queued' WHERE id = $content_id".exec()?
+    let _ = sql"UPDATE contents SET stage_path = $stage_path, disc_path = $disc_path, state = $CONTENT_QUEUED WHERE id = $content_id".exec()?
     for f in sql"SELECT drive_id, path, size FROM files WHERE content_id = $content_id".query_as<FileOf>()? {
         let did = f.drive_id
         let p = f.path.clone()
         let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND path = $p AND reason LIKE 'not archived:%'".exec()?
-        let _ = sql"UPDATE drives SET state = 'staged', done_at = NULL WHERE id = $did AND state = 'backed_up'".exec()?
+        let _ = sql"UPDATE drives SET state = $DRIVE_STAGED, done_at = NULL WHERE id = $did AND state = $DRIVE_BACKED_UP".exec()?
         // A drive reopened because its disc was lost (see `lose_disc`) and not being copied
         // now has nothing left to retry once its last lost file is back.
         let _ = sql"""
-UPDATE drives SET state = 'staged' WHERE id = $did AND state = 'ingesting' AND pass_done = 1
+UPDATE drives SET state = $DRIVE_STAGED WHERE id = $did AND state = $DRIVE_INGESTING AND pass_done = 1
   AND NOT EXISTS (SELECT 1 FROM skipped s WHERE s.drive_id = $did AND s.kind IN ('failed', 'unreadable', 'damaged'))
 """.exec()?
     }
@@ -561,7 +589,7 @@ pub fn adopt_moved_home(h: Home) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Cloc
     loop {
         let page = sql"""
 SELECT id, stage_path FROM contents
-WHERE state IN ('queued', 'packed') AND stage_path IS NOT NULL AND id > $after
+WHERE state IN ($CONTENT_QUEUED, $CONTENT_PACKED) AND stage_path IS NOT NULL AND id > $after
   AND substr(stage_path, 1, length($staging)) <> $staging
 ORDER BY id LIMIT $PAGE_ROWS
 """.query_as<StageRow>()?
@@ -580,7 +608,7 @@ ORDER BY id LIMIT $PAGE_ROWS
         })?
         changed += found.len()
     }
-    for d in sql"SELECT id, image_path AS stage_path FROM discs WHERE state IN ('built', 'burning', 'burned') AND image_path <> ''".query_as<StageRow>()? {
+    for d in sql"SELECT id, image_path AS stage_path FROM discs WHERE state IN ($DISC_BUILT, $DISC_BURNING, $DISC_BURNED) AND image_path <> ''".query_as<StageRow>()? {
         if d.stage_path.starts_with(images) { continue }
         let .Some(there) = moved_to(d.stage_path, "/images/", images) else { continue }
         let id = d.id
@@ -698,7 +726,7 @@ pub fn finish_pass(drive_id: i64, failed: u64) needs { sql.Db, std.sys.Clock } f
         log_event("drive", "pass over drive $drive_id finished with $failed failures")?
         return
     }
-    let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $drive_id AND state = 'ingesting'".exec()?
+    let _ = sql"UPDATE drives SET state = $DRIVE_STAGED WHERE id = $drive_id AND state = $DRIVE_INGESTING".exec()?
     log_event("drive", "staged drive $drive_id")?
 }
 
@@ -751,7 +779,7 @@ pub fn pick_marks(drive_id: i64) -> Vec<SkipRow> needs { sql.Db } fails { sql.Er
 /// Opens a copied drive for another pass, which copies items the person had left out and then
 /// stages it again.
 pub fn reopen_drive(drive_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = sql"UPDATE drives SET state = 'ingesting', done_at = NULL, pass_done = 0 WHERE id = $drive_id".exec()?
+    let _ = sql"UPDATE drives SET state = $DRIVE_INGESTING, done_at = NULL, pass_done = 0 WHERE id = $drive_id".exec()?
     log_event("drive", "reopened drive $drive_id to copy items left out before")?
 }
 
@@ -763,7 +791,7 @@ pub fn start_pass(drive_id: i64) needs { sql.Db } fails { sql.Error } {
 /// without them. They stay listed in the catalog.
 pub fn accept_failures(label: str) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
     let .Some(d) = find_drive(label)? else { fail Stop { reason: "no drive is labelled $label" } }
-    if d.state != "ingesting" { fail Stop { reason: "$label is ${d.state}, not waiting on failed files" } }
+    if d.state != DRIVE_INGESTING { fail Stop { reason: "$label is ${d.state}, not waiting on failed files" } }
     let did = d.id
     if sql"SELECT pass_done FROM drives WHERE id = $did".scalar<i64>()? == 0 {
         fail Stop { reason: "$label's copy did not finish its last pass; run ingest again first" }
@@ -787,7 +815,7 @@ pub fn accept_failures(label: str) -> u64 needs { sql.Db, std.sys.Clock } fails 
         if sql"SELECT count(*) FROM files WHERE drive_id = $did AND path = $path".scalar<i64>()? > 0 { continue }
         add_left_out(did, path, bytes.lookup(path) ?? 0, 0, "failed")?
     }
-    let _ = sql"UPDATE drives SET state = 'staged' WHERE id = $did".exec()?
+    let _ = sql"UPDATE drives SET state = $DRIVE_STAGED WHERE id = $did".exec()?
     log_event("drive", "staged $label accepting $n items that could not be read")?
     n.to_u64()
 }
@@ -1431,9 +1459,9 @@ SELECT (SELECT count(*) FROM drives) AS drives,
   (SELECT count(*) FROM files) AS files,
   (SELECT count(*) FROM contents) AS contents,
   0 AS queued, 0 AS queued_bytes,
-  (SELECT count(*) FROM contents WHERE state = 'verified') AS verified,
-  (SELECT count(*) FROM discs WHERE state = 'verified') AS discs_verified,
-  (SELECT count(*) FROM discs WHERE state = 'coaster') AS coasters
+  (SELECT count(*) FROM contents WHERE state = $CONTENT_VERIFIED) AS verified,
+  (SELECT count(*) FROM discs WHERE state = $DISC_VERIFIED) AS discs_verified,
+  (SELECT count(*) FROM discs WHERE state = $DISC_COASTER) AS coasters
 """.query_one<Totals>()?
     t.queued = q.queued
     t.queued_bytes = q.queued_bytes

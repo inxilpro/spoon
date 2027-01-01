@@ -84,7 +84,7 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
         let discs = disc_names()?
         let after: i64 = 0
         loop {
-            let page = sql"SELECT id, disc_path FROM contents WHERE state = 'queued' AND id > $after AND substr(disc_path, 1, length($old_folder)) = $old_folder ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
+            let page = sql"SELECT id, disc_path FROM contents WHERE state = $CONTENT_QUEUED AND id > $after AND substr(disc_path, 1, length($old_folder)) = $old_folder ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
             if page.is_empty() { break }
             after = page[page.len() - 1].id
             let ids: Vec<i64> = []
@@ -94,7 +94,7 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
                 if waiting.contains(c.id) { continue }
                 let placed = false
                 for p in pieces.lookup(c.id) ?? [] {
-                    if discs.lookup(p.disc_id) is .Some(d) && d.state != "coaster" { placed = true }
+                    if discs.lookup(p.disc_id) is .Some(d) && d.state != DISC_COASTER { placed = true }
                 }
                 if placed { continue }
                 let (cid, path) = (c.id, "$to/${c.disc_path[old_folder.len()..]}")
@@ -126,7 +126,7 @@ WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old
         }
     }
     let discs: Vec<str> = []
-    for r in sql"SELECT id, label FROM discs WHERE state IN ('built', 'burning', 'burned', 'verified') ORDER BY label".query_as<LabelRow>()? {
+    for r in sql"SELECT id, label FROM discs WHERE state IN ($DISC_BUILT, $DISC_BURNING, $DISC_BURNED, $DISC_VERIFIED) ORDER BY label".query_as<LabelRow>()? {
         if on.contains(r.id) { discs.push(r.label.clone()) }
     }
     Renamed { from: old, to: to.clone(), files: d.files, discs, burned_left }
@@ -205,7 +205,7 @@ priv fn move_staging(old_dir: str, new_dir: str) needs { std.sys.Fs } fails { St
 pub fn waits_for_disc(label: str) -> bool needs { sql.Db } fails { sql.Error } {
     let folder = "${label.lower()}/"
     let n = sql"""
-SELECT (SELECT count(*) FROM contents WHERE state IN ('queued', 'packed', 'lost') AND lower(substr(disc_path, 1, length($folder))) = $folder)
+SELECT (SELECT count(*) FROM contents WHERE state IN ($CONTENT_QUEUED, $CONTENT_PACKED, $CONTENT_LOST) AND lower(substr(disc_path, 1, length($folder))) = $folder)
      + (SELECT count(*) FROM requeued WHERE lower(substr(disc_path, 1, length($folder))) = $folder)
 """.scalar<i64>()?
     n > 0

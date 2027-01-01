@@ -206,7 +206,7 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
             say_err("planned $planned disc(s)")
             continue
         }
-        if d.state == "planned" {
+        if d.state == DISC_PLANNED {
             if build_disc(h, d)? is .None {
                 unplanned += 1
                 if unplanned > 3 { fail Stop { reason: "${d.label} keeps coming out bigger than the disc; try a smaller --disc-gb budget or report this" } }
@@ -217,12 +217,12 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
             }
             continue
         }
-        if d.state == "built" {
+        if d.state == DISC_BUILT {
             if o.max_discs > 0 && report.verified.len() + report.coasters.len() >= o.max_discs { break }
             if !image_still_good(d)? { continue }
             let media = wait_for_blank(d)?
             Operator.check_pause()?
-            set_disc_state(d.id, "burning")?
+            set_disc_state(d.id, DISC_BURNING)?
             let burned = try Burner.burn(d.image_path, d.label, d.image_bytes.to_u64())
             if burned is .Err(e) {
                 let _ = try Burner.eject(Mounted { device: "", mount_point: "" })
@@ -233,7 +233,7 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
             continue
         }
         // Burned, or burning when a run stopped: read it back.
-        let m = if d.state == "burning" {
+        let m = if d.state == DISC_BURNING {
             // The burn may have finished after spoon stopped (it keeps going without spoon), or
             // it was cut off. Check the disc before giving up on it.
             Operator.wait_for("${d.label} was burning when spoon last stopped. If the drive is still busy, wait until it is quiet, then continue so spoon can check that disc.")?
@@ -370,12 +370,12 @@ priv fn drive_done(h: Home, label: str, mut report: BurnReport) needs { sql.Db, 
     let cleanup: Option<std.sys.Fs.Lock> = try take_lock(h, drive_lock(label))
     if move cleanup is .Some(lock) {
         defer std.sys.Fs.Lock.release(move lock)
-        if find_drive(label)? is .Some(d) && d.state == "backed_up" {
+        if find_drive(label)? is .Some(d) && d.state == DRIVE_BACKED_UP {
             // Repairing a damaged file can leave another drive as the sole user of
             // the old bytes. Settlement will remove them when that disc verifies.
             let dir = std.path.join(h.staging(), label)
             let root = "$dir/"
-            if sql"SELECT count(*) FROM contents WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($root)) = $root AND state IN ('queued', 'packed')".scalar<i64>()? == 0 {
+            if sql"SELECT count(*) FROM contents WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($root)) = $root AND state IN ($CONTENT_QUEUED, $CONTENT_PACKED)".scalar<i64>()? == 0 {
                 // What is left would be deleted: with Keep Burned Files on it is kept too, and
                 // the folder goes only once nothing is left in it.
                 let keep = h.keeps_burned()

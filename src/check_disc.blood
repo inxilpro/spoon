@@ -18,7 +18,7 @@ pub fn check_existing(h: Home, requested: str) -> str needs { sql.Db, Operator, 
     if !valid_label(label) || !label.starts_with("DISC-") { fail Stop { reason: "Use a disc label such as DISC-0001." } }
     let mount = "/Volumes/$label"
     while !std.sys.Fs.exists(mount)? { Operator.wait_for("Insert $label and wait for it to appear in Finder.")? }
-    let id = sql"SELECT COALESCE((SELECT id FROM discs WHERE label = $label AND state = 'verified'), 0)".scalar<i64>()?
+    let id = sql"SELECT COALESCE((SELECT id FROM discs WHERE label = $label AND state = $DISC_VERIFIED), 0)".scalar<i64>()?
     let meta = if id == 0 { "" } else { disc_meta(id)? }
     let (n, note) = try { check_mounted(label, mount, meta)? } catch {
         e => {

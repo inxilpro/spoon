@@ -352,8 +352,8 @@ pub fn phone_view(a: App) -> PhoneView {
     let discs: Vec<PhoneRow> = []
     for d in a.ov.discs {
         if discs.len() >= ROWS_SHOWN { break }
-        let state = if d.state == "coaster" { "set aside" } else if d.state == "verified" && d.recheck.starts_with("Check failed") { "verified, then a check failed" } else { d.state.clone() }
-        discs.push(PhoneRow { label: d.label.clone(), state, size: fmt_bytes(d.used.to_u64()), at: d.at.clone(), bad: d.state == "coaster" || d.recheck.starts_with("Check failed") })
+        let state = if d.state == DISC_COASTER { "set aside" } else if d.state == DISC_VERIFIED && d.recheck.starts_with("Check failed") { "verified, then a check failed" } else { d.state.clone() }
+        discs.push(PhoneRow { label: d.label.clone(), state, size: fmt_bytes(d.used.to_u64()), at: d.at.clone(), bad: d.state == DISC_COASTER || d.recheck.starts_with("Check failed") })
     }
     PhoneView { ready: true, practice: a.practice, copies, burn, problem: a.problem.clone(), attention, queued, limited: a.limited, drives, discs }
 }

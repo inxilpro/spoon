@@ -192,7 +192,7 @@ FROM discs ORDER BY id DESC
     let unread = sql"SELECT drive_id, count(*) AS n FROM skipped WHERE kind IN ('failed', 'unreadable', 'damaged') GROUP BY drive_id".query_as<DriveUnread>()?
     // Drives whose copy finished a pass with items it could not read.
     let waiting: Vec<Unread> = []
-    for d in sql"SELECT id, label, source FROM drives WHERE state = 'ingesting' AND pass_done = 1 ORDER BY label".query_as<WaitingDrive>()? {
+    for d in sql"SELECT id, label, source FROM drives WHERE state = $DRIVE_INGESTING AND pass_done = 1 ORDER BY label".query_as<WaitingDrive>()? {
         for u in unread {
             if u.drive_id == d.id && u.n > 0 { waiting.push(Unread { id: d.id, label: d.label.clone(), source: d.source.clone(), problems: u.n }) }
         }
@@ -202,15 +202,15 @@ FROM discs ORDER BY id DESC
 SELECT d.label AS label, d.state AS state, d.files AS files, d.bytes AS bytes,
   COALESCE(d.done_at, (SELECT max(e.at) FROM events e WHERE e.kind = 'drive'
     AND (e.detail = 'staged drive ' || d.id OR e.detail LIKE 'staged ' || d.label || ' accepting %')), d.added_at) AS at
-FROM drives d WHERE d.state IN ('staged', 'burning', 'backed_up') ORDER BY at DESC LIMIT 6
+FROM drives d WHERE d.state IN ($DRIVE_STAGED, $DRIVE_BACKED_UP) ORDER BY at DESC LIMIT 6
 """.query_as<RecentDrive>()?
     let files: i64 = 0
     for d in drives { files += d.files }
     let verified: i64 = 0
     let coasters: i64 = 0
     for d in discs {
-        if d.state == "verified" { verified += 1 }
-        if d.state == "coaster" { coasters += 1 }
+        if d.state == DISC_VERIFIED { verified += 1 }
+        if d.state == DISC_COASTER { coasters += 1 }
     }
     let totals = Totals { drives: drives.len().to_i64(), files, contents: 0, queued: 0, queued_bytes: 0, verified: 0, discs_verified: verified, coasters }
     Overview { totals, drives, discs, pending, pending_state, waiting, unread, picked, recent }
@@ -219,8 +219,8 @@ FROM drives d WHERE d.state IN ('staged', 'burning', 'backed_up') ORDER BY at DE
 /// What waits for a disc, as `totals()` counts it.
 pub fn queue_totals() -> Queued needs { sql.Db } fails { sql.Error } {
     sql"""
-SELECT (SELECT count(*) FROM contents WHERE state = 'queued') + (SELECT count(DISTINCT content_id) FROM requeued) AS queued,
-  (SELECT COALESCE(sum(size), 0) FROM contents WHERE state = 'queued') + (SELECT COALESCE(sum(length), 0) FROM requeued) AS queued_bytes
+SELECT (SELECT count(*) FROM contents WHERE state = $CONTENT_QUEUED) + (SELECT count(DISTINCT content_id) FROM requeued) AS queued,
+  (SELECT COALESCE(sum(size), 0) FROM contents WHERE state = $CONTENT_QUEUED) + (SELECT COALESCE(sum(length), 0) FROM requeued) AS queued_bytes
 """.query_one<Queued>()?
 }
 
@@ -577,11 +577,11 @@ pub fn where_text(state: str, discs: str) -> str {
     if state == "skip:rule" { return "not archived: skipped by a rule" }
     if state == "skip:picked" { return "not archived: you skipped it" }
     if state == "skip:failed" { return "not archived: could not be read" }
-    if state == "lost" { return "not archived: its staged copy changed, or its disc was lost" }
-    if state == "verified" && !discs.is_empty() { return "on ${discs.replace(",", ", ")}" }
-    if state == "queued" { return "waiting for a disc" }
+    if state == CONTENT_LOST { return "not archived: its staged copy changed, or its disc was lost" }
+    if state == CONTENT_VERIFIED && !discs.is_empty() { return "on ${discs.replace(",", ", ")}" }
+    if state == CONTENT_QUEUED { return "waiting for a disc" }
     // `packed` lasts until every part of the file (a split file has several) is verified.
-    if state == "packed" { return if discs.is_empty() { "planned for a disc" } else { "not yet fully on verified discs (${discs.replace(",", ", ")})" } }
+    if state == CONTENT_PACKED { return if discs.is_empty() { "planned for a disc" } else { "not yet fully on verified discs (${discs.replace(",", ", ")})" } }
     if !discs.is_empty() { return "$state, ${discs.replace(",", ", ")}" }
     state.clone()
 }

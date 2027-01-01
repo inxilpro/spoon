@@ -209,7 +209,7 @@ pub struct DriveLabelRow {
 /// mounted.
 pub fn drive_label_text(d: DriveLabelRow) -> LabelText {
     let lines: Vec<str> = [day_of(d.added_at)]
-    if d.state != "ingesting" || d.files > 0 { lines.push("${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())}") }
+    if d.state != DRIVE_INGESTING || d.files > 0 { lines.push("${count(d.files, "file")} · ${fmt_bytes(d.bytes.to_u64())}") }
     lines.push(std.path.file_name(d.source) ?? d.source.clone())
     LabelText { code: "spoon://drive/${d.label}", title: d.label.clone(), lines }
 }

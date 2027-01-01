@@ -12,9 +12,9 @@ priv fn retry_damaged(label: str, h: Home, drive_id: i64, e: Entry, k: Known, m:
     let state = sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()?
     // Lost bytes are on no disc, whatever discs their pieces were planned for, and a coaster
     // (a failed burn, or a disc since lost) holds no copy either.
-    let built = if state == "lost" { 0 } else { sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state NOT IN ('planned', 'coaster')".scalar<i64>()? }
+    let built = if state == CONTENT_LOST { 0 } else { sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state NOT IN ($DISC_PLANNED, $DISC_COASTER)".scalar<i64>()? }
     let waiting = sql"SELECT count(*) FROM requeued WHERE content_id = $cid".scalar<i64>()?
-    if k.stage_path.is_empty() || (state != "queued" && state != "packed" && state != "lost") {
+    if k.stage_path.is_empty() || (state != CONTENT_QUEUED && state != CONTENT_PACKED && state != CONTENT_LOST) {
         return meter
     }
     if built > 0 || waiting > 0 {
@@ -62,8 +62,8 @@ priv fn retry_damaged(label: str, h: Home, drive_id: i64, e: Entry, k: Known, m:
             let current = sql"SELECT count(*) FROM contents WHERE id = $cid AND state = $state AND stage_path = ${k.stage_path}".scalar<i64>()?
             let shared = sha != k.sha256 && sql"SELECT EXISTS(SELECT 1 FROM files WHERE content_id = $cid AND id <> $fid)".scalar<i64>()? != 0
             let existing = sql"SELECT id FROM contents WHERE sha256 = $sha".query_opt<IdRow>()?
-            let planned = state == "packed" && sha != k.sha256 && (shared || existing.is_some())
-            if current == 0 || planned || (state == "packed" && sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state NOT IN ('planned', 'coaster')".scalar<i64>()? > 0) {
+            let planned = state == CONTENT_PACKED && sha != k.sha256 && (shared || existing.is_some())
+            if current == 0 || planned || (state == CONTENT_PACKED && sql"SELECT count(*) FROM pieces p JOIN discs d ON d.id = p.disc_id WHERE p.content_id = $cid AND d.state NOT IN ($DISC_PLANNED, $DISC_COASTER)".scalar<i64>()? > 0) {
                 fail Stop { reason: "$label: $path read cleanly, but its earlier copy changed or was planned for a disc; it stays noted" }
             }
             let disc_path = sql"SELECT disc_path FROM contents WHERE id = $cid".scalar<str>()?
@@ -76,10 +76,10 @@ priv fn retry_damaged(label: str, h: Home, drive_id: i64, e: Entry, k: Known, m:
             let to = cid
             if existing is .Some(r) {
                 to = r.id
-                if to != cid && sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? != "lost" { stage = "" }
+                if to != cid && sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? != CONTENT_LOST { stage = "" }
             } else if shared {
                 let n = k.size
-                to = sql"INSERT INTO contents(sha256, blake3, size, stage_path, disc_path, state) VALUES($sha, $b3, $n, $stage, $disc_path, 'queued') RETURNING id".returning_one<IdRow>()?.id
+                to = sql"INSERT INTO contents(sha256, blake3, size, stage_path, disc_path, state) VALUES($sha, $b3, $n, $stage, $disc_path, $CONTENT_QUEUED) RETURNING id".returning_one<IdRow>()?.id
             } else {
                 let _ = sql"UPDATE contents SET sha256 = $sha, blake3 = $b3, stage_checked = 0 WHERE id = $cid".exec()?
             }
@@ -92,7 +92,7 @@ priv fn retry_damaged(label: str, h: Home, drive_id: i64, e: Entry, k: Known, m:
                 }
                 let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id AND path = $path AND reason LIKE 'not archived:%'".exec()?
             }
-            if sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? == "lost" { rescue_lost(to, stage, disc_path)? }
+            if sql"SELECT state FROM contents WHERE id = $to".scalar<str>()? == CONTENT_LOST { rescue_lost(to, stage, disc_path)? }
             clear_damage(drive_id, e.rel)?
         }
     } catch {
@@ -127,12 +127,12 @@ priv fn clear_damage(drive_id: i64, path: str) needs { sql.Db } fails { sql.Erro
 /// label can name, so this pass copies the bytes from the drive once more.
 priv fn restage_lost(h: Home, prior: Option<Known>) -> Option<Known> needs { sql.Db, std.sys.Fs } fails { sql.Error, Stop } {
     let .Some(k) = prior else { return .None }
-    if k.state != "lost" || !k.stage_path.is_empty() { return .Some(k.clone()) }
+    if k.state != CONTENT_LOST || !k.stage_path.is_empty() { return .Some(k.clone()) }
     let dir = std.path.join(h.staging(), ".lost")
     try { std.sys.Fs.make_dir_all(dir)? } catch { err => fail staging_error(dir, err) }
     let stage = std.path.join(dir, "${k.content_id}")
     let cid = k.content_id
-    let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid AND state = 'lost' AND COALESCE(stage_path, '') = ''".exec()?
+    let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid AND state = $CONTENT_LOST AND COALESCE(stage_path, '') = ''".exec()?
     .Some(Known { path: k.path.clone(), size: k.size, mtime_ns: k.mtime_ns, content_id: cid, sha256: k.sha256.clone(), stage_path: stage, state: k.state.clone() })
 }
 
@@ -163,8 +163,8 @@ priv fn pin_repair(h: Home, mut k: Known) -> Option<std.sys.Fs.Lock> needs { sql
 /// Don't wait for space for files already archived or still intact in staging.
 priv fn needs_recopy(k: Known, damaged: bool) -> bool needs { std.sys.Fs } {
     if k.stage_path.is_empty() { return false }
-    if k.state == "lost" { return true }
-    if k.state != "queued" && k.state != "packed" { return false }
+    if k.state == CONTENT_LOST { return true }
+    if k.state != CONTENT_QUEUED && k.state != CONTENT_PACKED { return false }
     if damaged { return true }
     let st = try std.sys.Fs.stat(k.stage_path)
     if st is .Ok(s) { return s.len != k.size.to_u64() }
@@ -178,9 +178,9 @@ priv fn recheck_staged(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyMete
     meter.done += e.size
     let cid = k.content_id
     let state = sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()?
-    if state == "lost" { return rescue_from_drive(label, e, k, m)? }
+    if state == CONTENT_LOST { return rescue_from_drive(label, e, k, m)? }
     // Another name of the same bytes brought them back earlier in this pass.
-    if k.state == "lost" || (state != "queued" && state != "packed") { return meter }
+    if k.state == CONTENT_LOST || (state != CONTENT_QUEUED && state != CONTENT_PACKED) { return meter }
     say_err("\n$label: the staged copy of ${e.rel} is missing or damaged; copying it again")
     let dir = std.path.parent(k.stage_path) ?? ""
     if !dir.is_empty() {
@@ -206,7 +206,7 @@ priv fn rescue_from_drive(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyM
     meter.done += e.size
     // Another name of the same bytes, earlier in this pass, may have brought them back already.
     let cid = k.content_id
-    if sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? != "lost" { return meter }
+    if sql"SELECT state FROM contents WHERE id = $cid".scalar<str>()? != CONTENT_LOST { return meter }
     let dir = std.path.parent(k.stage_path) ?? ""
     try { std.sys.Fs.make_dir_all(dir)? } catch { err => fail staging_error(dir, err) }
     let got: Option<(Digest, CopyMeter, str)> = try { .Some(copy_and_hash(label, e.src, k.stage_path, e.size, m, e.rel, true)?) } catch {

@@ -127,12 +127,12 @@ ORDER BY id LIMIT $PAGE_ROWS
     for f in files {
         let none = RestoreRow { id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, mode: f.mode, birth_ns: f.birth_ns, content_id: f.content_id, size: f.size, sha256: "", label: "", disc_path: "", offset: 0, length: 0, piece_sha: "" }
         let .Some(c) = contents.lookup(f.content_id) else { out.push(none); continue }
-        if c.state != "verified" || c.size != f.size { out.push(none); continue }
+        if c.state != CONTENT_VERIFIED || c.size != f.size { out.push(none); continue }
         let on: Vec<RestoreRow> = []
         for p in pieces.lookup(c.id) ?? [] {
             if p.verified != 1 { continue }
             let .Some(d) = discs.lookup(p.disc_id) else { continue }
-            if d.state != "verified" { continue }
+            if d.state != DISC_VERIFIED { continue }
             on.push(RestoreRow {
                 id: f.id, path: f.path.clone(), mtime_ns: f.mtime_ns, mode: f.mode, birth_ns: f.birth_ns, content_id: f.content_id, size: f.size, sha256: c.sha256.clone(),
                 label: d.label.clone(), disc_path: p.disc_path.clone(), offset: p.offset, length: p.length,

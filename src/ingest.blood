@@ -114,8 +114,8 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     // A copied drive with items the person left out can be archived again to bring them back.
     // Without such items, archiving it again only records what its copy left out (for a
     // drive copied before Spoon recorded that), and copies nothing.
-    let reopen = drive.state != "ingesting"
-    if reopen && drive.state != "staged" && drive.state != "backed_up" {
+    let reopen = drive.state != DRIVE_INGESTING
+    if reopen && drive.state != DRIVE_STAGED && drive.state != DRIVE_BACKED_UP {
         fail Stop { reason: "$label is already copied (state ${drive.state}); use a new label for a different drive" }
     }
     let record_only = reopen && !left_before
@@ -157,7 +157,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
         // The question above can wait a long time, and another drive's copy may have brought
         // back what this one was reopened for and finished it meanwhile.
         let .Some(now) = find_drive(label)? else { fail Stop { reason: "$label is no longer in the catalog. Archive it again." } }
-        if now.state != "ingesting" { fail Stop { reason: "$label was finished by another copy while Spoon waited. Archive it again." } }
+        if now.state != DRIVE_INGESTING { fail Stop { reason: "$label was finished by another copy while Spoon waited. Archive it again." } }
         start_pass(drive.id)?
     }
     // Scanning takes time per file and folder, and the volume knows how many it has (0 when it
@@ -379,7 +379,7 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
             meter = if damaged { retry_damaged(label, h, did, e, current, meter)? } else { recheck_staged(label, e, current, meter)? }
             // A file with holes whose only copy was lost, and which still reads with the same
             // holes, comes back as it was archived.
-            if damaged && k.state == "lost" { meter = rescue_from_drive(label, e, current, before)? }
+            if damaged && k.state == CONTENT_LOST { meter = rescue_from_drive(label, e, current, before)? }
             continue
         }
         let store = e.store.clone()
