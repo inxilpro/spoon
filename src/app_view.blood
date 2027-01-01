@@ -1066,7 +1066,7 @@ priv fn draw_catalog(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let nf = l.folders.len()
     let nx = l.files.len()
     let at = "${a.drive_id}:${a.folder}:${a.show_ignored}"
-    let rows = spoon.kit.Rows { n: nf + nx + l.skipped.len(), max_h: rows_h(mut v), top: table_top(a.tables, T_FOLDER, at), empty: "This folder is empty." }
+    let rows = spoon.kit.Rows { n: nf + nx + l.skipped.len(), max_h: rows_h(mut v), top: table_top(a.tables, T_FOLDER, at), empty: if a.listing_for == "${a.drive_id}:${a.folder}" { "This folder is empty." } else { "Reading this folder…" } }
     spoon.kit.long_table(mut v, k, "list", cols, rows, table_view(a.tables, T_FOLDER).sort, { c => Msg.TableSort(T_FOLDER, c) }, { y => Msg.TableScroll(T_FOLDER, at.clone(), y) }) { mut v, r =>
         if r < nf {
             let f = l.folders[r]
@@ -1302,6 +1302,12 @@ priv fn draw_tree(a: App, mut v: ui.View<Msg>, lk: Looks) {
 priv fn draw_hits(a: App, mut v: ui.View<Msg>, lk: Looks) {
     let k = lk.k
     let cols = [spoon.kit.Col { title: "Name", sorts: true }, spoon.kit.Col { title: "Size", w: .Fixed { pt: 90.0 }, end: true, sorts: true }, spoon.kit.Col { title: "Status", w: .Fixed { pt: 220.0 }, sorts: true }, spoon.kit.Col { title: "", w: .Fixed { pt: 130.0 }, end: true }]
+    if a.hits.is_empty() && a.hits_for != a.query {
+        spoon.kit.table(mut v, k, "hits", []) { mut v =>
+            spoon.kit.row(mut v, k, "searching", false, false) { mut v => v.text("t", "Searching…", lk.muted) }
+        }
+        return
+    }
     if a.hits.is_empty() {
         spoon.kit.table(mut v, k, "hits", []) { mut v =>
             spoon.kit.row(mut v, k, "none", false, false) { mut v => v.text("t", "No matches. Words match the starts of words in paths; filters must all match.", lk.muted) }

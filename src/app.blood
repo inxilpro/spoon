@@ -178,6 +178,10 @@ pub struct App {
     pub drive_label: str = ""
     pub folder: str = ""
     pub listing: Listing = Listing {}
+    /// The folder `listing` is of (see `listing_key`), and the search `hits` are of. Each
+    /// lags the folder or search shown while `browse_reader` reads it.
+    pub listing_for: str = ""
+    pub hits_for: str = ""
     /// The copy problems the person acknowledged, per drive (see `load_seen`).
     pub seen: Map<i64, i64> = Map.new()
     /// Show a search's hits as a flat list even when it finds more than `TREE_MIN` files.
@@ -410,7 +414,7 @@ pub enum AdvEdit {
 /// million files 5,000 take at most a quarter of a second longer than 300 did, while broad
 /// searches take seconds for 50,000. The results table draws only the rows in view, so
 /// reading them on another thread would let this grow.
-pub const SEARCH_MAX: i64 = 5_000
+pub const SEARCH_MAX: i64 = 50_000
 /// A search of millions of files can take half a second, so typed text waits this long for
 /// the next key before searching.
 pub const SEARCH_PAUSE_MS: i64 = 250
@@ -453,21 +457,22 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                 a.print_note = pn
             }
             let link = take_link()
-            if !link.is_empty() { a.confirm_omit = .None; a.open_link(link) }
+            if !link.is_empty() { a.confirm_omit = .None; a.open_link(link, refresh) }
             let fill = std.sync.Shared.with_mutex<Board, f64>(copies[0], |mut b: Board| -> f64 { b.fill_fraction })
             // Older files' types are all in: a type search may find more now.
-            if a.fill >= 0.0 && fill < 0.0 && !a.query.trim().is_empty() { a.search() }
+            if a.fill >= 0.0 && fill < 0.0 && !a.query.trim().is_empty() { a.search(refresh) }
             a.fill = fill
             if Native.take_settings() == 1 { a.settings = true }
             let ignored = Native.show_ignored() == 1
             if ignored != a.show_ignored {
                 a.show_ignored = ignored
-                a.relist()
+                a.relist(refresh)
             }
             // Counting a big catalog takes seconds, so a running job refreshes it every 10 s, on
             // the reader's thread; the window keeps drawing meanwhile.
             if done || burned || ((a.busy() || a.burn.active) && a.polls % 40 == 0) { a.ask_refresh(refresh) }
             if a.take_refresh(refresh) { a.label_volumes() }
+            a.take_browse(refresh)
             a.take_volumes(refresh)
             if a.tab == TAB_CATALOG { a.poll_tree(refresh) }
             a.sync_web(web)
@@ -725,7 +730,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.query_rev += 1
             cmds.after(std.time.millis(SEARCH_PAUSE_MS), Msg.SearchNow(a.query_rev))
         },
-        .SearchNow(rev) => if rev == a.query_rev { a.search() },
+        .SearchNow(rev) => if rev == a.query_rev { a.search(refresh) },
         .Advanced => {
             a.advanced = !a.advanced
             a.dropdown = ""
@@ -761,20 +766,20 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.dropdown = ""
             a.query = a.form.text()
             a.query_rev += 1
-            if typed { cmds.after(std.time.millis(SEARCH_PAUSE_MS), Msg.SearchNow(a.query_rev)) } else { a.search() }
+            if typed { cmds.after(std.time.millis(SEARCH_PAUSE_MS), Msg.SearchNow(a.query_rev)) } else { a.search(refresh) }
         },
         .Dropdown(which) => a.dropdown = if a.dropdown == which { "" } else { which },
         .PickDrive(i) => {
             a.form.drive = if i == 0 || i > a.ov.drives.len() { "" } else { a.ov.drives[i - 1].label.clone() }
             a.dropdown = ""
             a.query = a.form.text()
-            a.search()
+            a.search(refresh)
         },
         .PickDisc(i) => {
             a.form.disc = if i == 0 || i > a.ov.discs.len() { "" } else { a.ov.discs[i - 1].label.clone() }
             a.dropdown = ""
             a.query = a.form.text()
-            a.search()
+            a.search(refresh)
         },
         .OpenHit(i) => {
             if i >= a.hits.len() { return }
@@ -787,9 +792,9 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                     a.hits = []
                     a.query_error = ""
                     a.disc = ""
-                    a.open_drive(id)
+                    a.open_drive(id, refresh)
                     a.folder = folder
-                    a.relist()
+                    a.relist(refresh)
                     return
                 }
             }
@@ -798,22 +803,22 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.query = "disc:$label"
             a.form = SearchForm { disc: label }
             a.disc = ""
-            a.search()
+            a.search(refresh)
         },
-        .OpenDrive(id) => a.open_drive(id),
+        .OpenDrive(id) => a.open_drive(id, refresh),
         .ShowUnread(id) => {
             a.confirm_omit = .None
             a.tab = 1
             a.query = ""
-            a.open_drive(id)
+            a.open_drive(id, refresh)
         },
         .Goto(prefix) => {
             a.folder = prefix
-            a.relist()
+            a.relist(refresh)
         },
         .Into(name) => {
             a.folder.push("$name/")
-            a.relist()
+            a.relist(refresh)
         },
         .Crumb(n) => {
             if n < 0 {
@@ -821,7 +826,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             } else {
                 a.folder = folder_prefix(a.folder, n.to_u64())
             }
-            a.relist()
+            a.relist(refresh)
         },
         .Reveal(path) => { let _ = try run_tool("/usr/bin/open", ["-R", path]) },
         .RevealStaged(path) => {
@@ -849,7 +854,7 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
                 .LeftOut => {
                     a.query = "drive:$label skipped:only"
                     a.form = SearchForm { drive: label, skipped: "only" }
-                    a.search()
+                    a.search(refresh)
                 },
                 .Problems => {
                     let _ = try save_seen(home_for(a.practice), a.drive_id, 0)
@@ -887,9 +892,9 @@ pub fn update(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>, copies: [std.sync
             a.hits = []
             a.query_error = ""
             a.disc = ""
-            a.open_drive(id)
+            a.open_drive(id, refresh)
             a.folder = folder
-            a.relist()
+            a.relist(refresh)
         },
         .PrintLabel(label) => {
             if a.print_state == LABEL_WORKING { return }
@@ -1119,7 +1124,7 @@ pub fn parent_prefix(path: str) -> str {
 }
 
 /// Opens a label's spoon:// link: a drive's folders, or the drives on a disc, in the Catalog.
-priv fn App.open_link(mut a: App, link: str) needs { sql.Db } {
+priv fn App.open_link(mut a: App, link: str, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db } {
     let .Some(target) = link_target(link) else {
         a.problem = "Spoon cannot open $link."
         return
@@ -1132,7 +1137,7 @@ priv fn App.open_link(mut a: App, link: str) needs { sql.Db } {
         for d in a.ov.drives {
             if d.label.lower() == label.lower() {
                 a.disc = ""
-                a.open_drive(d.id)
+                a.open_drive(d.id, refresh)
                 return
             }
         }
@@ -1140,7 +1145,7 @@ priv fn App.open_link(mut a: App, link: str) needs { sql.Db } {
         for d in a.ov.drives {
             if partition_of(d.label) is .Some((b, _)) && b.lower() == label.lower() {
                 a.query = "drive:$label"
-                a.search()
+                a.search(refresh)
                 return
             }
         }
@@ -1448,31 +1453,73 @@ priv fn current_step(line: str, log: [str]) -> str {
     if log.is_empty() { "" } else { log[log.len() - 1].clone() }
 }
 
-priv fn App.open_drive(mut a: App, id: i64) needs { sql.Db } {
+priv fn App.open_drive(mut a: App, id: i64, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
     a.drive_id = id
     a.folder = ""
     for d in a.ov.drives { if d.id == id { a.drive_label = d.label.clone() } }
-    a.relist()
+    a.relist(refresh)
 }
 
-/// Reads only the folder being browsed.
-priv fn App.relist(mut a: App) needs { sql.Db } {
+/// Asks `browse_reader` for the folder being browsed. Until it answers, a folder other than
+/// the one listed shows as being read, so no row of the old folder can be opened in the new.
+priv fn App.relist(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
     if a.drive_id == 0 { return }
-    let r = try list_folder(a.drive_id, a.folder, a.show_ignored)
-    match move r {
-        .Ok(l) => {
-            a.listing = l
-            a.order_listing()
-        },
-        .Err(e) => a.problem = "Cannot list ${a.drive_label}/${a.folder}: ${catalog_error_text(e)}.",
-    }
+    if a.listing_for != a.listing_key() { a.listing = Listing {} }
+    let id = a.drive_id
+    let folder = a.folder.clone()
+    let ignored = a.show_ignored
+    std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
+        x.list_want += 1
+        x.list_drive = id
+        x.list_folder = folder
+        x.list_ignored = ignored
+    })
 }
 
-priv fn App.search(mut a: App) needs { sql.Db } {
-    let (hits, problem) = search_hits(a.query)
-    a.hits = hits
-    a.query_error = problem
-    a.order_hits()
+/// The folder a listing is of, as `listing_for` records it.
+priv fn App.listing_key(a: App) -> str { "${a.drive_id}:${a.folder}" }
+
+/// Asks `browse_reader` for the search typed. The hits of the search before stay shown,
+/// and still open what they show, until its answer comes.
+priv fn App.search(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
+    if a.query.trim().is_empty() {
+        a.hits = []
+        a.query_error = ""
+        a.hits_for = ""
+        return
+    }
+    let q = a.query.clone()
+    std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
+        x.search_want += 1
+        x.search_text = q
+    })
+}
+
+/// Takes the folder and search `browse_reader` read, if they are still the ones shown.
+priv fn App.take_browse(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
+    let got = std.sync.Shared.with_mutex<Refresh, (Option<Listed>, Option<Searched>)>(refresh, |mut x: Refresh| -> (Option<Listed>, Option<Searched>) {
+        (std.mem.replace(mut x.list_got, .None), std.mem.replace(mut x.search_got, .None))
+    })
+    let (listed, searched) = move got
+    if move listed is .Some(l) {
+        if l.drive_id == a.drive_id && l.folder == a.folder && l.ignored == a.show_ignored {
+            a.listing_for = a.listing_key()
+            if l.problem.is_empty() {
+                a.listing = l.listing
+                a.order_listing()
+            } else {
+                a.problem = "Cannot list ${a.drive_label}/${a.folder}: ${l.problem}."
+            }
+        }
+    }
+    if move searched is .Some(f) {
+        if f.query == a.query {
+            a.hits = f.hits
+            a.query_error = f.error
+            a.hits_for = f.query.clone()
+            a.order_hits()
+        }
+    }
 }
 
 /// The hits for typed text `q`, or why it cannot search.
@@ -1492,14 +1539,21 @@ pub struct Refresh {
     /// Bumped by each request; the reader reads when it differs from `read`.
     pub want: u64 = 0
     pub read: u64 = 0
-    /// What to read: the folder being browsed and the search typed when the window asked.
-    pub drive_id: i64 = 0
-    pub folder: str = ""
-    pub ignored: bool = false
-    pub query: str = ""
     /// What the reader found, until the window takes it, and the queue it counted after.
     pub got: Option<Fresh> = .None
     pub queue_got: Option<Queued> = .None
+    /// The folder and the search the window shows, which `browse_reader` reads each time
+    /// `list_want` or `search_want` is bumped, and what it found, until the window takes it.
+    pub list_want: u64 = 0
+    pub list_read: u64 = 0
+    pub list_drive: i64 = 0
+    pub list_folder: str = ""
+    pub list_ignored: bool = false
+    pub list_got: Option<Listed> = .None
+    pub search_want: u64 = 0
+    pub search_read: u64 = 0
+    pub search_text: str = ""
+    pub search_got: Option<Searched> = .None
     /// A search whose matches to sort into folders (see `match_tree`), the one the reader
     /// sorts now and how many it has so far, and the finished tree, until the window takes it.
     pub tree_want: str = ""
@@ -1523,17 +1577,26 @@ pub struct LabelLookup {
     pub problem: str,
 }
 
-/// One refresh's reads, with what they were read for.
+/// One refresh's overview, or why it could not be read.
 pub struct Fresh {
     pub ov: Option<Overview> = .None
-    pub listing: Listing = Listing {}
-    pub hits: Vec<Hit> = []
-    pub query_error: str = ""
     pub problem: str = ""
-    pub drive_id: i64 = 0
-    pub folder: str = ""
-    pub ignored: bool = false
-    pub query: str = ""
+}
+
+/// A folder `browse_reader` read, with what it was read for; `problem` says why it could not.
+pub struct Listed {
+    pub drive_id: i64,
+    pub folder: str,
+    pub ignored: bool,
+    pub listing: Listing = Listing {},
+    pub problem: str = "",
+}
+
+/// A search `browse_reader` ran: its hits, or why it cannot search.
+pub struct Searched {
+    pub query: str,
+    pub hits: Vec<Hit>,
+    pub error: str,
 }
 
 /// Printing a label need not wait for a multi-million-file search or overview count.
@@ -1556,37 +1619,24 @@ priv fn label_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { 
     }
 }
 
-/// Reads the catalog for the window whenever it asks, until it closes. Only reads.
+/// Reads the catalog's overview for the window whenever it asks, until it closes, and sorts
+/// a search's matches into folders. Only reads.
 pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db, std.tasks.Tasks } {
     loop {
-        let ask = std.sync.Shared.with_mutex<Refresh, (bool, u64, i64, str, bool, str)>(refresh, |mut x: Refresh| -> (bool, u64, i64, str, bool, str) {
-            (x.quit, if x.want != x.read { x.want } else { 0 }, x.drive_id, x.folder.clone(), x.ignored, x.query.clone())
+        let ask = std.sync.Shared.with_mutex<Refresh, (bool, u64)>(refresh, |mut x: Refresh| -> (bool, u64) {
+            (x.quit, if x.want != x.read { x.want } else { 0 })
         })
-        let (quit, want, id, folder, ignored, query) = ask
+        let (quit, want) = ask
         if quit { break }
         if build_tree(refresh) { continue }
         if want == 0 {
             let _ = try std.tasks.sleep(std.time.millis(50))
             continue
         }
-        let fresh = Fresh { drive_id: id, folder: folder.clone(), ignored, query: query.clone() }
-        let r = try {
-            let ov = overview()?
-            let listing = if id != 0 { list_folder(id, folder, ignored)? } else { Listing {} }
-            (ov, listing)
-        }
-        match move r {
-            .Ok(got) => {
-                let (ov, listing) = got
-                fresh.ov = .Some(ov)
-                fresh.listing = listing
-            },
+        let fresh = Fresh {}
+        match try overview() {
+            .Ok(ov) => fresh.ov = .Some(ov),
             .Err(e) => fresh.problem = "Cannot read the catalog: ${catalog_error_text(e)}.",
-        }
-        if !query.trim().is_empty() {
-            let (hits, problem) = search_hits(query)
-            fresh.hits = hits
-            fresh.query_error = problem
         }
         let read_ok = fresh.problem.is_empty()
         std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
@@ -1597,6 +1647,44 @@ pub fn catalog_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs {
         if read_ok {
             let counted: Option<Queued> = try queue_totals()
             if counted is .Some(_) { std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.queue_got = counted }) }
+        }
+    }
+}
+
+/// Lists folders and runs searches for the window, on a thread of their own: listing a
+/// folder of a million-file drive or searching for a common word takes up to seconds on a
+/// big catalog, and on the window's thread each click froze the window that long. Only the
+/// newest folder and search asked for are read. Only reads.
+pub fn browse_reader(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db, std.tasks.Tasks } {
+    loop {
+        let ask = std.sync.Shared.with_mutex<Refresh, (bool, u64, i64, str, bool, u64, str)>(refresh, |mut x: Refresh| -> (bool, u64, i64, str, bool, u64, str) {
+            (x.quit, if x.list_want != x.list_read { x.list_want } else { 0 }, x.list_drive, x.list_folder.clone(), x.list_ignored,
+             if x.search_want != x.search_read { x.search_want } else { 0 }, x.search_text.clone())
+        })
+        let (quit, list_want, id, folder, ignored, search_want, text) = ask
+        if quit { break }
+        if list_want == 0 && search_want == 0 {
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            continue
+        }
+        if list_want != 0 {
+            let got = Listed { drive_id: id, folder: folder.clone(), ignored }
+            match try list_folder(id, folder, ignored) {
+                .Ok(l) => got.listing = l,
+                .Err(e) => got.problem = catalog_error_text(e),
+            }
+            std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
+                x.list_read = list_want
+                x.list_got = .Some(got)
+            })
+        }
+        if search_want != 0 {
+            let (hits, error) = search_hits(text)
+            let got = Searched { query: text.clone(), hits, error }
+            std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
+                x.search_read = search_want
+                x.search_got = .Some(got)
+            })
         }
     }
 }
@@ -1636,7 +1724,7 @@ priv fn build_tree(refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool ne
 /// `TREE_MIN` files, and takes it, or how far the reader has got, when it is ready.
 priv fn App.poll_tree(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) needs { sql.Db } {
     let q = a.query.trim().clone()
-    let wanted = !q.is_empty() && a.query_error.is_empty() && a.hits.len().to_i64() > TREE_MIN
+    let wanted = !q.is_empty() && a.hits_for == a.query && a.query_error.is_empty() && a.hits.len().to_i64() > TREE_MIN
     let ask = if wanted { q.clone() } else { "" }
     if ask != a.tree_for {
         a.tree_for = ask.clone()
@@ -1678,25 +1766,17 @@ priv fn App.relist_tree(mut a: App) needs { sql.Db } {
     }
 }
 
-/// Asks the reader to read the catalog again for what the window shows now.
-priv fn App.ask_refresh(a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
-    let id = a.drive_id
-    let folder = a.folder.clone()
-    let ignored = a.show_ignored
-    let query = a.query.clone()
+/// Asks the readers to read the catalog again for what the window shows now.
+priv fn App.ask_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) {
     std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| {
         x.want += 1
         if x.want == 0 { x.want = 1 }
-        x.drive_id = id
-        x.folder = folder
-        x.ignored = ignored
-        x.query = query
     })
+    a.relist(refresh)
+    if !a.query.trim().is_empty() { a.search(refresh) }
 }
 
-/// Takes what the reader found, if anything, and shows the parts that still match what the
-/// window shows: a folder or search the person changed since keeps what they asked for.
-/// Returns whether it took a refresh.
+/// Takes the overview the reader found, if any. Returns whether it took one.
 priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Refresh>>) -> bool needs { std.sys.Env, std.sys.Fs } {
     let got = std.sync.Shared.with_mutex<Refresh, (Option<Fresh>, Option<Queued>)>(refresh, |mut x: Refresh| -> (Option<Fresh>, Option<Queued>) {
         (std.mem.replace(mut x.got, .None), std.mem.replace(mut x.queue_got, .None))
@@ -1727,18 +1807,9 @@ priv fn App.take_refresh(mut a: App, refresh: std.sync.Shared<std.sync.Mutex<Ref
         let h = home_for(a.practice)
         let catalog: u64 = match try std.sys.Fs.stat(h.catalog()) { .Ok(s) => s.len, .Err(_) => 0 }
         a.ov.disc_budget = BD100_BYTES - FIXED_RESERVE - catalog
-        if f.drive_id == a.drive_id && f.folder == a.folder && f.ignored == a.show_ignored {
-            a.listing = f.listing
-            a.order_listing()
-        }
         a.problem = ""
     } else {
         a.problem = f.problem
-    }
-    if !f.query.trim().is_empty() && f.query == a.query {
-        a.hits = f.hits
-        a.query_error = f.query_error
-        a.order_hits()
     }
     true
 }
@@ -1753,8 +1824,8 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
     let problem = ""
     let r1 = try {
         std.sys.Fs.make_dir_all(h.root)?
-        // One reader each for clicks, catalog refreshes and label lookups.
-        provide { sql.sqlite.Open(h.catalog(), readers: 3, trusted: true) } {
+        // One reader each for clicks, catalog refreshes, folders and searches, and label lookups.
+        provide { sql.sqlite.Open(h.catalog(), readers: 4, trusted: true) } {
             prepare_catalog()?
             // Filling in older files' types opens a connection of its own, so it waits for a
             // catalog that needs it.
@@ -1767,6 +1838,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
             let more = false
             scope {
                 let t = fork { catalog_reader(refresh) }
+                let browse = fork { browse_reader(refresh) }
                 let labels = fork { label_reader(refresh) }
                 let vols = fork { volume_reader(refresh) }
                 more = turns(mut app, mut r, copies, burner, web, refresh)
@@ -1774,6 +1846,7 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
                 if !more { r.close() }
                 std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
                 t.join_ok()
+                browse.join_ok()
                 labels.join_ok()
                 vols.join_ok()
             }
@@ -1794,12 +1867,14 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
             let more = false
             scope {
                 let t = fork { catalog_reader(refresh) }
+                let browse = fork { browse_reader(refresh) }
                 let labels = fork { label_reader(refresh) }
                 let vols = fork { volume_reader(refresh) }
                 more = turns(mut app, mut r, copies, burner, web, refresh)
                 if !more { r.close() }
                 std.sync.Shared.with_mutex<Refresh, ()>(refresh, |mut x: Refresh| { x.quit = true })
                 t.join_ok()
+                browse.join_ok()
                 labels.join_ok()
                 vols.join_ok()
             }
