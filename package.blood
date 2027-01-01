@@ -3,7 +3,7 @@
 /// (`spoon.gui.main`, drawn by `pkg/ui`) around the same code.
 Package {
     name: "spoon"
-    version: "0.0.60"
+    version: "0.0.61"
     toolchain: "0.0.25"
     src: "src"
     entry: "spoon.main"
