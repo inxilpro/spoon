@@ -1,0 +1,402 @@
+namespace spoon
+
+/// One file to copy. `rel` is its path on the drive as the catalog records it; `store` is the
+/// path it gets in staging and on disc, which differs only when two names differ just by case
+/// (they would land on one file on a case-insensitive Mac) or for a resource fork.
+@derive(Eq, Show)
+pub struct Entry {
+    pub rel: str,
+    pub store: str,
+    pub src: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub mode: u16,
+    /// For a hard link to a file listed earlier in the scan: that file's `rel`. Its bytes are
+    /// read once.
+    pub link_of: str = "",
+}
+
+/// Something left out of the copy or recorded beside it, and why.
+@derive(Eq, Show)
+pub struct Skip {
+    pub rel: str,
+    pub kind: SkipKind,
+    pub reason: str,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// One file inside something left out of the copy, recorded so a search can find which drive
+/// it was on. `kind` is why: a skip rule or the person's pick.
+@derive(Eq, Show)
+pub struct LeftOut {
+    pub rel: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub kind: SkipKind,
+}
+
+pub struct Scan {
+    pub files: Vec<Entry>,
+    pub skipped: Vec<Skip>,
+    pub bytes: u64,
+    /// Every file under the skips, one by one (`skipped` has one row per skipped item).
+    pub left_out: Vec<LeftOut> = [],
+    /// Whether the drive is a Time Machine backup disk (see `TM_STORE`).
+    pub time_machine: bool = false,
+    /// Folders and files in older Time Machine backups left out because a newer backup
+    /// already holds them.
+    pub repeats: u64 = 0,
+}
+
+priv fn join_rel(rel: str, name: str) -> str {
+    if rel.is_empty() { name.clone() } else { "$rel/$name" }
+}
+
+/// File-system bookkeeping at the root of an HFS+ volume, which macOS hides: the hard-link stores
+/// (each linked file is also listed under its real path, which ingest copies), the journal, and
+/// the empty `.file` placeholder of old macOS startup disks. Skipped on every drive, whatever
+/// skip-rules.txt says.
+///
+/// The hard-link store's name starts with four NUL characters, which macOS hands out as four
+/// U+2400 (`␀`): that is the name a scan sees.
+pub fn volume_internal(rel: str) -> bool {
+    rel == ".HFS+ Private Directory Data\r" || rel == "\u{2400}\u{2400}\u{2400}\u{2400}HFS+ Private Data" ||
+        rel == "\u{0}\u{0}\u{0}\u{0}HFS+ Private Data" ||
+        rel == ".journal" || rel == ".journal_info_block" || rel == ".file"
+}
+
+/// The folder at the root of an HFS+ Time Machine backup disk that holds its backups, as
+/// `Backups.backupdb/MAC/YYYY-MM-DD-HHMMSS/VOLUME/...`. A folder or file that did not change
+/// between backups is one folder or file with a name in each backup (a hard link), so a
+/// scan that lists each backup in full would read it once per backup.
+pub const TM_STORE: str = "Backups.backupdb"
+
+/// At the root of an APFS Time Machine backup disk (made on macOS 11 or later). Its backups
+/// are snapshots, which `tm_snapshots` asks Time Machine to mount.
+pub const TM_MANIFEST: str = "backup_manifest.plist"
+
+/// For a path on a Time Machine disk, the backup it is in: `Backups.backupdb/MAC/DATE` on an
+/// HFS+ disk, the mounted snapshot `DATE.backup` on an APFS one (`apfs`). Empty outside the
+/// backups, and for the HFS+ store and each Mac's folder.
+pub fn tm_backup(rel: str, apfs: bool) -> str {
+    let parts = rel.split("/")
+    if apfs { return if rel.is_empty() { "" } else { parts[0].clone() } }
+    if !rel.starts_with("$TM_STORE/") || parts.len() < 3 { return "" }
+    "${parts[0]}/${parts[1]}/${parts[2]}"
+}
+
+/// Whether the folder at `abs` already has a name in another Time Machine backup than
+/// `backup`, the backup `abs` is in. `seen` maps each one met so far, by inode, to the backup
+/// it was first met in. The inode alone: each mounted APFS backup is a device of its own.
+priv fn tm_repeat(mut seen: Map<str, str>, abs: str, backup: str) -> bool needs { Source } {
+    if backup.is_empty() { return false }
+    let .Ok(s) = try Source.stat(abs) else { return false }
+    let .Some(id) = s.file_id() else { return false }
+    let key = "${id.low}:${id.high}"
+    match seen.lookup(key) {
+        .Some(first) => first != backup,
+        .None => {
+            seen.insert(key, backup.clone())
+            false
+        },
+    }
+}
+
+/// The rules for a volume in a Time Machine backup. Since macOS 10.15 a startup disk is two
+/// volumes: the system (`Macintosh HD`, with `System/Library/CoreServices`) and the data
+/// (`Macintosh HD - Data`, or `Data` on an APFS backup disk), which holds `Users`, `Library`,
+/// `Applications` and `private`. The data volume gets the startup disk's rules too.
+priv fn volume_rules(all_rules: [Rule], abs: str) -> Vec<Rule> needs { Source } {
+    let data = true
+    for p in ["Users", "Library", "private"] {
+        if !(Source.exists(std.path.join(abs, p)) ?? false) { data = false }
+    }
+    if !data { return rules_for(all_rules, abs) }
+    let out: Vec<Rule> = []
+    for r in rules_for(all_rules, abs) { out.push(r.clone()) }
+    for r in all_rules {
+        if r.when.len() == 1 && r.when[0] == "System/Library/CoreServices" && !(Source.exists(std.path.join(abs, r.when[0])) ?? false) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// The skip rules for one part of a drive: the whole drive, or a volume inside a Time
+/// Machine backup, whose rules are matched from that volume's folder (`base`).
+priv struct RuleScope { rules: Vec<Rule>, base: str }
+
+/// A `.DS_Store` file: Finder's window and icon settings for a folder. Finder rewrites it
+/// whenever someone opens the folder, so it is left out on every drive.
+pub fn finder_settings(rel: str) -> bool { rel == ".DS_Store" || rel.ends_with("/.DS_Store") }
+
+/// The suffix a resource fork's sidecar file gets in staging and on disc.
+pub const FORK_SUFFIX: str = ".rsrcfork"
+
+/// Where macOS shows a file's resource fork, after the file's own path.
+pub const FORK_PATH: str = "/..namedfork/rsrc"
+
+/// A name for `want` (a store path) that no other file or folder has taken, ignoring case.
+priv fn unique_store(mut taken: Set<str>, want: str) -> str {
+    if taken.insert(want.lower()) { return want.clone() }
+    let n: u64 = 2
+    loop {
+        let alt = "$want~case$n"
+        if taken.insert(alt.lower()) { return alt }
+        n += 1
+    }
+}
+
+/// Lists every file under `root` that the rules keep. Folders the rules skip, links, empty
+/// folders and anything unreadable are returned as skips with their sizes, so the catalog can
+/// show them. On a Mac, a file's resource fork is listed as a sidecar file next to it.
+///
+/// `meter` counts the files and folders looked at, against the drive's count of them when known.
+///
+/// On a Time Machine disk (`TM_STORE` at the root, or `apfs` for the folder holding an APFS
+/// disk's mounted backups), each Mac's backups are listed newest first, and each backup is
+/// listed whole before the next, so the newest complete backup is kept in full. An older
+/// backup adds only what no newer backup holds: a folder that is the same folder (inode) as
+/// in a newer backup, or a file that is the same file with the same size and date, is left out
+/// without being listed or read. Unfinished backups are left out, and each backed-up volume
+/// gets the skip rules of its own folder.
+pub fn scan(root: str, all_rules: [Rule], apfs: bool, mut meter: Progress) -> Scan needs { Operator, Source, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let rules = rules_for(all_rules, root)
+    let tm = apfs || match try Source.stat(std.path.join(root, TM_STORE)) { .Ok(s) => s.kind == std.sys.FileKind.Dir, .Err(_) => false }
+    // Folders at this depth or above are a backup's own; below it, they can be shared. A
+    // backup's volumes (`Macintosh HD`) are one level further down.
+    let top: u64 = if apfs { 2 } else { 3 }
+    if tm && companion_host(root) is .Some(_) {
+        fail Stop { reason: "This is a Time Machine backup disk. Linux cannot read the folders Time Machine shares between backups, so connect it to this Mac and archive it here." }
+    }
+    let out = Scan { files: [], skipped: [], bytes: 0, time_machine: tm }
+    let taken: Set<str> = Set.new()
+    // The first name seen for each file with more than one hard link, by "dev:inode".
+    let inodes: Map<str, str> = Map.new()
+    // The backup each folder in the Time Machine store was first met in, by inode.
+    let tm_seen: Map<str, str> = Map.new()
+    // Each Time Machine file's size and date, then the backup it was first met in, by inode.
+    let tm_files: Map<str, str> = Map.new()
+    let scopes: Vec<RuleScope> = [RuleScope { rules, base: "" }]
+    // Each folder still to list: its path on the drive, its path in staging, and its scope.
+    // Folders are taken from the end, so a folder's last child by name is listed first, with
+    // everything inside it, before the next: for a Mac's backups, the newest one.
+    let dirs: Vec<(str, str, u64)> = [("", "", 0u64)]
+    while (try dirs.pop()).ok() is .Some(next) {
+        let (rel, store, scope) = next
+        let abs = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+        meter.detail = "${out.files.len()} files, ${fmt_bytes(out.bytes)}  ${if rel.is_empty() { "/" } else { rel.clone() }}"
+        meter.tick()
+        Operator.check_pause()?
+        let listed = try Source.list(abs)
+        let listing = match move listed {
+            .Ok(es) => es,
+            .Err(e) => {
+                if tm && rel == TM_STORE {
+                    fail Stop { reason: "Cannot read the Time Machine backups in $abs (${e.kind.message()}). macOS lets only apps with Full Disk Access read them: in System Settings, open Privacy & Security, then Full Disk Access, turn it on for Spoon (or for the terminal app that runs spoon), reopen that app, and archive again." }
+                }
+                out.skipped.push(Skip { rel: rel.clone(), kind: .Unreadable, reason: "unreadable folder: ${e.kind.message()}", files: 0, bytes: 0 })
+                continue
+            },
+        }
+        for raw in listing.invalid {
+            meter.add(1)
+            let name = "<name bytes ${std.enc.hex_str(raw)}>"
+            out.skipped.push(Skip { rel: join_rel(rel, name), kind: .Failed, reason: "name is not UTF-8; could not open this item on the Mac", files: 1, bytes: 0 })
+        }
+        let entries = listing.entries
+        if entries.is_empty() && listing.invalid.is_empty() && !rel.is_empty() {
+            out.skipped.push(Skip { rel: rel.clone(), kind: .EmptyFolder, reason: "empty folder", files: 0, bytes: 0 })
+            continue
+        }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for e in entries {
+            meter.add(1)
+            let child = join_rel(rel, e.name)
+            let child_abs = std.path.join(root, child)
+            let backup = if tm { tm_backup(child, apfs) } else { "" }
+            let depth = child.split("/").len()
+            // A mounted APFS backup holds one folder named after it, and beside it Time
+            // Machine's own files (its manifest, Spotlight index, a write check).
+            if apfs && ((depth == 1 && e.kind != std.sys.FileKind.Dir) || (depth == 2 && e.name != backup)) { continue }
+            // A listing does not always say what an item is: a companion lists a name that
+            // is not UTF-8 as neither file nor folder when it cannot read the item. The item
+            // itself decides. One that cannot be asked is a copy problem, never a special file.
+            let kind = e.kind
+            let unasked = ""
+            if kind != std.sys.FileKind.Dir && kind != std.sys.FileKind.File && kind != std.sys.FileKind.Symlink {
+                match try Source.stat(child_abs) {
+                    .Ok(s) => kind = s.kind,
+                    .Err(err) => unasked = err.kind.message(),
+                }
+            }
+            if kind == std.sys.FileKind.Symlink {
+                let target = (try Source.read_link(child_abs)).ok() ?? "?"
+                out.skipped.push(Skip { rel: child, kind: .Link, reason: "symbolic link to $target", files: 0, bytes: 0 })
+                continue
+            }
+            if volume_internal(child) {
+                out.skipped.push(Skip { rel: child, kind: .Rule, reason: "HFS+ volume bookkeeping (hidden by macOS)", files: 0, bytes: 0 })
+                continue
+            }
+            if finder_settings(child) && kind == std.sys.FileKind.File {
+                out.skipped.push(Skip { rel: child, kind: .Rule, reason: "Finder window settings", files: 1, bytes: size_of(try Source.stat(child_abs)) })
+                continue
+            }
+            if !backup.is_empty() && kind == std.sys.FileKind.Dir {
+                if child == backup && e.name.ends_with(".inProgress") {
+                    out.skipped.push(Skip { rel: child, kind: .Rule, reason: "unfinished Time Machine backup", files: 0, bytes: 0 })
+                    continue
+                }
+                if depth > top && tm_repeat(mut tm_seen, child_abs, backup) {
+                    out.repeats += 1
+                    continue
+                }
+            }
+            let rs = scopes[scope]
+            let rule_rel = if rs.base.is_empty() { child.clone() } else { child[rs.base.len() + 1..].clone() }
+            let rule_root = if rs.base.is_empty() { root.clone() } else { std.path.join(root, rs.base.clone()) }
+            if skip_rule(rs.rules, rule_root, rule_rel) is .Some(rule) {
+                let each = !startup_disk_rule(rs.rules, rule)
+                let (files, bytes) = match kind {
+                    .Dir => measure(root, child, each, mut out.left_out, mut meter, mut tm_seen, backup),
+                    .File => {
+                        let st = try Source.stat(child_abs)
+                        let (size, mtime_ns) = match st { .Ok(s) => (s.len, s.modified.ns), .Err(_) => (0u64, 0i64) }
+                        if each { out.left_out.push(LeftOut { rel: child.clone(), size, mtime_ns, kind: .Rule }) }
+                        (1u64, size)
+                    },
+                    _ => (1u64, size_of(try Source.stat(child_abs))),
+                }
+                out.skipped.push(Skip { rel: child, kind: .Rule, reason: "rule $rule", files, bytes })
+                continue
+            }
+            let child_store = unique_store(mut taken, join_rel(store, e.name))
+            if child_store != join_rel(store, e.name) {
+                out.skipped.push(Skip { rel: child.clone(), kind: .Renamed, reason: "stored as $child_store: another name differs only by case", files: 0, bytes: 0 })
+            }
+            match kind {
+                .Dir => {
+                    // A volume in a backup, such as `Macintosh HD`, gets the rules of a drive
+                    // of its own, so a backed-up startup disk leaves out its system folders.
+                    let sc = if !backup.is_empty() && depth == top + 1 {
+                        scopes.push(RuleScope { rules: volume_rules(all_rules, child_abs), base: child.clone() })
+                        scopes.len() - 1
+                    } else { scope }
+                    dirs.push((child, child_store, sc))
+                },
+                .File => {
+                    let st = try Source.stat(child_abs)
+                    match move st {
+                        .Err(err) => out.skipped.push(Skip { rel: child, kind: .Failed, reason: "cannot read its size: ${err.kind.message()}", files: 1, bytes: 0 }),
+                        .Ok(s) => {
+                            // A file unchanged since a newer backup: that backup holds it.
+                            if !backup.is_empty() && s.file_id() is .Some(fid) {
+                                let key = "${fid.low}:${fid.high}"
+                                let sig = "${s.len}:${s.modified.ns}"
+                                match tm_files.lookup(key) {
+                                    .Some(v) => {
+                                        let cols = v.split("\t")
+                                        if cols[0] == sig && cols[1] != backup {
+                                            out.repeats += 1
+                                            continue
+                                        }
+                                    },
+                                    .None => tm_files.insert(key, "$sig\t$backup"),
+                                }
+                            }
+                            let link_of = if s.nlink > 1 && s.file_id() is .Some(id) {
+                                let key = "${id.dev}:${id.low}:${id.high}"
+                                match inodes.lookup(key) {
+                                    .Some(first) => first.clone(),
+                                    .None => {
+                                        inodes.insert(key, child.clone())
+                                        ""
+                                    },
+                                }
+                            } else { "" }
+                            out.bytes += s.len
+                            out.files.push(Entry { rel: child.clone(), store: child_store.clone(), src: child_abs.clone(), size: s.len, mtime_ns: s.modified.ns, mode: s.mode, link_of })
+                            if Source.forks() { add_fork(mut out, mut taken, child, child_store, child_abs, s.modified.ns) }
+                        },
+                    }
+                },
+                _ => if unasked.is_empty() {
+                    out.skipped.push(Skip { rel: child, kind: .Special, reason: "not a regular file (device, socket or pipe)", files: 0, bytes: 0 })
+                } else {
+                    out.skipped.push(Skip { rel: child, kind: .Failed, reason: "cannot read it, so Spoon cannot tell whether it is a file or a folder: $unasked", files: 1, bytes: 0 })
+                },
+            }
+        }
+    }
+    out
+}
+
+/// A classic Mac file can keep its content in its resource fork. A non-empty fork is copied
+/// as `NAME.rsrcfork` beside the file.
+priv fn add_fork(mut out: Scan, mut taken: Set<str>, rel: str, store: str, abs: str, mtime_ns: i64) needs { Source } {
+    let fork = "$abs$FORK_PATH"
+    let .Ok(st) = try Source.stat(fork) else { return }
+    if st.len == 0 { return }
+    out.bytes += st.len
+    // A real file may already be called NAME.rsrcfork; the fork then takes NAME.rsrcfork~fork2
+    // (or the next free number), so the catalog never holds one path twice.
+    let suffix = FORK_SUFFIX.clone()
+    let n: u64 = 2
+    while Source.exists("$abs$suffix") ?? false {
+        suffix = "$FORK_SUFFIX~fork$n"
+        n += 1
+    }
+    let s = unique_store(mut taken, "$store$suffix")
+    out.files.push(Entry { rel: "$rel$suffix", store: s, src: fork, size: st.len, mtime_ns, mode: 0 })
+}
+
+priv fn size_of(st: Result<std.sys.Stat, std.sys.IoError>) -> u64 {
+    match st { .Ok(s) => s.len, .Err(_) => 0 }
+}
+
+/// File count and bytes under `rel`, a folder of the drive at `root` that the rules skip.
+/// With `each`, each file goes in `left_out`. In a Time Machine backup (`backup`), folders a
+/// newer backup already holds are not counted again.
+priv fn measure(root: str, rel: str, each: bool, mut left_out: Vec<LeftOut>, mut meter: Progress, mut tm_seen: Map<str, str>, backup: str) -> (u64, u64) needs { Source, std.sys.Clock, std.sys.Stdio } {
+    let files: u64 = 0
+    let bytes: u64 = 0
+    let dirs: Vec<str> = [rel.clone()]
+    while (try dirs.pop()).ok() is .Some(dir) {
+        let listed = try Source.list(std.path.join(root, dir))
+        let .Ok(listing) = listed else { continue }
+        for e in listing.entries {
+            meter.add(1)
+            let p = join_rel(dir, e.name)
+            match e.kind {
+                .Dir => if !tm_repeat(mut tm_seen, std.path.join(root, p), backup) { dirs.push(p) },
+                .File => {
+                    files += 1
+                    let st = try Source.stat(std.path.join(root, p))
+                    let (size, mtime_ns) = match st { .Ok(s) => (s.len, s.modified.ns), .Err(_) => (0u64, 0i64) }
+                    bytes += size
+                    if each { left_out.push(LeftOut { rel: p, size, mtime_ns, kind: .Rule }) }
+                },
+                _ => {},
+            }
+        }
+    }
+    (files, bytes)
+}
+
+test "a startup disk's system folders are left out as totals, not file by file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all("/mac/System/Library/CoreServices")?
+        std.sys.Fs.make_dir_all("/mac/Users/ann/.Trashes")?
+        std.sys.write_text("/mac/System/Library/CoreServices/Finder", "finder")?
+        std.sys.write_text("/mac/Users/ann/.Trashes/old letter.txt", "dear")?
+        std.sys.write_text("/mac/Users/ann/letter.txt", "hello")?
+        assert ingest(h, "/mac", "MAC-001")?.copied == 1
+        assert search("finder skipped:only", 5)?.is_empty()
+        assert skipped_of(1, 10)?.len() == 2
+        assert search("letter skipped:only", 5)?[0].path == "Users/ann/.Trashes/old letter.txt"
+    }
+}

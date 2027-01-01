@@ -1,0 +1,482 @@
+namespace spoon
+
+/// A copied, hashed file waiting to be written to the catalog.
+priv struct Pending {
+    rel: str,
+    store: str,
+    size: u64,
+    mtime_ns: i64,
+    info: FileInfo,
+    digest: Digest,
+    stage: str,
+}
+
+/// Writes a batch of files in one transaction. Returns staged copies that turned out to be
+/// duplicates, which the caller deletes after the commit.
+priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let id = sql.Db.begin(sql.TxMode.Immediate)?
+    let dups: Vec<str> = []
+    let wrote = try {
+        provide { sql.InTx(id) } {
+            for p in pending {
+                let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.info, p.digest, p.stage, disc_safe("$label/${p.store}"))?
+                // A hard link has no staged copy of its own.
+                if r is .Duplicate { id: cid, queued_path } && !p.stage.is_empty() {
+                    // Skip Deleted may be scanning the old folder. Never discard the only
+                    // remaining copy just because the missing file is still in the catalog.
+                    if !queued_path.is_empty() && !(std.sys.Fs.exists(queued_path) ?? true) {
+                        let stage = p.stage.clone()
+                        let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid".exec()?
+                    } else {
+                        dups.push(p.stage.clone())
+                    }
+                }
+            }
+        }
+    }
+    if wrote is .Err(e) {
+        let _ = try sql.Db.rollback(id)
+        fail e
+    }
+    sql.Db.commit(id)?
+    dups
+}
+
+/// Progress state the copy task carries across files.
+@derive(Copy)
+pub struct CopyMeter {
+    /// In rolling mode only the scanned size is reserved, even if the source grows.
+    pub limited: bool = false,
+    pub done: u64,
+    pub total: u64,
+    pub started_ns: u64,
+    pub drawn_ns: u64,
+    pub moved_ns: u64,
+    /// See `Progress`: files in the copy, files done, and their measured costs.
+    pub files_total: u64 = 0,
+    pub files_done: u64 = 0,
+    pub file_ns: u64 = 0,
+    pub mib_ns: u64 = 0,
+}
+
+const COPY_CHUNK: u64 = 4_194_304
+
+/// How much a salvaging copy reads at a time, and so the most a bad spot costs.
+const SALVAGE_BLOCK: u64 = 65_536
+
+/// Copies `src` to `dst` with one read of the source, feeding each chunk to the staged copy
+/// and both hashes, so the catalog's hashes are of exactly the staged bytes. With `sync`, the
+/// copy is flushed to disk before it returns; without it, the caller flushes it before the
+/// catalog records it (`flush` does, for a batch at once). Returns the digest, the updated
+/// meter, and a note on what could not be read (empty when every byte was).
+///
+/// A read error partway through does not cost the whole file: the rest of its `size` bytes is
+/// read in `SALVAGE_BLOCK` pieces, and a piece that still fails is staged as zeros. The source
+/// vanishing, or no byte of it reading, fails `IoError`: that file is recorded as failed and
+/// the copy goes on. A staging error fails `Stop`, because every later file would fail the
+/// same way.
+priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, file_name: str, sync: bool) -> (Digest, CopyMeter, str) needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+    let p = Progress {
+        label: "copy $label", total: m.total, done: m.done, unit_bytes: true,
+        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
+        tty: std.sys.Stdio.is_tty(2), detail: file_name.clone(),
+        files_total: m.files_total, files_done: m.files_done, file_ns: m.file_ns, mib_ns: m.mib_ns,
+    }
+    let to = try { std.sys.Fs.open(dst, std.sys.OpenHow.Truncate)? } catch { e => fail staging_error(dst, e) }
+    defer std.sys.Fs.close_quiet(move to)
+    let sha = std.crypto.Sha256.new()
+    let b3 = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let copied: u64 = 0
+    let salvaging = false
+    let lost: u64 = 0
+    let holes: u64 = 0
+    loop {
+        // Pausing mid-file loses only this file's copy, which the next pass makes again.
+        Operator.check_pause()?
+        buf.clear()
+        let n = if !salvaging {
+            match try Source.read_at(src, copied, COPY_CHUNK, mut buf) {
+                .Ok(n) => n,
+                .Err(err) => {
+                    // A file that cannot be opened at all is not a bad spot on the drive.
+                    if copied == 0 && (err.kind is .Denied | .NotFound | .IsDir | .NotDir) { fail err }
+                    if !(Source.exists(src) ?? false) { fail err }
+                    salvaging = true
+                    // The failed read already asked for every byte left, so reading them again
+                    // in pieces would only wait on the same bad spot a second time.
+                    if size > copied && size - copied <= SALVAGE_BLOCK {
+                        if copied == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "no part of it could be read (${err.kind.message()})") }
+                        let rest = size - copied
+                        say_err("\n$label: read error in $file_name after ${fmt_bytes(copied)} (${err.kind.message()}); the last ${fmt_bytes(rest)} are zeros in the copy")
+                        buf.clear()
+                        buf.resize(rest, 0)
+                        lost += rest
+                        holes += 1
+                        rest
+                    } else {
+                        say_err("\n$label: read error in $file_name after ${fmt_bytes(copied)} (${err.kind.message()}); reading the rest in small pieces")
+                        continue
+                    }
+                },
+            }
+        } else {
+            if copied >= size { break }
+            let want = std.num.min(SALVAGE_BLOCK, size - copied)
+            match try Source.read_at(src, copied, want, mut buf) {
+                .Ok(n) => n,
+                .Err(err) => {
+                    if !(Source.exists(src) ?? false) { fail err }
+                    // The drive already retried this spot; zeros keep every later byte where
+                    // it belongs.
+                    buf.clear()
+                    buf.resize(want, 0)
+                    lost += want
+                    holes += 1
+                    want
+                },
+            }
+        }
+        if n == 0 { break }
+        if m.limited && n > size - copied {
+            fail std.sys.io(std.sys.IoKind.Invalid, "it grew beyond its reserved space; retry after it stops changing")
+        }
+        try { std.sys.Fs.write_all(to, buf.view_of())? } catch { e => fail staging_error(dst, e) }
+        sha.update(buf.view_of())
+        b3.update(buf.view_of())
+        copied += n
+        p.add(n)
+    }
+    if lost > 0 && lost == copied { fail std.sys.io(std.sys.IoKind.Invalid, "no part of it could be read") }
+    if sync { try { std.sys.Fs.sync(to, std.os.SyncMode.Ordered)? } catch { e => fail staging_error(dst, e) } }
+    p.tick()
+    let d = Digest { sha256: std.enc.hex_32(sha.finish()), blake3: std.enc.hex_32(b3.finish()), len: copied }
+    let note = if lost == 0 { "" } else { "partly unreadable: ${fmt_bytes(lost)} in $holes places could not be read and are zeros in the copy; the other ${fmt_bytes(copied - lost)} are archived" }
+    let out = m
+    out.done = p.done
+    out.drawn_ns = p.drawn_ns
+    out.moved_ns = p.moved_ns
+    (d, out, note)
+}
+
+/// How many times a file that changes while it is copied is copied before it counts as unreadable.
+const COPY_TRIES: u64 = 3
+
+/// Copies a file and checks that it held still: the bytes read, and its size and date after the
+/// copy, match what the drive listed before it. A file that changed (a document saved, a folder
+/// opened in Finder) is copied again with its new size and date. Returns the digest, the meter,
+/// and the date of the copy that held still.
+priv fn copy_settled(label: str, e: Entry, dst: str, m: CopyMeter) -> (Digest, CopyMeter, i64, str) needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+    // A resource fork reports the date of its file, which ingest records for it anyway.
+    let fork = e.src.ends_with(FORK_PATH)
+    let size = e.size
+    let mtime = e.mtime_ns
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let r = copy_and_hash(label, e.src, dst, size, m, e.rel, false)?
+        let after = Source.stat(e.src)?
+        if r.0.len == size && after.len == size && (fork || after.modified.ns == mtime) { return (r.0, r.1, mtime, r.2) }
+        if m.limited && after.len > e.size {
+            fail std.sys.io(std.sys.IoKind.Invalid, "it grew beyond its reserved space; retry after it stops changing")
+        }
+        if tries >= COPY_TRIES {
+            fail std.sys.io(std.sys.IoKind.Invalid, "it kept changing while it was copied ($COPY_TRIES tries)")
+        }
+        say_err("\n$label: ${e.rel} changed while it was copied; copying it again")
+        size = after.len
+        mtime = if fork { mtime } else { after.modified.ns }
+    }
+}
+
+priv fn staging_error(dst: str, e: std.sys.IoError) -> Stop {
+    Stop { reason: "cannot write to staging (${e.kind.message()}: $dst). Free up space or fix the staging disk, then run the same command again to resume." }
+}
+
+const BATCH_FILES: u64 = 256
+
+const BATCH_NS: u64 = 2_000_000_000
+
+/// How many times a batch the catalog was too busy for is tried, `BUSY_PAUSE` apart.
+const BUSY_TRIES: u64 = 12
+
+const BUSY_PAUSE_MS: i64 = 5_000
+
+priv fn flush(drive_id: i64, label: str, copying: str, mut pending: Vec<Pending>) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sql.Error, Stop } {
+    if pending.is_empty() { return 0 }
+    // Each staged copy's bytes reach the staging disk before the catalog says they are there.
+    // Copies are written without waiting for that, and the batch's copies are synced here
+    // together: a sync waits on the disk, and several at once keep it busy, where one per file
+    // left the copy waiting on each in turn.
+    let paths: Vec<str> = []
+    for p in pending { if !p.stage.is_empty() { paths.push(p.stage.clone()) } }
+    let failed = std.tasks.par_map(paths, |path: str| -> str {
+        let r = try {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        }
+        if r is .Ok(_) { "" } else { path.clone() }
+    })
+    // A copy whose sync failed is synced once more, alone, to say why.
+    for f in failed {
+        if !f.is_empty() {
+            let r = try {
+                let fd = std.sys.Fs.open(f, std.sys.OpenHow.Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+            }
+            if r is .Err(e) { fail staging_error(f, e) }
+        }
+    }
+    // Then one full flush of the staging disk's cache.
+    let last = ""
+    for p in pending { if !p.stage.is_empty() { last = p.stage.clone() } }
+    let synced = if last.is_empty() { Result<(), std.sys.IoError>.Ok(()) } else { try {
+        let fd = std.sys.Fs.open(last, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } }
+    if synced is .Err(e) { fail staging_error(last, e) }
+    // A batch is all or nothing, so one the catalog was too busy for is written again.
+    let tries: u64 = 0
+    let dups: Vec<str> = []
+    loop {
+        match try write_batch(drive_id, label, pending) {
+            .Ok(d) => {
+                dups = d
+                break
+            },
+            .Err(e) => {
+                tries += 1
+                if !(e is .Busy) || tries >= BUSY_TRIES { fail e }
+                std.sys.Clock.sleep(std.time.millis(BUSY_PAUSE_MS))
+            },
+        }
+    }
+    for d in dups { let _ = try std.sys.Fs.remove(d) }
+    pending.clear()
+    // Every file the list named is recorded now, or gone.
+    let _ = try std.sys.Fs.remove(copying)
+    dups.len()
+}
+
+/// The list a copy keeps of the staged files the catalog does not hold yet: the staging path
+/// (inside the drive's staging folder) of each file it has begun since its last batch, one a
+/// line. It is outside the staging folder, where a drive's own file could have its name.
+priv fn copying_list(h: Home, label: str) -> str { std.path.join(h.root, ".copying-${label.lower()}") }
+
+/// Deletes the staged files a copy that was cut short left behind: a quit, a crash or a power
+/// cut ends a pass between batches, and the files of the unfinished batch, the last of them
+/// half written, stay in staging with no catalog row. Left there, each would take its name
+/// from the file the next pass copies, which would be stored as `NAME~case2`.
+///
+/// Only a file the list names is deleted, and only when no file of this drive has it as its
+/// staged copy (`owned`, lower case): the pass that wrote the list made that file, and the
+/// catalog never took it. The list can name recorded files too, when a pass ended between
+/// recording a batch and dropping the list, so a recorded copy is also known by the end of
+/// its path, `/staging/LABEL/NAME`, however the Spoon folder was spelled when it was
+/// recorded. Returns how many went.
+priv fn clear_leftovers(copying: str, stage_root: str, label: str, owned: Set<str>) -> u64 needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(copying) ?? false) { return 0 }
+    let text = (try std.sys.Fs.read_text(copying)).ok() ?? ""
+    let lines = text.split("\n")
+    // What follows the last line break is empty, or a name cut short as it was written.
+    let listed: Vec<str> = []
+    let wanted: Set<str> = Set.new()
+    for i in 0..lines.len() {
+        let store = lines[i]
+        if i + 1 == lines.len() || store.is_empty() || store.starts_with("/") || store.split("/").contains("..") { continue }
+        listed.push(store.clone())
+        wanted.insert(store.lower())
+    }
+    let recorded: Set<str> = Set.new()
+    if !listed.is_empty() {
+        let folder = "/staging/${label.lower()}/"
+        for path in owned.items_view() {
+            let parts = path.split(folder)
+            let tail = ""
+            // The folder's name may come again inside the name, so every ending is tried.
+            for k in 1..parts.len() {
+                let i = parts.len() - k
+                tail = if k == 1 { parts[i].clone() } else { "${parts[i]}$folder$tail" }
+                if wanted.contains(tail) { recorded.insert(tail.clone()) }
+            }
+        }
+    }
+    let n: u64 = 0
+    for store in listed {
+        let dst = std.path.join(stage_root, store)
+        if owned.contains(dst.lower()) || recorded.contains(store.lower()) { continue }
+        let file = match try std.sys.Fs.stat(dst) { .Ok(st) => st.kind == std.sys.FileKind.File, .Err(_) => false }
+        if file && (try std.sys.Fs.remove(dst)) is .Ok(_) { n += 1 }
+    }
+    let _ = try std.sys.Fs.remove(copying)
+    n
+}
+
+test "a read error partway through a file is read again in pieces and the whole file is kept" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        // Bigger than one read, so the fault can land after the first one.
+        let big: Vec<u8> = Vec.filled(5_000_000, 0)
+        for i in 0..big.len() { big[i] = (i * 7 % 256).to_u8() }
+        std.sys.Fs.make_dir_all("/src/Video")?
+        std.sys.Fs.write("/src/Video/tape.dv", big)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 3 })
+        let r = ingest(Home { root: "/home" }, "/src", "HDD-001")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("read error in Video/tape.dv after 4.1 MB")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("reading the rest in small pieces")
+        assert r.failed == 0
+        assert r.copied == 1
+        assert std.sys.Fs.read("/home/staging/HDD-001/Video/tape.dv")? == big
+        assert sql"SELECT count(*) FROM skipped".scalar<i64>()? == 0
+    }
+}
+
+test "a small file whose only read fails is not read again in pieces" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/Cache")?
+        std.sys.Fs.write("/src/Cache/logo[1].jpg", b"a small cached image")?
+        // The fault fails one read; reading the file again would succeed and hide the extra read.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 2 })
+        let r = ingest(Home { root: "/home" }, "/src", "HDD-001")?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("small pieces")
+        assert err.contains("could not copy Cache/logo[1].jpg: no part of it could be read")
+        // The failure moves the progress line, so it does not report a stall.
+        assert err.contains("1 / 1 files  could not read Cache/logo[1].jpg")
+        assert r.failed == 1
+        assert r.copied == 0
+    }
+}
+
+test "every staged copy the catalog records survives a crash right after the copy" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        // More files than one batch, so both a full batch and the last one are recorded.
+        std.sys.Fs.make_dir_all("/src/Docs")?
+        for i in 0..300 { std.sys.Fs.write("/src/Docs/note$i.txt", std.bytes.of_str("note number $i"))? }
+        let r = ingest(Home { root: "/home" }, "/src", "HDD-001")?
+        assert r.copied == 300
+        // The catalog outlives the crash; the staging disk keeps only what was synced.
+        std.sim.Disk.crash(7)
+        let lost: u64 = 0
+        for c in sql"SELECT sha256, stage_path FROM contents".query_as<StagedRow>()? {
+            let got = try std.sys.Fs.read(c.stage_path)
+            let ok = match got { .Ok(b) => hash_bytes(b).sha256 == c.sha256, .Err(_) => false }
+            if !ok { lost += 1 }
+        }
+        assert lost == 0
+    }
+}
+
+@derive(sql.Row)
+priv struct StagedRow {
+    sha256: str,
+    stage_path: str,
+}
+
+/// Each time a copy reads a piece of a file, notes the copy's list of unrecorded files in
+/// `/listed` and how many files the catalog holds in `/recorded`.
+priv layer WatchesCopy: Operator needs { std.sys.Fs, sql.Db } {
+    fn wait_space(message: str) fails { Stop } { fail Stop { reason: message.clone() } }
+    fn wait_for(prompt: str) fails { Stop } { let _ = prompt }
+    fn notify(title: str, message: str) {
+        let _ = title
+        let _ = message
+    }
+    fn check_pause() fails { Stop } {
+        if (try std.sys.Fs.read_text("/home/.copying-hdd-001")).ok() is .Some(text) { let _ = try std.sys.write_text("/listed", text) }
+        if (try sql"SELECT count(*) FROM files".scalar<i64>()).ok() is .Some(n) { let _ = try std.sys.write_text("/recorded", "$n") }
+    }
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } { tree }
+}
+
+test "files a copy that was cut short left in staging are deleted, and the copy stores none under a second name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory } {
+        migrate()?
+        let h = Home { root: "/home" }
+        let list = "/home/.copying-hdd-001"
+        let staged = "/home/staging/HDD-001/Photos"
+        std.sys.Fs.make_dir_all("/src/Photos")?
+        std.sys.write_text("/src/Photos/a.jpg", "photo a")?
+        std.sys.write_text("/src/Photos/b.jpg", "photo b!")?
+        // While a file is read the list names it, with the files not yet recorded; a pass
+        // that ends leaves no list.
+        let first = provide { WatchesCopy } { ingest(h, "/src", "HDD-001")? }
+        assert first.copied == 2
+        assert std.sys.Fs.read_text("/listed")? == "Photos/a.jpg\nPhotos/b.jpg\n"
+        assert !std.sys.Fs.exists(list)?
+        // As a quit leaves the next pass: c.jpg copied whole and d.jpg in part, neither in the
+        // catalog; gone.jpg copied and since deleted from the drive. The list names them, and
+        // a.jpg, which was recorded; its last line was cut short, and is the name of a file.
+        let _ = sql"UPDATE drives SET state = 'ingesting'".exec()?
+        std.sys.write_text("/src/Photos/c.jpg", "photo c")?
+        std.sys.write_text("/src/Photos/d.jpg", "photo d, whole")?
+        std.sys.write_text("$staged/c.jpg", "photo c")?
+        std.sys.write_text("$staged/d.jpg", "photo d")?
+        std.sys.write_text("$staged/gone.jpg", "gone")?
+        std.sys.write_text("$staged/not", "not listed whole")?
+        std.sys.write_text(list, "Photos/a.jpg\nPhotos/b.jpg\nPhotos/c.jpg\nPhotos/d.jpg\nPhotos/gone.jpg\n../../../src/Photos/b.jpg\nPhotos/not")?
+        // b.jpg was recorded in a Spoon folder of another name, which is still there (this one
+        // is a copy of it, or the same folder by another path): here too it is a recorded file.
+        std.sys.Fs.make_dir_all("/old/staging/HDD-001/Photos")?
+        std.sys.write_text("/old/staging/HDD-001/Photos/b.jpg", "photo b!")?
+        let _ = sql"UPDATE contents SET stage_path = '/old/staging/HDD-001/Photos/b.jpg' WHERE stage_path = '/home/staging/HDD-001/Photos/b.jpg'".exec()?
+        let second = provide { Operator.Auto } { ingest(h, "/src", "HDD-001")? }
+        assert second.copied == 2 && second.failed == 0
+        assert std.sys.Fs.read_text("$staged/b.jpg")? == "photo b!"
+        let files = known_files(1)?
+        assert files.lookup("Photos/c.jpg").get()?.stage_path == "$staged/c.jpg"
+        assert files.lookup("Photos/d.jpg").get()?.stage_path == "$staged/d.jpg"
+        assert std.sys.Fs.read_text("$staged/d.jpg")? == "photo d, whole"
+        assert std.sys.Fs.read_text("$staged/a.jpg")? == "photo a"
+        assert !std.sys.Fs.exists("$staged/gone.jpg")?
+        assert std.sys.Fs.read_text("$staged/not")? == "not listed whole"
+        assert std.sys.Fs.read_text("/src/Photos/b.jpg")? == "photo b!"
+        assert sql"SELECT count(*) FROM contents WHERE disc_path LIKE '%~case%'".scalar<i64>()? == 0
+        assert !std.sys.Fs.exists(list)?
+    }
+}
+
+test "a drive of hard links is recorded a batch at a time, like any other" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory } {
+        migrate()?
+        // The scan lists B before A: one file under 300 names, then a file of its own.
+        std.sys.Fs.make_dir_all("/src/A")?
+        std.sys.Fs.make_dir_all("/src/B")?
+        std.sys.Fs.write("/src/A/last.txt", b"read last")?
+        std.sys.Fs.write("/src/B/n000", b"linked bytes")?
+        for i in 1..300 { std.sys.Fs.link_os(std.path.OsPath.from_str("/src/B/n000"), std.path.OsPath.from_str("/src/B/n${i + 1000}"))? }
+        let r = provide { WatchesCopy } { ingest(Home { root: "/home" }, "/src", "HDD-001")? }
+        assert r.copied == 301 && r.failed == 0
+        // When the last file was read, the catalog already held a full batch of the names.
+        assert std.sys.Fs.read_text("/recorded")? == "256"
+        assert sql"SELECT count(*) FROM files".scalar<i64>()? == 301
+    }
+}
+
+test "a hard-linked file is recorded under every name and staged once" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/A")?
+        std.sys.Fs.make_dir_all("/src/B")?
+        std.sys.Fs.write("/src/A/one.mov", b"linked bytes")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/src/A/one.mov"), std.path.OsPath.from_str("/src/B/two.mov"))?
+        let r = ingest(Home { root: "/home" }, "/src", "HDD-001")?
+        assert r.failed == 0
+        assert r.copied == 2
+        assert sql"SELECT count(*) FROM files".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM contents".scalar<i64>()? == 1
+        // The bytes are read and staged once, under the first name the scan meets.
+        assert r.bytes == 12
+        let one = std.sys.Fs.exists("/home/staging/HDD-001/A/one.mov")?
+        let two = std.sys.Fs.exists("/home/staging/HDD-001/B/two.mov")?
+        assert one != two
+        let staged = sql"SELECT stage_path FROM contents".scalar<str>()?
+        assert std.sys.Fs.read_text(staged)? == "linked bytes"
+        assert search("two", 5)?.len() == 1
+    }
+}

@@ -8,11 +8,20 @@ Run `blood pkg fetch` on a fresh checkout, `blood check` after edits, and `blood
 
 Layout (all `namespace spoon` except `src/gui/`):
 - `main.blood`: the CLI (`Cmd`) and error reporting.
-- `ingest.blood`: scanning a drive, copying and hashing into staging, writing the catalog in batches.
+- `ingest.blood`: one pass over a drive (`ingest_locked`): labels and resume checks, the
+  same-drive check, picks, skip records, the copy loop and the finish. It calls the three
+  files below; `tm_tests.blood` holds its passes over Time Machine disks.
+- `copy.blood`: copying and hashing one file into staging with salvage (`copy_and_hash`),
+  and writing the catalog in batches (`flush`, `write_batch`). A copy lists each staged file
+  in `.copying-LABEL` before writing it, and the next pass deletes the listed files no
+  catalog row holds (`clear_leftovers`), which a quit or crash between batches leaves.
+- `repair.blood`: mending staged copies on a later pass: reading a damaged file again,
+  copying a missing staged copy again, bringing back bytes the archive lost.
+- `scan.blood`: listing a drive (`scan`): skip rules, links, empty folders, resource forks.
   On a Time Machine disk (`TM_STORE`, or an APFS disk's snapshots that `tm_snapshots` mounts),
   the scan keeps each Mac's newest complete backup whole and adds from older backups only
   folders and files no newer backup shares (same inode; for files also size and date). A backup
-  `tmutil` lists but did not mount (`TmMounts.missing`) stops the pass for the person to decide,
+  `tmutil` lists but did not mount (`TmMounts.missing`, in `ingest.blood`) stops the pass for the person to decide,
   and counts as an unreadable folder if they go on; a drive already copied is not touched until
   all of them mount.
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.

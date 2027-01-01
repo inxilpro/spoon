@@ -1,0 +1,447 @@
+namespace spoon
+
+/// A drive whose folders can be hard links, as on a Time Machine disk: each line of `/links`
+/// is `LINK<TAB>FOLDER`, and the link reads as that folder, with the same inode. Listing a
+/// `Backups.backupdb` under `/denied` fails, as it does on macOS for an app without Full Disk
+/// Access.
+priv layer DirLinks: Source needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(linked(path))? }
+    fn list(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if dir.starts_with("/denied/") && dir.ends_with("/$TM_STORE") { fail std.sys.io(std.sys.IoKind.Denied, dir) }
+        // `/vanish` names a folder and one that goes away when it is listed, as a backup
+        // that unmounts during a scan.
+        let cols = ((try std.sys.Fs.read_text("/vanish")).ok() ?? "").trim().split("\t")
+        if cols.len() == 2 && dir == cols[0] { let _ = try std.sys.Fs.rename(cols[1], "/vanished") }
+        std.sys.Fs.list_lossless(linked(dir))?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(linked(path))? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(linked(path))? }
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(linked(path), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        into.clear()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn birth_ns(path: str) -> i64 { let _ = path; 0 }
+    fn xattrs(path: str) -> Vec<Xattr> { let _ = path; [] }
+    fn forks() -> bool { false }
+    fn volume(root: str) -> VolumeId { let _ = root; no_volume_id() }
+    fn items(root: str) -> u64 { let _ = root; 0 }
+}
+
+priv fn linked(path: str) -> str needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/links")).ok() ?? ""
+    for line in text.lines() {
+        let cols = line.split("\t")
+        if cols.len() != 2 { continue }
+        if path == cols[0] { return cols[1].clone() }
+        if path.starts_with("${cols[0]}/") { return "${cols[1]}${path[cols[0].len()..]}" }
+    }
+    path.clone()
+}
+
+@derive(sql.Row)
+priv struct TmPath { path: str }
+
+test "a Time Machine disk keeps the newest complete backup whole and older backups' changes once" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let mac = "/src/$TM_STORE/iMac"
+        let one = "$mac/2020-01-01-000000/Macintosh HD"
+        let two = "$mac/2020-02-01-000000/Macintosh HD"
+        let three = "$mac/2020-03-01-000000/Macintosh HD"
+        for b in [one.clone(), two.clone(), three.clone()] { std.sys.Fs.make_dir_all("$b/Users/a/Docs")? }
+        // Photos did not change after the first backup: the later backups link to its folder.
+        std.sys.Fs.make_dir_all("$one/Users/a/Photos")?
+        std.sys.Fs.write("$one/Users/a/Photos/p1.jpg", b"photo one")?
+        std.sys.Fs.write("$one/Users/a/Photos/p2.jpg", b"photo two")?
+        std.sys.write_text("/links", "$two/Users/a/Photos\t$one/Users/a/Photos\n$three/Users/a/Photos\t$one/Users/a/Photos\n")?
+        for b in [two.clone(), three.clone()] { std.sys.Fs.make_dir_all("$b/Users/a/Photos")? }
+        // notes.txt did not change either, in folders that did: a file hard link.
+        std.sys.Fs.write("$one/Users/a/Docs/notes.txt", b"keep")?
+        for b in [two.clone(), three.clone()] { std.sys.Fs.link_os(std.path.OsPath.from_str("$one/Users/a/Docs/notes.txt"), std.path.OsPath.from_str("$b/Users/a/Docs/notes.txt"))? }
+        // report.txt changed once and was then deleted; old.txt was deleted after the first.
+        std.sys.Fs.write("$one/Users/a/Docs/report.txt", b"draft one")?
+        std.sys.Fs.write("$one/Users/a/Docs/old.txt", b"old")?
+        std.sys.Fs.write("$two/Users/a/Docs/report.txt", b"draft two")?
+        std.sys.Fs.write("$three/Users/a/Docs/new.txt", b"new")?
+        // The newest backup is of a startup disk; the backup after it never finished.
+        std.sys.Fs.make_dir_all("$three/System/Library/CoreServices")?
+        std.sys.Fs.write("$three/System/Library/CoreServices/SystemVersion.plist", b"plist")?
+        std.sys.Fs.make_dir_all("$three/Applications/X.app")?
+        std.sys.Fs.write("$three/Applications/X.app/x", b"app")?
+        // Since macOS 10.15 the startup disk's apps, libraries and users are on a volume of
+        // their own, with no CoreServices folder.
+        let data = "$mac/2020-03-01-000000/Macintosh HD - Data"
+        for d in ["Users/b", "Library/Caches", "Applications/Y.app", "private/var/vm"] { std.sys.Fs.make_dir_all("$data/$d")? }
+        std.sys.Fs.write("$data/Users/b/doc.txt", b"doc")?
+        std.sys.Fs.write("$data/Library/Caches/c", b"cache")?
+        std.sys.Fs.write("$data/Applications/Y.app/y", b"app")?
+        std.sys.Fs.write("$data/private/var/vm/swapfile0", b"swap")?
+        std.sys.Fs.make_dir_all("$mac/2020-04-01-000000.inProgress/Macintosh HD/Users/a")?
+        std.sys.Fs.write("$mac/2020-04-01-000000.inProgress/Macintosh HD/Users/a/half.txt", b"half")?
+        std.sys.Fs.symlink("2020-03-01-000000", "$mac/Latest")?
+        std.sys.Fs.write("/src/readme.txt", b"not a backup")?
+
+        let r = ingest(Home { root: "/home" }, "/src", "TM-001")?
+        assert r.failed == 0
+        let paths: Vec<str> = []
+        for row in sql"SELECT path FROM files ORDER BY path".query_as<TmPath>()? { paths.push(row.path.clone()) }
+        let b = "$TM_STORE/iMac"
+        assert paths == [
+            "$b/2020-01-01-000000/Macintosh HD/Users/a/Docs/old.txt",
+            "$b/2020-01-01-000000/Macintosh HD/Users/a/Docs/report.txt",
+            "$b/2020-02-01-000000/Macintosh HD/Users/a/Docs/report.txt",
+            "$b/2020-03-01-000000/Macintosh HD - Data/Users/b/doc.txt",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Docs/new.txt",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Docs/notes.txt",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Photos/p1.jpg",
+            "$b/2020-03-01-000000/Macintosh HD/Users/a/Photos/p2.jpg",
+            "readme.txt",
+        ]
+        // Each version is read once.
+        assert r.bytes == 9 + 9 + 4 + 9 + 3 + 3 + 9 + 12 + 3
+        let reasons: Vec<str> = []
+        for s in sql"SELECT path, kind, reason, files, bytes FROM skipped ORDER BY path".query_as<SkipRow>()? { reasons.push("${s.path}: ${s.reason}") }
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD/System: rule /System")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD/Applications: rule /Applications")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD - Data/Applications: rule /Applications")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD - Data/Library/Caches: rule /Library/Caches")
+        assert reasons.contains("$b/2020-03-01-000000/Macintosh HD - Data/private/var/vm: rule /private/var/vm")
+        assert reasons.contains("$b/2020-04-01-000000.inProgress: unfinished Time Machine backup")
+        assert reasons.contains("$b/Latest: symbolic link to 2020-03-01-000000")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("4 folders and files already in a newer backup are left out")
+    }
+}
+
+/// The person stops at every prompt, and the stop says what the prompt asked.
+priv layer StopsWhenAsked: Operator {
+    fn wait_space(message: str) fails { Stop } { fail Stop { reason: message.clone() } }
+    fn wait_for(prompt: str) fails { Stop } { fail Stop { reason: prompt.clone() } }
+    fn notify(title: str, message: str) {
+        let _ = title
+        let _ = message
+    }
+    fn check_pause() fails { Stop } {}
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } { tree }
+}
+
+test "a Time Machine backup that is listed but not mounted stops the copy, or counts against it" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let h = Home { root: "/home" }
+        let u = "/Volumes/.timemachine/UUID"
+        let o = "2024-01-01-000000.backup/2024-01-01-000000.backup/Data/Users/a"
+        let n = "2024-02-01-000000.backup/2024-02-01-000000.backup/Data/Users/a"
+        std.sys.write_text("/tmutil-out", "$u/2024-01-01-000000.backup/2024-01-01-000000.backup\n$u/2024-02-01-000000.backup/2024-02-01-000000.backup\n")?
+        // Time Machine lists two backups and has mounted neither.
+        std.sys.Fs.make_dir_all(u)?
+        let none = provide { Operator.Auto } { try { let _ = ingest(h, "/src", "TM-003")?; "" } catch { Stop { reason } => reason, _ => ? } }
+        assert none.contains("lists 2 backups") && none.contains("mounted none of them")
+        // Only the older one is mounted. Asked, the person stops, and nothing is copied.
+        std.sys.Fs.make_dir_all("$u/$o/Docs")?
+        std.sys.Fs.write("$u/$o/Docs/notes.txt", b"keep")?
+        std.sys.Fs.write("$u/$o/Docs/report.txt", b"draft one")?
+        let asked = provide { StopsWhenAsked } { try { let _ = ingest(h, "/src", "TM-003")?; "" } catch { Stop { reason } => reason, _ => ? } }
+        assert asked.contains("lists 2 backups") && asked.contains("1 of them is not mounted (2024-02-01-000000.backup)")
+        assert totals()?.files == 0
+        // Going on copies the older backup, and the missing one keeps the drive unfinished.
+        let part = provide { Operator.Auto } { ingest(h, "/src", "TM-003")? }
+        assert part.copied == 2 && part.failed == 1
+        let d = find_drive("TM-003")?.get()?
+        assert d.state == "ingesting"
+        let unread = unread_reports(d.id)?
+        assert unread.len() == 1 && unread[0].path == "2024-02-01-000000.backup" && unread[0].kind == "unreadable"
+        // The newer backup mounts: notes.txt is the same file in both, report.txt changed.
+        std.sys.Fs.make_dir_all("$u/$n/Docs")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$u/$o/Docs/notes.txt"), std.path.OsPath.from_str("$u/$n/Docs/notes.txt"))?
+        std.sys.Fs.write("$u/$n/Docs/report.txt", b"draft two")?
+        // A file of the older backup that pass could not read is the newer backup's file too.
+        record_skip(d.id, "$o/Docs/notes.txt", .Failed, "could not copy: I/O error", 1, 4)?
+        record_skip(d.id, "$o/Docs/lost.txt", .Failed, "could not copy: I/O error", 1, 4)?
+        let whole = provide { Operator.Auto } { ingest(h, "/src", "TM-003")? }
+        // What is truly gone stays a problem until the person accepts it.
+        assert whole.failed == 1 && whole.already == 1
+        let left = unread_reports(d.id)?
+        assert left.len() == 1 && left[0].path == "$o/Docs/lost.txt" && left[0].reason.starts_with("gone from the drive")
+        assert accept_failures("TM-003")? == 1
+        assert find_drive("TM-003")?.get()?.state == "staged"
+        let paths: Vec<str> = []
+        for row in sql"SELECT path FROM files ORDER BY path".query_as<TmPath>()? { paths.push(row.path.clone()) }
+        assert paths == ["$o/Docs/notes.txt", "$o/Docs/report.txt", "$n/Docs/notes.txt", "$n/Docs/report.txt"]
+    }
+}
+
+test "a Time Machine backup that mounts on a later pass is read, even when a newer backup holds all of it" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let h = Home { root: "/home" }
+        let u = "/Volumes/.timemachine/UUID"
+        let old = "2024-01-01-000000.backup"
+        let new = "2024-02-01-000000.backup"
+        let o = "$old/$old/Data/Users/a"
+        let n = "$new/$new/Data/Users/a"
+        std.sys.write_text("/tmutil-out", "$u/$old/$old\n$u/$new/$new\n")?
+        // The older backup's mount point is there, and empty. The newer backup is copied.
+        std.sys.Fs.make_dir_all("$u/$old")?
+        std.sys.Fs.make_dir_all("$u/$n/Docs")?
+        std.sys.Fs.write("$u/$n/Docs/notes.txt", b"keep")?
+        let part = ingest(h, "/src", "TM-004")?
+        assert part.copied == 1 && part.failed == 1
+        let d = find_drive("TM-004")?.get()?
+        let unread = unread_reports(d.id)?
+        assert unread.len() == 1 && unread[0].path == old && unread[0].kind == "unreadable"
+        // The backups change places: the files copied from the newer one cannot be checked.
+        std.sys.Fs.rename("$u/$new", "/away")?
+        std.sys.Fs.make_dir_all("$u/$o/Docs")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/away/$new/Data/Users/a/Docs/notes.txt"), std.path.OsPath.from_str("$u/$o/Docs/notes.txt"))?
+        let away = try { let _ = ingest(h, "/src", "TM-004")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert away.contains("1 of them is not mounted ($new)") && away.contains("TM-004 already holds files copied from it")
+        // The stop changed nothing: the last pass still stands, problems and all.
+        assert sql"SELECT pass_done FROM drives WHERE label = 'TM-004'".scalar<i64>()? == 1
+        // Both are mounted. The older one holds nothing the newer one does not, and is read.
+        std.sys.Fs.rename("/away", "$u/$new")?
+        let whole = ingest(h, "/src", "TM-004")?
+        assert whole.failed == 0 && whole.already == 1 && whole.copied == 0
+        assert find_drive("TM-004")?.get()?.state == "staged"
+        assert problem_count(d.id)? == 0
+    }
+}
+
+test "a Time Machine backup that unmounts during the scan counts against the copy" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let u = "/Volumes/.timemachine/UUID"
+        let old = "2024-01-01-000000.backup"
+        let new = "2024-02-01-000000.backup"
+        std.sys.write_text("/tmutil-out", "$u/$old/$old\n$u/$new/$new\n")?
+        std.sys.Fs.make_dir_all("$u/$old/$old/Data/Users/a/Docs")?
+        std.sys.Fs.write("$u/$old/$old/Data/Users/a/Docs/draft.txt", b"draft one")?
+        std.sys.Fs.make_dir_all("$u/$new/$new/Data/Users/a/Docs")?
+        std.sys.Fs.write("$u/$new/$new/Data/Users/a/Docs/notes.txt", b"keep")?
+        // Both are mounted when the pass begins. The older one goes while the newer is read.
+        std.sys.write_text("/vanish", "$u/$new/$new/Data\t$u/$old/$old")?
+        let r = ingest(Home { root: "/home" }, "/src", "TM-005")?
+        assert r.copied == 1 && r.failed == 1
+        let d = find_drive("TM-005")?.get()?
+        assert d.state == "ingesting"
+        let unread = unread_reports(d.id)?
+        assert unread.len() == 1 && unread[0].path == old && unread[0].kind == "unreadable"
+    }
+}
+
+test "a Time Machine disk copied without one of its backups is stopped or mended when archived again" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let h = Home { root: "/home" }
+        let u = "/Volumes/.timemachine/UUID"
+        let old = "2024-01-01-000000.backup"
+        let new = "2024-02-01-000000.backup"
+        let o = "$old/$old/Data/Users/a"
+        let n = "$new/$new/Data/Users/a"
+        // As an earlier version copied it: Time Machine listed and mounted one backup only.
+        std.sys.write_text("/tmutil-out", "$u/$old/$old\n")?
+        std.sys.Fs.make_dir_all("$u/$o/Docs")?
+        std.sys.Fs.write("$u/$o/Docs/notes.txt", b"keep")?
+        std.sys.Fs.write("$u/$o/Docs/report.txt", b"draft one")?
+        let first = ingest(h, "/src", "TM-006")?
+        assert first.copied == 2 && first.failed == 0
+        assert find_drive("TM-006")?.get()?.state == "staged"
+        // Time Machine lists a second backup and has not mounted it: nothing changes.
+        std.sys.write_text("/tmutil-out", "$u/$old/$old\n$u/$new/$new\n")?
+        let stop = try { let _ = ingest(h, "/src", "TM-006")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert stop.contains("TM-006 is already copied") && stop.contains("1 of them is not mounted ($new)")
+        assert find_drive("TM-006")?.get()?.state == "staged" && totals()?.files == 2
+        // It mounts: the backup the copy lacks is copied, and only what is new in it.
+        std.sys.Fs.make_dir_all("$u/$n/Docs")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$u/$o/Docs/notes.txt"), std.path.OsPath.from_str("$u/$n/Docs/notes.txt"))?
+        std.sys.Fs.write("$u/$n/Docs/report.txt", b"draft two")?
+        let mended = ingest(h, "/src", "TM-006")?
+        assert mended.copied == 2 && mended.failed == 0
+        assert find_drive("TM-006")?.get()?.state == "staged"
+        let paths: Vec<str> = []
+        for row in sql"SELECT path FROM files ORDER BY path".query_as<TmPath>()? { paths.push(row.path.clone()) }
+        assert paths == ["$o/Docs/notes.txt", "$o/Docs/report.txt", "$n/Docs/notes.txt", "$n/Docs/report.txt"]
+        // Archived once more, it has every backup and stays as it is.
+        let again = ingest(h, "/src", "TM-006")?
+        assert again.copied == 0 && find_drive("TM-006")?.get()?.state == "staged"
+        // A backup that unmounts while a copied drive is read stops the pass, and says so.
+        std.sys.write_text("/vanish", "$u/$new/$new/Data\t$u/$old/$old")?
+        let gone = try { let _ = ingest(h, "/src", "TM-006")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert gone.contains("unmounted the backup $old") && gone.contains("TM-006 is already copied")
+        assert find_drive("TM-006")?.get()?.state == "staged" && totals()?.files == 4
+    }
+}
+
+/// While the person is asked, another drive's copy finishes this one.
+priv layer FinishedMeanwhile: Operator needs { sql.Db } {
+    fn wait_space(message: str) fails { Stop } { let _ = message }
+    fn wait_for(prompt: str) fails { Stop } {
+        let _ = prompt
+        let _ = try sql"UPDATE drives SET state = 'staged'".exec()
+    }
+    fn notify(title: str, message: str) {
+        let _ = title
+        let _ = message
+    }
+    fn check_pause() fails { Stop } {}
+    fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } { tree }
+}
+
+test "a drive another copy finished while Spoon asked about a Time Machine backup is left as it is" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let h = Home { root: "/home" }
+        let u = "/Volumes/.timemachine/UUID"
+        let old = "2024-01-01-000000.backup"
+        let new = "2024-02-01-000000.backup"
+        std.sys.write_text("/tmutil-out", "$u/$old/$old\n$u/$new/$new\n")?
+        std.sys.Fs.make_dir_all("$u/$new/$new/Data/Docs")?
+        std.sys.Fs.write("$u/$new/$new/Data/Docs/notes.txt", b"keep")?
+        let part = provide { Operator.Auto } { ingest(h, "/src", "TM-008")? }
+        assert part.copied == 1 && part.failed == 1
+        let why = provide { FinishedMeanwhile } { try { let _ = ingest(h, "/src", "TM-008")?; "" } catch { Stop { reason } => reason, _ => ? } }
+        assert why.contains("TM-008 was finished by another copy")
+        assert sql"SELECT pass_done FROM drives WHERE label = 'TM-008'".scalar<i64>()? == 1
+    }
+}
+
+test "a Time Machine backup whose only file could not be read is not a backup the copy lacks" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let h = Home { root: "/home" }
+        let u = "/Volumes/.timemachine/UUID"
+        let old = "2024-01-01-000000.backup"
+        let new = "2024-02-01-000000.backup"
+        std.sys.write_text("/tmutil-out", "$u/$old/$old\n$u/$new/$new\n")?
+        std.sys.Fs.make_dir_all("$u/$old/$old/Data/Docs")?
+        std.sys.Fs.make_dir_all("$u/$new/$new/Data/Docs")?
+        std.sys.Fs.write("$u/$new/$new/Data/Docs/notes.txt", b"keep")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$u/$new/$new/Data/Docs/notes.txt"), std.path.OsPath.from_str("$u/$old/$old/Data/Docs/notes.txt"))?
+        let first = ingest(h, "/src", "TM-007")?
+        assert first.copied == 1 && find_drive("TM-007")?.get()?.state == "staged"
+        // As when the older backup's one file of its own could not be read, and was accepted.
+        let d = find_drive("TM-007")?.get()?
+        std.sys.Fs.write("$u/$old/$old/Data/Docs/draft.txt", b"draft")?
+        record_skip(d.id, "$old/$old/Data/Docs/draft.txt", .Failed, "could not copy: I/O error", 1, 5)?
+        let again = ingest(h, "/src", "TM-007")?
+        assert again.copied == 0 && find_drive("TM-007")?.get()?.state == "staged" && totals()?.files == 1
+    }
+}
+
+priv fn recorded(size: i64, mtime_ns: i64) -> Known {
+    Known { path: "", size, mtime_ns, content_id: 1, sha256: "", stage_path: "", state: "staged" }
+}
+
+test "a file an older Time Machine backup holds is found where it was recorded, a resource fork under either name" {
+    provide { std.sys.MemFs, DirLinks } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.Fs.write("/r/a", b"data")?
+        std.sys.Fs.write("/r/b", b"more data")?
+        std.sys.Fs.write("/r/b.rsrcfork", b"a file of that name")?
+        std.sys.Fs.write("/fork", b"fork!")?
+        std.sys.write_text("/links", "/r/a$FORK_PATH\t/fork\n/r/b$FORK_PATH\t/fork\n")?
+        let at = std.sys.Fs.stat("/r/a")?.modified.ns
+        assert still_recorded("/r", "a", recorded(4, at))
+        assert !still_recorded("/r", "a", recorded(5, at))
+        assert !still_recorded("/r", "gone", recorded(4, at))
+        assert still_recorded("/r", "a$FORK_SUFFIX", recorded(5, at))
+        assert still_recorded("/r", "b$FORK_SUFFIX~fork2", recorded(5, at))
+        assert !still_recorded("/r", "b$FORK_SUFFIX~fork2", recorded(6, at))
+        assert !still_recorded("/r", "c$FORK_SUFFIX~fork2", recorded(5, at))
+        assert !still_recorded("/r", "a~fork2", recorded(5, at))
+    }
+}
+
+test "a Time Machine disk that macOS will not let Spoon read stops with what to do" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/denied/$TM_STORE/iMac")?
+        let why = try { let _ = ingest(Home { root: "/home" }, "/denied", "TM-001")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert why.contains("Full Disk Access")
+    }
+}
+
+/// `tmutil` prints what `/tmutil-out` holds, and fails when it is missing, as without Full
+/// Disk Access; `df` reports plenty of room.
+priv layer TmUtil: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/usr/bin/tmutil" {
+            let out: Option<str> = try std.sys.Fs.read_text("/tmutil-out")
+            return match out {
+                .Some(t) => std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: t, stderr: "" },
+                .None => std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "Operation not permitted" },
+            }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "Filesystem blocks used available\n/dev/test 1000000000 0 1000000000\n", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+test "an APFS Time Machine disk is archived from its mounted backups, each version once" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, TmUtil, FileMeta.None, DirLinks, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        std.sys.Fs.make_dir_all("/src/2024-02-01-000000.previous")?
+        std.sys.Fs.write("/src/$TM_MANIFEST", b"manifest")?
+        let h = Home { root: "/home" }
+        // Time Machine has not mounted the backups: as without Full Disk Access.
+        let why = try { let _ = ingest(h, "/src", "TM-002")?; "" } catch { Stop { reason } => reason, _ => ? }
+        assert why.contains("Full Disk Access")
+        let u = "/Volumes/.timemachine/UUID"
+        let old = "$u/2024-01-01-000000.backup/2024-01-01-000000.backup/Data"
+        let new = "$u/2024-02-01-000000.backup/2024-02-01-000000.backup/Data"
+        std.sys.write_text("/tmutil-out", "${std.path.parent(old) ?? ""}\n${std.path.parent(new) ?? ""}\n")?
+        for b in [old.clone(), new.clone()] {
+            let mount = std.path.parent(std.path.parent(b) ?? "") ?? ""
+            std.sys.Fs.make_dir_all("$b/Users/a/Docs")?
+            std.sys.Fs.make_dir_all("$mount/.com.apple.TimeMachine.IOCheck")?
+            std.sys.Fs.write("$mount/.com.apple.TimeMachine.IOCheck/check", b"io")?
+            std.sys.Fs.write("$mount/$TM_MANIFEST", b"manifest")?
+        }
+        // Photos did not change: the newer backup has the same folder.
+        std.sys.Fs.make_dir_all("$old/Users/a/Photos")?
+        std.sys.Fs.write("$old/Users/a/Photos/p1.jpg", b"photo one")?
+        std.sys.write_text("/links", "$new/Users/a/Photos\t$old/Users/a/Photos\n")?
+        std.sys.Fs.make_dir_all("$new/Users/a/Photos")?
+        // notes.txt did not change, in a folder that did: the same file in both.
+        std.sys.Fs.write("$old/Users/a/Docs/notes.txt", b"keep")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$old/Users/a/Docs/notes.txt"), std.path.OsPath.from_str("$new/Users/a/Docs/notes.txt"))?
+        std.sys.Fs.write("$old/Users/a/Docs/report.txt", b"draft one")?
+        std.sys.Fs.write("$new/Users/a/Docs/report.txt", b"draft two")?
+        std.sys.Fs.write("$old/Users/a/Docs/old.txt", b"old")?
+        // The data volume of a startup disk.
+        for d in ["Library/Caches", "Applications/X.app", "private/var/vm"] { std.sys.Fs.make_dir_all("$new/$d")? }
+        std.sys.Fs.write("$new/Library/Caches/c", b"cache")?
+        std.sys.Fs.write("$new/Applications/X.app/x", b"app")?
+
+        let r = ingest(h, "/src", "TM-002")?
+        assert r.failed == 0
+        let paths: Vec<str> = []
+        for row in sql"SELECT path FROM files ORDER BY path".query_as<TmPath>()? { paths.push(row.path.clone()) }
+        let o = "2024-01-01-000000.backup/2024-01-01-000000.backup/Data/Users/a"
+        let n = "2024-02-01-000000.backup/2024-02-01-000000.backup/Data/Users/a"
+        assert paths == ["$o/Docs/old.txt", "$o/Docs/report.txt", "$n/Docs/notes.txt", "$n/Docs/report.txt", "$n/Photos/p1.jpg"]
+        assert r.bytes == 3 + 9 + 4 + 9 + 9
+        let reasons: Vec<str> = []
+        for s in sql"SELECT path, kind, reason, files, bytes FROM skipped ORDER BY path".query_as<SkipRow>()? { reasons.push("${s.path}: ${s.reason}") }
+        assert reasons.contains("2024-02-01-000000.backup/2024-02-01-000000.backup/Data/Applications: rule /Applications")
+        assert reasons.contains("2024-02-01-000000.backup/2024-02-01-000000.backup/Data/Library/Caches: rule /Library/Caches")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("TM-002 is a Time Machine disk")
+    }
+}
