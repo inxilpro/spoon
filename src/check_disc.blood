@@ -2,7 +2,7 @@ namespace spoon
 
 /// Check a mounted disc without ever settling a burn, releasing staging or changing
 /// verification state. A portable catalog describes its own disc as planned.
-pub fn check_existing(h: Home, requested: str) -> str needs { sql.Db, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+pub fn check_existing(h: Home, requested: str) -> str needs { FileMeta, sql.Db, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
     let lock = take_lock(h, "optical")?
     defer std.sys.Fs.Lock.release(move lock)
     let label = requested.clone()
@@ -37,7 +37,7 @@ priv fn discard_snapshot(dir: str) needs { std.sys.Fs } {
 
 /// Returns how many files or parts were checked, and a note (empty, or a sentence after a
 /// space) when the inventory's original paths are not the catalog's.
-priv fn check_mounted(label: str, mount: str, meta: str) -> (u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+priv fn check_mounted(label: str, mount: str, meta: str) -> (u64, str) needs { FileMeta, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
     say_err("Checking $label's catalog and inventory")
     let readme = std.sys.Fs.read_text("$mount/README.txt")?
     if !readme.starts_with("$label ") { fail Stop { reason: "This disc's README does not identify $label." } }

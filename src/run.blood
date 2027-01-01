@@ -68,10 +68,47 @@ pub layer Operator.Auto: Operator needs { std.sys.Stdio } {
     fn choose_skips(move tree: PickTree) -> PickTree fails { Stop } { tree }
 }
 
+/// A mounted disc's folders that `on_disc` has listed: for each, its names by their decomposed
+/// form, keyed `FOLDER<NUL>NAME`, with "" where two names share one.
+pub struct DiscNames {
+    pub listed: Set<str> = Set.new(),
+    pub names: Map<str, str> = Map.new(),
+}
+
+/// Where the file a catalog names `rel` is on the disc mounted at `mount`. hdiutil writes
+/// names decomposed (`é` as `e` and an accent), and a mounted disc finds a name in a folder
+/// of about 40 entries or more only as hdiutil wrote it, while the catalog can hold the name
+/// composed, as a Linux or Windows drive keeps it. So a name that is not there as the catalog
+/// writes it is looked for in its folder by its decomposed form, and taken only when exactly
+/// one entry has that form. Returns `mount/rel` when nothing matches, so opening it fails as
+/// it did. It finds a name, not bytes: the caller still checks what it reads.
+pub fn on_disc(mount: str, rel: str, mut seen: DiscNames) -> str needs { std.sys.Fs, FileMeta } {
+    let path = std.path.join(mount, rel)
+    if std.sys.Fs.exists(path) ?? false { return path }
+    let at = mount.clone()
+    for name in rel.split("/") {
+        let next = std.path.join(at, name)
+        if !(std.sys.Fs.exists(next) ?? false) {
+            if seen.listed.insert(at.clone()) {
+                for e in std.sys.Fs.list(at) ?? [] {
+                    let key = "$at\u{0}${FileMeta.decomposed(e.name)}"
+                    let taken = seen.names.contains(key)
+                    let _ = seen.names.insert(key, if taken { "" } else { e.name.clone() })
+                }
+            }
+            let found = seen.names.lookup("$at\u{0}${FileMeta.decomposed(name)}") ?? ""
+            if found.is_empty() { return path }
+            next = std.path.join(at, found)
+        }
+        at = next
+    }
+    at
+}
+
 /// Reads every piece back from the mounted disc or image and compares it with the catalog,
 /// along with the disc's own files listed in `meta` (`name<TAB>sha256` lines). Returns one line
 /// per problem; an empty list means the disc is good.
-pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec<str> needs { FileMeta, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let problems: Vec<str> = []
     for line in meta.lines() {
         let cols = line.split("\t")
@@ -88,8 +125,9 @@ pub fn verify_disc(label: str, mount: str, pieces: [PieceRow], meta: str) -> Vec
     for p in pieces { total += p.length.to_u64() }
     let now = std.sys.Clock.now()
     let meter = CopyMeter { done: 0, total, started_ns: now, drawn_ns: 0, moved_ns: now }
+    let seen = DiscNames {}
     for p in pieces {
-        let path = std.path.join(mount, p.disc_path)
+        let path = on_disc(mount, p.disc_path, mut seen)
         let m = meter
         let read = try {
             // Only whole files have a BLAKE3 digest. A part has its own SHA-256.
@@ -158,7 +196,7 @@ pub struct BurnReport {
 /// Plans, builds, burns and verifies discs until the queue is empty. Every step is recorded
 /// before the next one starts, so running it again after a crash continues where it stopped.
 /// Only one burn loop runs per spoon home at a time.
-pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+pub fn burn_loop(h: Home, o: BurnOptions) -> BurnReport needs { FileMeta, sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     // The burner needs both the optical drive and the queue. Reading an existing
     // disc needs only the first; moving staged files needs only the second.
     let optical = take_lock(h, "optical")?
@@ -186,7 +224,7 @@ pub fn take_lock(h: Home, role: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fai
     }
 }
 
-priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { FileMeta, sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let report = BurnReport { verified: [], coasters: [], drives_done: [] }
     finish_renames(h)?
     let moved = adopt_moved_home(h)?
@@ -272,7 +310,7 @@ priv fn burn_locked(h: Home, o: BurnOptions) -> BurnReport needs { sql.Db, sql.s
 /// image, which was checked file by file before the burn: one pass at the drive's full speed,
 /// where opening each file costs seeks. When the raw disc cannot be read, or differs, every
 /// file is read and checked against the catalog, which decides.
-priv fn read_back(d: DiscRow, m: Mounted) -> Vec<str> needs { sql.Db, Burner, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error } {
+priv fn read_back(d: DiscRow, m: Mounted) -> Vec<str> needs { FileMeta, sql.Db, Burner, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error } {
     let want = image_sha(d.id)?
     if !want.is_empty() {
         let got = try Burner.read_raw("verify ${d.label}", m, d.image_bytes.to_u64())

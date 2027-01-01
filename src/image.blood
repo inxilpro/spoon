@@ -7,7 +7,7 @@ namespace spoon
 /// Returns the image size, or `.None` when the image came out bigger than the disc (the
 /// catalog copy grew); the disc is then unplanned so its files are planned again. A disc whose
 /// files were all left off it (see `mend_staged`) is dropped, and the size is 0.
-pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+pub fn build_disc(h: Home, d: DiscRow) -> Option<u64> needs { FileMeta, sql.Db, sql.sqlite.Sqlite, Burner, Operator, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let src = std.path.join(h.images(), d.label)
     if std.sys.Fs.exists(src)? { std.sys.Fs.remove_tree(src)? }
     std.sys.Fs.make_dir_all(src)?

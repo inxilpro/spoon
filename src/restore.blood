@@ -561,17 +561,19 @@ ORDER BY id LIMIT $PAGE_ROWS
     let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
     let p = Progress.start("restore $drive", total, true)
     let disc = ""
+    let seen = DiscNames {}
     for piece in pieces {
         Operator.check_pause()?
         let mount = std.path.join(volumes, piece.label)
         if disc != piece.label {
             disc = piece.label.clone()
+            seen = DiscNames {}
             restore_dir(volumes)?
             while !std.sys.Fs.exists(mount)? {
                 Operator.wait_for("Insert $disc and continue when it appears at $mount.")?
             }
         }
-        targets[piece.target].id = restore_stream(std.path.join(mount, piece.disc_path), targets[piece.target], piece.offset, piece.length, piece.sha256, mut p, mut buf)?
+        targets[piece.target].id = restore_stream(on_disc(mount, piece.disc_path, mut seen), targets[piece.target], piece.offset, piece.length, piece.sha256, mut p, mut buf)?
     }
     for i in 0..targets.len() {
         let t = targets[i]

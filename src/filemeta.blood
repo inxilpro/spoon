@@ -20,11 +20,16 @@ pub service FileMeta {
     /// Sets one extended attribute of the file at `path` (never of a link's target). Fails
     /// where the file system takes none.
     fn set_xattr(path: str, _name: str, _value: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, path) }
+    /// `name` in Unicode's canonical decomposition (NFD: `é` as `e` and an accent), so two
+    /// spellings of one name compare equal; `name` itself where nothing decomposes it.
+    fn decomposed(name: str) -> str { name.clone() }
 }
 
-/// macOS's calls for extended attributes and for the attributes `utimensat` cannot set. A
-/// `[u8]` argument passes as a pointer and a length, a `@ptr` one as the pointer alone.
+/// macOS's calls for extended attributes and for the attributes `utimensat` cannot set, and
+/// Foundation's decomposition of a name (`spoon_decompose` in mac/native_mac.m). A `[u8]`
+/// argument passes as a pointer and a length, a `@ptr` one as the pointer alone.
 pub shareable extern service XattrSys {
+    @target(os = "macos") fn decompose(name: [u8], mut out: [u8]) -> i64 = "spoon_decompose";
     @target(os = "macos") fn listxattr(path: std.ffi.CStr, mut names: [u8], options: i32) -> i64 fails { std.os.Errno } = "listxattr";
     @target(os = "macos") fn getxattr(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8], position: u32, options: i32) -> i64 fails { std.os.Errno } = "getxattr";
     @target(os = "macos") fn setxattr(path: std.ffi.CStr, name: std.ffi.CStr, value: [u8], position: u32, options: i32) -> i32 fails { std.os.Errno } = "setxattr";
@@ -97,6 +102,16 @@ pub layer FileMeta.Live: FileMeta needs { std.os.Libc, XattrSys } {
                 _ => fail std.sys.io(std.sys.IoKind.Invalid, path),
             }
         }
+    }
+    fn decomposed(name: str) -> str {
+        if !std.os.macos() { return name.clone() }
+        // Unicode keeps a decomposition within 3 times the UTF-8 bytes; a name that does not
+        // fit, or is not UTF-8, is compared as it is.
+        let cap = name.len() * 3 + 16
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let n = XattrSys.decompose(std.bytes.of_str(name).view_of(), mut buf.slice_mut(0u64, cap))
+        if n < 0 { return name.clone() }
+        std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
     }
 }
 

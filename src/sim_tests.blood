@@ -433,6 +433,94 @@ test "an image that comes out bigger than its disc is planned again with less on
     }
 }
 
+/// Images as hdiutil writes them: a composed `é` in any name becomes `e` and an accent. The
+/// in-memory file system then finds such a file only by that name, as a mounted disc does in
+/// a folder of about 40 entries or more. With `damage`, the file's bytes change too.
+priv layer Decomposing(damage: bool): Burner needs { Burner, std.sys.Fs } {
+    fn status() -> DriveStatus fails { ToolError } { Burner.status()? }
+    fn make_image(dir: str, volume: str, image: str, expect_bytes: u64) -> u64 fails { ToolError } {
+        let bytes = Burner.make_image(dir, volume, image, expect_bytes)?
+        let dirs: Vec<str> = [image.clone()]
+        while (try dirs.pop()).ok() is .Some(at) {
+            for e in std.sys.Fs.list(at) ?? [] {
+                let from = std.path.join(at, e.name)
+                let to = std.path.join(at, e.name.replace("é", "e\u{301}"))
+                if to != from {
+                    let moved = try {
+                        std.sys.Fs.rename(from, to)?
+                        if damage && e.kind == std.sys.FileKind.File { std.sys.Fs.write(to, b"SOMMET")? }
+                    }
+                    if moved is .Err(x) { fail ToolError { tool: "decompose $from", detail: x.kind.message() } }
+                }
+                if e.kind == std.sys.FileKind.Dir { dirs.push(to) }
+            }
+        }
+        bytes
+    }
+    fn burn(image: str, volume: str, image_bytes: u64) fails { ToolError } { Burner.burn(image, volume, image_bytes)? }
+    fn mount_disc(volume: str) -> Mounted fails { ToolError } { Burner.mount_disc(volume)? }
+    fn eject(m: Mounted) fails { ToolError } { Burner.eject(m)? }
+    fn mount_image(image: str) -> Mounted fails { ToolError } { Burner.mount_image(image)? }
+    fn unmount_image(m: Mounted) fails { ToolError } { Burner.unmount_image(m)? }
+    fn check_catalog(gz: str) fails { ToolError } { Burner.check_catalog(gz)? }
+    fn read_raw(label: str, m: Mounted, bytes: u64) -> str fails { ToolError } { Burner.read_raw(label, m, bytes)? }
+}
+
+/// Decomposes `é`, as `FileMeta.Live` decomposes every accent, and reads no metadata.
+priv layer Accents: FileMeta {
+    fn birth_ns(path: str) -> i64 {
+        let _ = path
+        0
+    }
+    fn xattrs(path: str) -> Vec<Xattr> {
+        let _ = path
+        []
+    }
+    fn decomposed(name: str) -> str { name.replace("é", "e\u{301}") }
+}
+
+priv fn haiti_drive() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/src/Amériques/March-May2001")?
+    std.sys.Fs.write("/src/Amériques/March-May2001/SommetdesAmériques.htm", b"sommet")?
+    std.sys.Fs.write("/src/Amériques/March-May2001/index.htm", b"index")?
+}
+
+test "names the catalog holds composed are found where the disc holds them decomposed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, Accents, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        haiti_drive()?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-010")?
+        let r = provide { Decomposing(false) } { burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })? }
+        assert r.verified == ["DISC-0001"]
+        assert std.sys.Fs.read_text("/sim-drive/DISC-0001/HDD-010/Ame\u{301}riques/March-May2001/SommetdesAme\u{301}riques.htm")? == "sommet"
+        assert totals()?.verified == 2
+        // Restoring reads the disc by the same names.
+        let _ = copy_tree("/sim-drive/DISC-0001", "/Volumes/DISC-0001")?
+        std.sys.Fs.make_dir_all("/out")?
+        assert restore_files(h, "HDD-010", "", "/out")?.contains("verified 2 files")
+        assert std.sys.Fs.read_text("/out/Spoon Restore/Amériques/March-May2001/SommetdesAmériques.htm")? == "sommet"
+    }
+}
+
+test "a file found by its decomposed name is still refused when its bytes differ" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, Accents, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
+        migrate()?
+        haiti_drive()?
+        let h = sim_home()
+        let _ = ingest(h, "/src", "HDD-010")?
+        let why = try {
+            let _ = provide { Decomposing(true) } { burn_loop(h, BurnOptions { capacity: small_disc(10), finish: true, max_discs: 0 })? }
+            ""
+        } catch {
+            Stop { reason } => reason,
+            e => "other failure",
+        }
+        assert why.contains("SommetdesAmériques.htm: SHA-256 differs")
+        assert totals()?.verified == 0
+    }
+}
+
 test "a split file whose staged copy changed is caught before its first part is built" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, sql.sqlite.Memory, Operator.Auto, Burner.Sim(faults([], [])) } {
         migrate()?

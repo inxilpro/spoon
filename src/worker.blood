@@ -443,7 +443,7 @@ priv fn already_archived(h: Home, label: str) -> str needs { sql.Db, std.sys.Fs,
 }
 
 /// Burns with the real drive, or with the fake burner in practice mode, and sums it up.
-priv fn burn_discs(h: Home, finish: bool, practice: bool) -> str needs { sql.Db, sql.sqlite.Sqlite, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
+priv fn burn_discs(h: Home, finish: bool, practice: bool) -> str needs { FileMeta, sql.Db, sql.sqlite.Sqlite, Operator, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, ToolError, Stop } {
     let o = BurnOptions { capacity: BD100_BYTES, finish, max_discs: 0 }
     check_burner_fits_home(practice)?
     let r = if practice {

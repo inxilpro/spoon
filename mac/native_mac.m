@@ -132,6 +132,20 @@ int32_t spoon_copy_text(const uint8_t *text, size_t len) {
     return ok ? 1 : 0;
 }
 
+// A UTF-8 name in Unicode's canonical decomposition (NFD), for comparing a catalog's name
+// with the one hdiutil wrote on a disc. Returns its length in bytes, or -1 when the name is
+// not UTF-8 or the result does not fit in `cap`. Any thread.
+int64_t spoon_decompose(const uint8_t *name, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding];
+        if (s == nil) return -1;
+        NSData *d = [s.decomposedStringWithCanonicalMapping dataUsingEncoding:NSUTF8StringEncoding];
+        if (d == nil || d.length > cap) return -1;
+        [d getBytes:out length:d.length];
+        return (int64_t)d.length;
+    }
+}
+
 // Spoon.app's folder, for the firewall's rule about it.
 int32_t spoon_app_path(uint8_t *out, size_t cap) {
     NSData *path = [NSBundle.mainBundle.bundlePath dataUsingEncoding:NSUTF8StringEncoding];

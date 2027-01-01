@@ -82,8 +82,9 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `source.blood`: the `Source` service, the drive ingest reads (listing, stats, bytes at an offset,
   metadata, volume identity). `Source.Local` is a drive on this Mac; staging stays on `std.sys.Fs`.
 - `filemeta.blood`: the `FileMeta` service (creation time, extended attributes) over `lstat` and
-  `listxattr`/`getxattr`, and for a restore `setattrlist`/`setxattr`; `main` provides the C
-  services, tests use `FileMeta.None`, which reads nothing and refuses to set anything.
+  `listxattr`/`getxattr`, and for a restore `setattrlist`/`setxattr`, and a name's Unicode
+  decomposition (`decomposed`); `main` provides the C services, tests use `FileMeta.None`,
+  which reads nothing, refuses to set anything and decomposes nothing.
 - `restore.blood`: `restore_files` copies a drive's files from discs into a new folder and checks
   them against the catalog, then puts back what else the catalog holds (`restore_meta`:
   resource fork, modified date, attributes, creation date, permissions, in that order), and
@@ -94,7 +95,10 @@ Layout (all `namespace spoon` except `src/gui/`):
 - `run.blood`: the `Operator` service (prompts, notifications), read-back verification, `burn_loop`.
   After `settle` commits, `retire_staged` deletes the disc's staged copies, or with Keep Burned
   Files (`keep-burned` in the home) renames them into `burned/`; nothing in the catalog points
-  there, and the 1 TB budget (`measure_home`) leaves it out.
+  there, and the 1 TB budget (`measure_home`) leaves it out. Open a catalog's file on a mounted
+  disc or image through `on_disc`, never `mount/disc_path`: hdiutil writes names decomposed (`é` as `e`
+  and an accent), and a mounted disc finds a name in a folder of about 40 entries or more only
+  as written, while the catalog can hold it composed.
 - `storage.blood`: the 1 TB staging budget, one `Ledger` shared by the copies running at once.
   It keeps a running total of what the home uses: measured with `du` once, then raised by
   every grant. Every 8 GB a copy asks only the disk's free space (`df`), so the 250 GB burn
