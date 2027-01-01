@@ -924,7 +924,26 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
         }
     }
     if !lacks.is_empty() { say_err("$label was copied without the backup $lacks, which can be read now, so it is copied") }
-    if record_only && lacks.is_empty() {
+    // Before 0.0.58 an item whose name a companion could not read was taken for a device,
+    // socket or pipe and left out. A file this scan finds there, or under it, is copied.
+    let misread: u64 = 0
+    if record_only {
+        let did = drive.id
+        let special: Set<str> = Set.new()
+        for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'special'".query_as<SkipRow>()? { special.insert(r.path.clone()) }
+        if !special.is_empty() {
+            for e in sc.files {
+                if known.contains(e.rel) { continue }
+                let at = ""
+                for part in e.rel.split("/") {
+                    at = join_rel(at, part)
+                    if special.contains(at) { misread += 1; break }
+                }
+            }
+        }
+    }
+    if misread > 0 { say_err("$label was copied without ${count(misread.to_i64(), "file")} that an earlier version of Spoon took for special files; they can be read now, so they are copied") }
+    if record_only && lacks.is_empty() && misread == 0 {
         replace_left_out(drive.id, label, sc.left_out, known)?
         say_err("$label is already copied, so nothing was copied; its skipped files are recorded for searches")
         return IngestReport { copied: 0, bytes: 0, duplicates: 0, already: sc.files.len(), skipped: 0, failed: 0 }
@@ -1758,6 +1777,33 @@ test "retrying another file cannot clear a lost staging copy" {
         assert ingest(h, "/src", d.label)?.failed == 2
         assert problem_count(d.id)? == 2
         assert find_drive(d.label)?.get()?.state == "ingesting"
+    }
+}
+
+test "a copied drive archived again copies what an earlier version left out as special files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Source.Local, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        sample_drive("/src")?
+        let h = Home { root: "/home" }
+        let _ = ingest(h, "/src", "HDD-001")?
+        let d = find_drive("HDD-001")?.get()?
+        assert d.state == "staged" && d.files == 3
+        // As 0.0.57 recorded a file and a folder whose names a companion could not read.
+        let why = "not a regular file (device, socket or pipe)"
+        record_skip(d.id, "Photos/caf\u{e9}.jpg", .Special, why, 0, 0)?
+        record_skip(d.id, "\u{e9}t\u{e9}", .Special, why, 0, 0)?
+        std.sys.Fs.make_dir_all("/src/\u{e9}t\u{e9}/plage")?
+        std.sys.write_text("/src/Photos/caf\u{e9}.jpg", "a table")?
+        std.sys.write_text("/src/\u{e9}t\u{e9}/plage/mer.jpg", "the sea")?
+        let again = ingest(h, "/src", "HDD-001")?
+        assert again.copied == 2 && again.failed == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("copied without 2 files that an earlier version of Spoon took for special files")
+        let now = find_drive("HDD-001")?.get()?
+        assert now.state == "staged" && now.files == 5
+        // Nothing is left to mend, so archiving it once more copies nothing.
+        std.sys.write_text("/src/later.txt", "later")?
+        assert ingest(h, "/src", "HDD-001")?.copied == 0
+        assert find_drive("HDD-001")?.get()?.files == 5
     }
 }
 
