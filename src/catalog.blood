@@ -149,6 +149,30 @@ CREATE INDEX left_out_drive ON left_out(drive_id);
 CREATE VIRTUAL TABLE left_out_fts USING fts5(path, content='left_out', content_rowid='id')
 """
 
+/// Each folder of each drive, with the files beneath it (`files`, `bytes`) and directly in it
+/// (`here`), so the Catalog opens a folder without reading every path under it. `parent` is
+/// the folder holding it as a path prefix ending in `/`, empty at the drive's root; the root
+/// itself is the row with an empty `parent` and `name`. It is derived from `files`, changed in
+/// the same transactions (`FolderDelta`), and nothing that copies, burns or restores reads it.
+/// `folders_built` lists the drives whose rows are complete; older drives are built while
+/// Spoon is idle (`build_folders`), and `list_folder` reads paths for the rest meanwhile.
+///
+/// The full-text index of left-out files goes: keeping it up to date took most of the time
+/// Skip Deleted took, and searching skipped files reads `left_out` instead (see `match_page`).
+pub const SCHEMA_V6: str = """
+CREATE TABLE folders(
+  drive_id INTEGER NOT NULL,
+  parent TEXT NOT NULL,
+  name TEXT NOT NULL,
+  files INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  here INTEGER NOT NULL,
+  PRIMARY KEY(drive_id, parent, name)
+) WITHOUT ROWID;
+CREATE TABLE folders_built(drive_id INTEGER PRIMARY KEY);
+DROP TABLE left_out_fts
+"""
+
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "catalog_v1", up: SCHEMA_V1 },
@@ -156,6 +180,7 @@ pub fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 3, name: "catalog_v3", up: SCHEMA_V3 },
         sql.Migration { version: 4, name: "catalog_v4", up: SCHEMA_V4 },
         sql.Migration { version: 5, name: "catalog_v5", up: SCHEMA_V5 },
+        sql.Migration { version: 6, name: "catalog_v6", up: SCHEMA_V6 },
     ]
 }
 
@@ -230,6 +255,8 @@ pub fn begin_drive(label: str, source: str, id: VolumeId, rules: str) -> DriveRo
     let uuid = id.volume_uuid.clone()
     let model = id.model.clone()
     let _ = sql"INSERT INTO drives(label, source, model, capacity, volume_uuid, state, skip_rules, added_at) VALUES($label, $source, $model, $cap, $uuid, 'ingesting', $rules, $at)".exec()?
+    // A new drive has no files, so its folders are complete: each file adds itself.
+    let _ = sql"INSERT OR IGNORE INTO folders_built(drive_id) SELECT id FROM drives WHERE label = $label".exec()?
     log_event("drive", "began $label from $source")?
     find_drive(label)?.unwrap_or(DriveRow { id: 0, label: "", source: "", state: "", files: 0, bytes: 0, volume_uuid: "" })
 }
@@ -241,6 +268,8 @@ pub fn forget_drive(drive_id: i64) needs { sql.Db } fails { sql.Error } {
     if sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind IN ('failed', 'unreadable')".scalar<i64>()? > 0 { return }
     clear_left_out(drive_id, true)?
     let _ = sql"DELETE FROM skipped WHERE drive_id = $drive_id".exec()?
+    let _ = sql"DELETE FROM folders WHERE drive_id = $drive_id".exec()?
+    let _ = sql"DELETE FROM folders_built WHERE drive_id = $drive_id".exec()?
     let _ = sql"DELETE FROM drives WHERE id = $drive_id".exec()?
 }
 
@@ -352,7 +381,144 @@ pub fn record_file(drive_id: i64, path: str, size: u64, mtime_ns: i64, info: Fil
     }
     let _ = sql"INSERT INTO files_fts(rowid, path) VALUES($fid, $path)".exec()?
     let _ = sql"UPDATE drives SET files = files + 1, bytes = bytes + $n WHERE id = $drive_id".exec()?
+    let folders = FolderDelta {}
+    folders.add(path, 1, n)
+    apply_folders(drive_id, folders)?
     result
+}
+
+/// What files added to or taken out of one drive change in its `folders` rows, per folder
+/// (keyed by its path prefix, empty for the root), to apply in the same transaction.
+pub struct FolderDelta {
+    rows: Map<str, FolderChange> = Map.new()
+}
+
+priv struct FolderChange { parent: str, name: str, files: i64, bytes: i64, here: i64 }
+
+/// Counts `files` files of `bytes` bytes at `path` (negative when they are taken out) in the
+/// root and every folder above the file.
+pub fn FolderDelta.add(mut d: FolderDelta, path: str, files: i64, bytes: i64) {
+    let at: u64 = 0
+    let up = ""
+    let name = ""
+    loop {
+        let rest: str = path[at..]
+        let cut = rest.find("/") ?? std.u64.MAX
+        let last = cut == std.u64.MAX
+        let key: str = path[..at].clone()
+        let c = d.rows.remove(key) ?? FolderChange { parent: up.clone(), name: name.clone(), files: 0, bytes: 0, here: 0 }
+        c.files += files
+        c.bytes += bytes
+        if last { c.here += files }
+        d.rows.insert(key, c)
+        if last { break }
+        up = path[..at].clone()
+        name = rest[..cut].clone()
+        at = at + cut + 1
+    }
+}
+
+/// Applies `d` to drive `drive_id`'s folders; a folder left with no files goes.
+pub fn apply_folders(drive_id: i64, d: FolderDelta) needs { sql.Db } fails { sql.Error } {
+    for (_, c) in d.rows.entries() {
+        let (p, n, f, b, h) = (c.parent.clone(), c.name.clone(), c.files, c.bytes, c.here)
+        if f == 0 && b == 0 && h == 0 { continue }
+        // An update, then an insert when there was no row: the engine's ON CONFLICT upsert
+        // failed as a unique violation inside Skip Deleted's transaction of a million files.
+        let changed = sql"UPDATE folders SET files = files + $f, bytes = bytes + $b, here = here + $h WHERE drive_id = $drive_id AND parent = $p AND name = $n".exec()?
+        if changed == 0 && f > 0 {
+            let _ = sql"INSERT INTO folders(drive_id, parent, name, files, bytes, here) VALUES($drive_id, $p, $n, $f, $b, $h)".exec()?
+        }
+        if changed > 0 && f < 0 { let _ = sql"DELETE FROM folders WHERE drive_id = $drive_id AND parent = $p AND name = $n AND files <= 0".exec()? }
+    }
+}
+
+@derive(sql.Row)
+priv struct Tally { files: i64, bytes: i64 }
+
+/// Whether drive `drive_id`'s folders are built and its root agrees with the drive's row. A
+/// change that forgot them shows here, and the idle worker builds them again.
+pub fn folders_ready(drive_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM folders_built WHERE drive_id = $drive_id".scalar<i64>()? == 0 { return false }
+    let root = sql"SELECT COALESCE(sum(files), 0) AS files, COALESCE(sum(bytes), 0) AS bytes FROM folders WHERE drive_id = $drive_id AND parent = '' AND name = ''".query_one<Tally>()?
+    let d = sql"SELECT files, bytes FROM drives WHERE id = $drive_id".query_opt<Tally>()?
+    match d { .Some(r) => r.files == root.files && r.bytes == root.bytes, .None => false }
+}
+
+/// The drives whose folders `build_folders` should build, in id order.
+pub fn folders_to_build() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for r in sql"SELECT id FROM drives ORDER BY id".query_as<IdRow>()? { if !folders_ready(r.id)? { out.push(r.id) } }
+    out
+}
+
+@derive(sql.Row)
+priv struct PathSize { path: str, size: i64 }
+
+/// Builds drive `drive_id`'s folders from its files in one transaction, reading the paths a
+/// page at a time in path order, and sets the drive's file count and size to what it read.
+/// About four seconds for a drive of a million files.
+pub fn build_folders(drive_id: i64) needs { sql.Db } fails { sql.Error } {
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let built = try { provide { sql.InTx(tx) } { build_folders_in(drive_id)? } }
+    if built is .Err(e) {
+        let _ = try sql.Db.rollback(tx)
+        fail e
+    }
+    sql.Db.commit(tx)?
+}
+
+priv fn build_folders_in(drive_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM folders WHERE drive_id = $drive_id".exec()?
+    // The folders the last path was in, outermost (the root) first, with what each holds so far.
+    let open: Vec<str> = [""]
+    let files: Vec<i64> = [0]
+    let bytes: Vec<i64> = [0]
+    let here: Vec<i64> = [0]
+    let after = ""
+    loop {
+        let page = sql"SELECT path, size FROM files WHERE drive_id = $drive_id AND path > $after ORDER BY path LIMIT $PAGE_ROWS".query_as<PathSize>()?
+        for f in page {
+            // Paths come in order, so a folder this path is not in holds no later path.
+            while open.len() > 1 && !f.path.starts_with(open[open.len() - 1]) { close_folder(drive_id, mut open, mut files, mut bytes, mut here)? }
+            loop {
+                let base = open[open.len() - 1].len()
+                let rest: str = f.path[base..]
+                let cut = rest.find("/") ?? std.u64.MAX
+                if cut == std.u64.MAX { break }
+                open.push(f.path[..base + cut + 1].clone())
+                files.push(0)
+                bytes.push(0)
+                here.push(0)
+            }
+            for i in 0..open.len() {
+                files[i] += 1
+                bytes[i] += f.size
+            }
+            here[open.len() - 1] += 1
+        }
+        if page.len().to_i64() < PAGE_ROWS { break }
+        after = page[page.len() - 1].path.clone()
+    }
+    while open.len() > 1 { close_folder(drive_id, mut open, mut files, mut bytes, mut here)? }
+    let (n, b, h) = (files[0], bytes[0], here[0])
+    if n > 0 { let _ = sql"INSERT INTO folders(drive_id, parent, name, files, bytes, here) VALUES($drive_id, '', '', $n, $b, $h)".exec()? }
+    let _ = sql"UPDATE drives SET files = $n, bytes = $b WHERE id = $drive_id".exec()?
+    let _ = sql"INSERT OR IGNORE INTO folders_built(drive_id) VALUES($drive_id)".exec()?
+}
+
+/// Records the innermost open folder and closes it.
+priv fn close_folder(drive_id: i64, mut open: Vec<str>, mut files: Vec<i64>, mut bytes: Vec<i64>, mut here: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let i = open.len() - 1
+    let p = open[i].clone()
+    let up = open[i - 1].clone()
+    let name: str = p[up.len()..p.len() - 1].clone()
+    let (n, b, h) = (files[i], bytes[i], here[i])
+    let _ = sql"INSERT INTO folders(drive_id, parent, name, files, bytes, here) VALUES($drive_id, $up, $name, $n, $b, $h)".exec()?
+    open.truncate(i)
+    files.truncate(i)
+    bytes.truncate(i)
+    here.truncate(i)
 }
 
 /// Queues bytes the archive had lost, now that `stage_path` holds a good copy of them. The
@@ -521,15 +687,12 @@ const LEFT_OUT_BATCH: u64 = 5000
 /// `accept_failures` and a pass that copies them change those.
 priv fn clear_left_out(drive_id: i64, all: bool) needs { sql.Db } fails { sql.Error } {
     let a: i64 = if all { 1 } else { 0 }
-    let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', id, path FROM left_out WHERE drive_id = $drive_id AND ($a = 1 OR kind <> 'failed')".exec()?
     let _ = sql"DELETE FROM left_out WHERE drive_id = $drive_id AND ($a = 1 OR kind <> 'failed')".exec()?
 }
 
 priv fn add_left_out(drive_id: i64, path: str, size: i64, mtime_ns: i64, kind: str) needs { sql.Db } fails { sql.Error } {
     let ext = ext_of(path)
-    let r = sql"INSERT INTO left_out(drive_id, path, size, mtime_ns, ext, kind) VALUES($drive_id, $path, $size, $mtime_ns, $ext, $kind) RETURNING id".returning_one<IdRow>()?
-    let rid = r.id
-    let _ = sql"INSERT INTO left_out_fts(rowid, path) VALUES($rid, $path)".exec()?
+    let _ = sql"INSERT INTO left_out(drive_id, path, size, mtime_ns, ext, kind) VALUES($drive_id, $path, $size, $mtime_ns, $ext, $kind)".exec()?
 }
 
 pub fn record_skip(drive_id: i64, path: str, kind: SkipKind, reason: str, files: u64, bytes: u64) needs { sql.Db } fails { sql.Error } {
@@ -567,7 +730,6 @@ priv fn drop_copied_failures(drive_id: i64) needs { sql.Db } fails { sql.Error }
         for r in page {
             let (rid, path) = (r.id, r.path.clone())
             if sql"SELECT count(*) FROM files WHERE drive_id = $drive_id AND path = $path".scalar<i64>()? == 0 { continue }
-            let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) VALUES('delete', $rid, $path)".exec()?
             let _ = sql"DELETE FROM left_out WHERE id = $rid".exec()?
         }
     }
@@ -622,7 +784,6 @@ pub fn accept_failures(label: str) -> u64 needs { sql.Db, std.sys.Clock } fails 
     }
     let n = problem_count(did)?
     // What could not be read is left out of the archive; a search for skipped files finds it.
-    let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', id, path FROM left_out WHERE drive_id = $did AND kind = 'failed'".exec()?
     let _ = sql"DELETE FROM left_out WHERE drive_id = $did AND kind = 'failed'".exec()?
     // One entry a path, with the most bytes any report of it gave.
     let bytes: Map<str, i64> = Map.new()
@@ -840,6 +1001,9 @@ pub fn match_page(q: Query, left_out: bool, after: i64) -> (Vec<MatchRow>, i64) 
         let rows = rows_in_runs(wanted, plan, true)?
         return (meeting(words_only(rows, plan.words), plan.either)?, next)
     }
+    // Left-out files have no full-text index: a scan of millions of them takes a tenth of a
+    // second, and keeping an index took most of Skip Deleted's time.
+    if left_out { return match_scan(r, true, after)? }
     let plan = search_plan(r, false, left_out)?
     let cols = match_cols(left_out, plan.alt.clone())
     if plan.words.is_empty() {
@@ -1149,7 +1313,7 @@ priv fn term_sql(t: Term, left_out: bool) -> sql.Query needs { sql.Db } fails { 
     match t.field {
         .Name => {
             let m = fts_match([t.value.clone()])
-            if left_out { sql"f.id IN (SELECT rowid FROM left_out_fts WHERE left_out_fts MATCH $m)" } else { sql"f.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $m)" }
+            if left_out { name_like(t.value) } else { sql"f.id IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $m)" }
         },
         .Drive => {
             let ids = drive_ids(t.value)?

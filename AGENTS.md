@@ -23,8 +23,14 @@ Layout (all `namespace spoon` except `src/gui/`):
   from `TypeFill`, which the worker runs while idle. Staged copies and images are recorded by
   full path; `adopt_moved_home` re-points them after the Spoon folder moves, before a copy,
   burn or rename uses them. `left_out` holds one row per file a copy left out (picks, accepted
-  failures, skip rules other than the startup-disk `@when` ones), for `skipped:yes` searches;
-  nothing staged, packed or burned reads it.
+  failures, skip rules other than the startup-disk `@when` ones), for `skipped:yes` searches,
+  which scan it (it has no full-text index); nothing staged, packed or burned reads it.
+  `folders` holds each drive's folders with their totals, for browsing: derived from `files`
+  and changed in the same transaction as any file added or taken out (`FolderDelta`,
+  `apply_folders`), or marked unbuilt in it and built again after, as Skip Deleted does: the
+  engine failed Skip Deleted's commit when it also changed a million folder rows. A new way of
+  adding or removing files must do one or the other; a drive whose root disagrees with its row
+  is built again while idle (`folders_ready`, `build_folders`).
 - `lookup.blood`: how Spoon brings the catalog's big tables together in its own code: contents
   and pieces by id (`contents_by_id`, `pieces_by_content`, `held_of`), a disc's pieces a page
   at a time (`pieces_page`). Its header says why and gives the rule: a statement reads one big

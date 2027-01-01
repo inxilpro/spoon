@@ -101,7 +101,32 @@ SELECT 1 + (i % {drives}), 'System/Library/Caches/' || (i / 2), CASE i % 4 WHEN 
   CASE i % 4 WHEN 0 THEN 'rule' WHEN 1 THEN 'picked' WHEN 2 THEN 'failed' ELSE 'damaged' END
 FROM n""")
 step("files_fts", "INSERT INTO files_fts(rowid, path) SELECT id, path FROM files")
-step("left_out_fts", "INSERT INTO left_out_fts(left_out_fts) VALUES('rebuild')")
+# Each drive's folders, from its paths in order, as Spoon's `build_folders` makes them.
+def folder_rows():
+    drive, stack = None, []
+    def close(until):
+        while len(stack) > until:
+            prefix, n, b, h = stack.pop()
+            up = stack[-1][0] if stack else ""
+            yield (drive, up, prefix[len(up):-1] if prefix else "", n, b, h)
+    for d, path, size in con.execute("SELECT drive_id, path, size FROM files ORDER BY drive_id, path"):
+        if d != drive:
+            yield from close(0)
+            drive, stack = d, [["", 0, 0, 0]]
+        while len(stack) > 1 and not path.startswith(stack[-1][0]):
+            yield from close(len(stack) - 1)
+        while (cut := path.find("/", len(stack[-1][0]))) >= 0:
+            stack.append([path[:cut + 1], 0, 0, 0])
+        for f in stack:
+            f[1] += 1
+            f[2] += size
+        stack[-1][3] += 1
+    yield from close(0)
+rows = list(folder_rows())
+con.executemany("INSERT INTO folders(drive_id, parent, name, files, bytes, here) VALUES(?, ?, ?, ?, ?, ?)", rows)
+con.execute("INSERT INTO folders_built(drive_id) SELECT id FROM drives")
+con.commit()
+print(f"folders: {time.time() - t0:.0f}s", flush=True)
 for name in ("ext", "size", "mtime", "birth"):
     column = name if name in ("ext", "size") else name + "_ns"
     step(f"files_{name}", f"CREATE INDEX files_{name} ON files({column})")

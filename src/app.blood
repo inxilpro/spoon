@@ -1827,9 +1827,9 @@ pub fn window_turns(h: Home, mut app: App, mut r: ui.app.Runner<Win, Msg>, copie
         // One reader each for clicks, catalog refreshes, folders and searches, and label lookups.
         provide { sql.sqlite.Open(h.catalog(), readers: 4, trusted: true) } {
             prepare_catalog()?
-            // Filling in older files' types opens a connection of its own, so it waits for a
-            // catalog that needs it.
-            if begin_type_fill()? is .Some(_) {
+            // Filling in older files' types and building drives' folders open a connection of
+            // their own, so they wait for a catalog that needs them.
+            if begin_type_fill()? is .Some(_) || !folders_to_build()?.is_empty() {
                 let here = h.clone()
                 std.sync.Shared.with_mutex<Board, ()>(copies[0], |mut b: Board| { b.fill_home = .Some(here) })
             }

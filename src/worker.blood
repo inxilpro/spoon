@@ -33,8 +33,8 @@ pub struct Board {
     pub pick: PickTree = PickTree {}
     /// Counts trees handed to the window, so it knows to show a new one.
     pub pick_rev: u64 = 0
-    /// The catalog the window has open, whose older files' types the worker fills in while it
-    /// has no job (see `TypeFill`); `.None` once that is done.
+    /// The catalog the window has open, whose older files' types and drives' folders the worker
+    /// fills in while it has no job (see `TypeFill`, `build_folders`); `.None` once that is done.
     pub fill_home: Option<Home> = .None
     /// How far that has got, from 0 to 1, or below 0 while it is not running.
     pub fill_fraction: f64 = -1.0
@@ -278,7 +278,8 @@ priv fn end_job(board: std.sync.Shared<std.sync.Mutex<Board>>, w: Work, outcome:
     })
 }
 
-/// Fills in the types of the open catalog's older files a chunk at a time, until it is done or
+/// Fills in the types of the open catalog's older files a chunk at a time, then builds the
+/// folders of drives that have none (see `folders_ready`), until it is done or
 /// a job, quitting or another catalog interrupts it; the next idle moment picks it up again.
 /// A failure (such as another program writing the catalog) leaves it for the next start.
 priv fn fill_types_idle(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>) needs { std.sys.Fs, std.sys.Clock } {
@@ -287,7 +288,7 @@ priv fn fill_types_idle(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner
     let .Some(h) = home else { return }
     let r = try {
         provide { sql.sqlite.Open(h.catalog(), .{}) } {
-            match begin_type_fill()? {
+            let types = match begin_type_fill()? {
                 .None => true,
                 .Some(fill) => {
                     let done = false
@@ -307,6 +308,23 @@ priv fn fill_types_idle(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner
                     done
                 },
             }
+            // Then each drive's folders (see `build_folders`), one drive per transaction.
+            if types {
+                std.sync.Shared.with_mutex<Board, ()>(board, |mut b: Board| { b.fill_fraction = -1.0 })
+                let built = true
+                for id in folders_to_build()? {
+                    let stop = std.sync.Shared.with_mutex<Board, bool>(board, |mut b: Board| -> bool {
+                        let moved = match b.fill_home { .Some(x) => x != h, .None => true }
+                        b.job is .Some(_) || b.quit || moved
+                    })
+                    if stop || pending_home(boards, burner) is .Some(_) {
+                        built = false
+                        break
+                    }
+                    build_folders(id)?
+                }
+                built
+            } else { false }
         }
     }
     let finished = match r { .Ok(d) => d, .Err(_) => true }

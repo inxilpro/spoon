@@ -242,10 +242,12 @@ priv fn char_len(s: str) -> i64 {
     n
 }
 
-/// The folders query groups the files table directly: the engine keeps every row of a derived
-/// table, and the paths under a drive's root pass its 128 MiB limit at about a million files.
-/// It keeps every group too, so a folder with more folders inside it than the engine can hold
-/// is counted by `folders_by_page` instead. The files query picks the folder's files through
+/// A drive whose folders are built (see `folders_ready`) has its subfolders and their totals
+/// read from `folders`, a few milliseconds for any folder. Until then the folders query groups
+/// the files table directly, reading every path under the folder: the engine keeps every row
+/// of a derived table, and the paths under a drive's root pass its 128 MiB limit at about a
+/// million files. It keeps every group too, so a folder with more folders inside it than the
+/// engine can hold is counted by `folders_by_page` instead. The files query picks the folder's files through
 /// the (drive_id, path) index, and `file_rows` looks up where their bytes are (see lookup.blood).
 /// With `ignored` false, the items skip rules and notes left out are counted but not listed;
 /// what the person left out always shows.
@@ -253,65 +255,114 @@ pub fn list_folder(drive_id: i64, prefix: str, ignored: bool) -> Listing needs {
     let (lo, hi) = prefix_range(prefix)
     let from = char_len(prefix) + 1
     let max = LIST_MAX
-    let grouped = try sql"""
+    let picked: Vec<PickedFile> = []
+    let folders: Vec<FolderRow> = []
+    if folders_ready(drive_id)? {
+        // The folder table has each subfolder with its totals, and how many files sit
+        // directly here; those are read by seeking past each subfolder, or by reading every
+        // path beneath the folder when that reads fewer rows (a seek costs about a hundred).
+        folders = sql"SELECT name, files, bytes FROM folders WHERE drive_id = $drive_id AND parent = $prefix AND name <> '' ORDER BY name LIMIT $max".query_as<FolderRow>()?
+        let (up, name) = folder_key(prefix)
+        let me = sql"SELECT files, here FROM folders WHERE drive_id = $drive_id AND parent = $up AND name = $name".query_opt<FolderHere>()?
+        let .Some(m) = me else { return listing_of(drive_id, prefix, ignored, folders, picked)? }
+        if m.here == 0 { return listing_of(drive_id, prefix, ignored, folders, picked)? }
+        let want = std.num.min(m.here, max)
+        if folders.len().to_i64() * SEEK_ROWS < m.files {
+            seek_files(drive_id, prefix, lo, true, 16, want, mut picked)?
+            return listing_of(drive_id, prefix, ignored, folders, picked)?
+        }
+    } else {
+        let grouped = try sql"""
 SELECT substr(path, $from, instr(substr(path, $from), '/') - 1) AS name, count(*) AS files, sum(size) AS bytes
 FROM files
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') > 0
 GROUP BY name ORDER BY name LIMIT $max
 """.query_as<FolderRow>()
-    let folders: Vec<FolderRow> = match move grouped {
-        .Ok(rows) => rows,
-        .Err(e) => if e == sql.Error.Internal { folders_by_page(drive_id, prefix)? } else { fail e },
+        folders = match move grouped {
+            .Ok(rows) => rows,
+            .Err(e) => if e == sql.Error.Internal { folders_by_page(drive_id, prefix)? } else { fail e },
+        }
     }
     // One read finds a folder's files when it has up to `LIST_PAGE` of them. Past that the
     // engine would sort a bigger LIMIT in memory, and a filter on the path makes each page
-    // read the rest of the folder, so the rest are read a page of paths at a time in index
-    // order, seeking past each subfolder; a page after a seek starts small, as the next path
-    // is often another subfolder.
-    let picked = sql"""
+    // read the rest of the folder, so the rest are read by `seek_files`.
+    picked = sql"""
 SELECT id, substr(path, $from) AS name, size, content_id FROM files
 WHERE drive_id = $drive_id AND path >= $lo AND path < $hi AND instr(substr(path, $from), '/') = 0
 ORDER BY path LIMIT $LIST_PAGE
 """.query_as<PickedFile>()?
     if picked.len().to_i64() == LIST_PAGE {
         let after = "$prefix${picked[picked.len() - 1].name}"
-        let from_here = false
-        let size = LIST_PAGE
-        loop {
-            let page = if from_here {
-                sql"SELECT id, path, size, content_id FROM files WHERE drive_id = $drive_id AND path >= $after AND path < $hi ORDER BY path LIMIT $size".query_as<PickedPage>()?
-            } else {
-                sql"SELECT id, path, size, content_id FROM files WHERE drive_id = $drive_id AND path > $after AND path < $hi ORDER BY path LIMIT $size".query_as<PickedPage>()?
-            }
-            let sub = ""
-            for f in page {
-                let name: str = f.path[prefix.len()..]
-                let cut = name.find("/") ?? std.u64.MAX
-                if cut != std.u64.MAX {
-                    // Everything in this subfolder sorts below `name/`'s next string, `name0`.
-                    let folder: str = name[..cut]
-                    sub = "$prefix${folder}0"
-                    break
-                }
-                picked.push(PickedFile { id: f.id, name: name.clone(), size: f.size, content_id: f.content_id })
-            }
-            if picked.len().to_i64() >= max {
-                picked.truncate(max.to_u64())
+        seek_files(drive_id, prefix, after, false, LIST_PAGE, max, mut picked)?
+    }
+    listing_of(drive_id, prefix, ignored, folders, picked)?
+}
+
+/// About how many rows reading a folder's paths reads in the time one seek past a subfolder
+/// takes, on a catalog of millions of files.
+priv const SEEK_ROWS: i64 = 100
+
+@derive(sql.Row)
+priv struct FolderHere { files: i64, here: i64 }
+
+/// The `folders` row of the folder `prefix`: its parent's prefix and its name, both empty for
+/// the drive's root.
+pub fn folder_key(prefix: str) -> (str, str) {
+    if prefix.is_empty() { return ("", "") }
+    let trimmed: str = prefix[..prefix.len() - 1].clone()
+    let up = parent_prefix(trimmed)
+    let name: str = trimmed[up.len()..].clone()
+    (up, name)
+}
+
+/// Adds to `picked` the files directly in `prefix` from `after` on (with `from_here`, a path
+/// equal to it too), a page of paths at a time in index order, until `want` are picked or the
+/// folder ends. It seeks past each subfolder it meets; a page after a seek starts small, as
+/// the next path is often another subfolder.
+priv fn seek_files(drive_id: i64, prefix: str, after: str, from_here: bool, size: i64, want: i64, mut picked: Vec<PickedFile>) needs { sql.Db } fails { sql.Error } {
+    let (_, hi) = prefix_range(prefix)
+    let at = after.clone()
+    let inclusive = from_here
+    let n = size
+    loop {
+        let page = if inclusive {
+            sql"SELECT id, path, size, content_id FROM files WHERE drive_id = $drive_id AND path >= $at AND path < $hi ORDER BY path LIMIT $n".query_as<PickedPage>()?
+        } else {
+            sql"SELECT id, path, size, content_id FROM files WHERE drive_id = $drive_id AND path > $at AND path < $hi ORDER BY path LIMIT $n".query_as<PickedPage>()?
+        }
+        let sub = ""
+        for f in page {
+            let name: str = f.path[prefix.len()..]
+            let cut = name.find("/") ?? std.u64.MAX
+            if cut != std.u64.MAX {
+                // Everything in this subfolder sorts below `name/`'s next string, `name0`.
+                let folder: str = name[..cut]
+                sub = "$prefix${folder}0"
                 break
             }
-            if !sub.is_empty() {
-                after = sub
-                from_here = true
-                size = 16
-            } else if page.len().to_i64() < size {
-                break
-            } else {
-                after = page[page.len() - 1].path.clone()
-                from_here = false
-                size = std.num.min(size * 4, LIST_PAGE)
-            }
+            picked.push(PickedFile { id: f.id, name: name.clone(), size: f.size, content_id: f.content_id })
+            if picked.len().to_i64() >= want { break }
+        }
+        if picked.len().to_i64() >= want {
+            picked.truncate(want.to_u64())
+            break
+        }
+        if !sub.is_empty() {
+            at = sub
+            inclusive = true
+            n = 16
+        } else if page.len().to_i64() < n {
+            break
+        } else {
+            at = page[page.len() - 1].path.clone()
+            inclusive = false
+            n = std.num.min(n * 4, LIST_PAGE)
         }
     }
+}
+
+/// A folder's listing from its subfolders and the files picked in it.
+priv fn listing_of(drive_id: i64, prefix: str, ignored: bool, move folders: Vec<FolderRow>, picked: [PickedFile]) -> Listing needs { sql.Db } fails { sql.Error } {
     let files = file_rows(picked)?
     let (skipped, unread) = skipped_rows(drive_id, prefix, ignored)?
     let ignored = sql"SELECT count(*) FROM skipped WHERE drive_id = $drive_id AND kind NOT IN ('failed', 'unreadable', 'damaged', 'picked', 'kept')".scalar<i64>()?
@@ -597,10 +648,31 @@ test "a listing shows the folder's own files, its subfolders with totals, and wh
         assert zoe.files.len() == 1
         assert zoe.files[0].name == "é.txt"
         assert zoe.folders[0].name == "sub"
-        // Counting the folders from pages of paths gives what the engine's grouping gives.
-        for prefix in ["", "Photos/", "Zoë/", "Photos/2019/"] {
-            assert folders_by_page(d.id, prefix)? == list_folder(d.id, prefix, false)?.folders
+        // Counting the folders from pages of paths gives what the engine's grouping gives, and
+        // the folder table, kept as each file was recorded, gives the same as reading paths,
+        // and as building it again from them.
+        let prefixes = ["", "Photos/", "Zoë/", "Photos/2019/", "Photos0/", "Zoë/sub/"]
+        assert folders_ready(d.id)? && folders_ready(other.id)? && folders_to_build()?.is_empty()
+        let kept: Vec<(Vec<FolderRow>, Vec<FileRow>)> = []
+        for prefix in prefixes {
+            let l = list_folder(d.id, prefix, false)?
+            kept.push((l.folders.clone(), l.files.clone()))
         }
+        let _ = sql"DELETE FROM folders_built".exec()?
+        assert !folders_ready(d.id)? && folders_to_build()? == [d.id, other.id]
+        for i in 0..prefixes.len() {
+            let l = list_folder(d.id, prefixes[i], false)?
+            assert folders_by_page(d.id, prefixes[i])? == l.folders
+            assert kept[i] == (l.folders.clone(), l.files.clone())
+        }
+        let _ = sql"DELETE FROM folders".exec()?
+        for id in folders_to_build()? { build_folders(id)? }
+        assert folders_ready(d.id)? && folders_to_build()?.is_empty()
+        for i in 0..prefixes.len() {
+            let l = list_folder(d.id, prefixes[i], false)?
+            assert kept[i] == (l.folders.clone(), l.files.clone())
+        }
+        assert kept[0].0[0] == FolderRow { name: "Photos", files: 3, bytes: 2 + 3 + 4 }
     }
 }
 
@@ -651,7 +723,6 @@ test "a search's matches sort into each drive's folders, with a disc, word start
         let _ = sql"INSERT INTO discs(label, state, capacity, used, created_at) VALUES('DISC-0001', 'verified', 1000, 90, '2026-01-01 00:00:00')".exec()?
         let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path, verified) SELECT 1, content_id, 0, 1, 0, size, path, 1 FROM files WHERE ext = 'iso'".exec()?
         let _ = sql"INSERT INTO left_out(drive_id, path, size, mtime_ns, ext, kind) VALUES(1, 'Taxes/skipped.pdf', 3, 0, 'pdf', 'picked')".exec()?
-        let _ = sql"INSERT INTO left_out_fts(rowid, path) SELECT id, path FROM left_out".exec()?
 
         // "tax" starts a word in Taxes/ but not in syntax.pdf.
         let t = match_tree("tax", |_n| true)?

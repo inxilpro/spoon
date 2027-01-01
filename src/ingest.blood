@@ -1668,7 +1668,6 @@ test "ingest copies, hashes, dedups and records skipped folders" {
         assert no_disc.is_none()
         // A drive copied before Spoon recorded skipped files gets them by archiving it again,
         // which copies nothing, even a file added since.
-        let _ = sql"INSERT INTO left_out_fts(left_out_fts, rowid, path) SELECT 'delete', id, path FROM left_out".exec()?
         let _ = sql"DELETE FROM left_out".exec()?
         assert search("index skipped:only", 5)?.is_empty()
         std.sys.Fs.write("/src/new.txt", b"new")?
@@ -2337,8 +2336,8 @@ test "a file kept inside a skipped folder is copied, recorded, and stays kept on
         assert pick_marks(d.id)?.is_empty()
         // Once copied, it is no longer left out.
         assert search("tape1 skipped:only", 5)?.is_empty()
-        // Each pass replaced the last one's rows, and the full-text index followed.
-        assert sql"SELECT count(*) FROM left_out_fts WHERE left_out_fts MATCH '\"tape1\"*'".scalar<i64>()? == 0
+        // Each pass replaced the last one's rows.
+        assert sql"SELECT count(*) FROM left_out WHERE path LIKE '%tape1%'".scalar<i64>()? == 0
         assert search("tape1 skipped:yes", 5)?[0].state == "queued"
         assert find_drive("HDD-001")?.get()?.files == 3
     }

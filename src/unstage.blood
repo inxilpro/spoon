@@ -300,6 +300,10 @@ priv fn take_out(h: Home, label: str, did: i64, rows: [UnstagedRow], locks: [str
     let skipping = Progress.start("skip the files deleted from $label's staging", rows.len(), false)
     skipping.files_total = rows.len()
     let taken: u64 = 0
+    // The drives whose folders change. Their folder rows are marked unbuilt here and built
+    // again after the commit: the engine failed this transaction's commit, with a million
+    // files taken out, when it also changed each folder's row.
+    let drives: Set<i64> = Set.new()
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     try {
         provide { sql.InTx(tx) } {
@@ -326,12 +330,14 @@ priv fn take_out(h: Home, label: str, did: i64, rows: [UnstagedRow], locks: [str
                 if problems.contains("$on\t$p") { let _ = sql"DELETE FROM skipped WHERE drive_id = $on AND path = $p AND kind IN ('damaged', 'failed')".exec()? }
                 let _ = sql"UPDATE drives SET files = files - 1, bytes = bytes - $n WHERE id = $on".exec()?
                 add_left_out(on, p, n, r.mtime_ns, SkipKind.Picked.text())?
+                let _ = drives.insert(on)
                 taken += 1
                 if taken % 500 == 0 {
                     skipping.files_done = taken
                     skipping.set(taken)
                 }
             }
+            for on in drives.items_view() { let _ = sql"DELETE FROM folders_built WHERE drive_id = $on".exec()? }
             for id in marks.keys_view() {
                 let on = id
                 for m in marks.lookup(on) ?? [] {
@@ -356,6 +362,16 @@ priv fn take_out(h: Home, label: str, did: i64, rows: [UnstagedRow], locks: [str
     }
     sql.Db.commit(tx)?
     skipping.finish("${fmt_count(taken)} files skipped")
+    // Until this finishes, or if it fails, the Catalog reads the drives' paths instead, and
+    // the worker builds them when idle.
+    let counting = Progress.start("count the folders of the drives skipped from", drives.len(), false)
+    let built: u64 = 0
+    for on in drives.items_view() {
+        let _ = try build_folders(on)
+        built += 1
+        counting.set(built)
+    }
+    counting.finish("folders counted")
     taken
 }
 
@@ -534,6 +550,12 @@ test "files deleted from staging become files the person skipped, and the rest s
         assert !std.sys.Fs.exists("$stage/Video/x.dv")?
         assert search("y skipped:only", 5)?.len() == 1
         assert find_drive("HDD-001")?.get()?.files == 3
+        // The folder table lost the deleted files and the emptied folder.
+        let root = list_folder(did, "", false)?
+        assert folders_ready(did)? && !root.folders.is_empty() && !(root.folders.any { f => f.name == "Video" })
+        let _ = sql"DELETE FROM folders_built".exec()?
+        assert list_folder(did, "", false)?.folders == root.folders
+        build_folders(did)?
         // a.jpg and its backup are skipped together.
         let both = skip_unstaged(h, "HDD-001", true, [], false)?
         assert both.skipped.len() == 2 && both.skipped_bytes == 14

@@ -70,6 +70,9 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             assert queue_totals()? == Queued { queued: t.queued, queued_bytes: t.queued_bytes }
             s.done("queue_totals")
             let big_id = find_drive(big)?.get()?.id
+            // The script builds the folder table its own way; Spoon reads it for every drive.
+            assert folders_to_build()?.is_empty()
+            let app = "Users/someone/Library/Application Support/com.example.app/"
 
             // What a second copy of a drive starts from.
             let known = known_files(1)?
@@ -109,8 +112,8 @@ test "a catalog of millions of files answers every question Spoon asks it" {
             s.done("list_folder, a drive's root")
             let folder = s.text_of("folder")
             assert list_folder(big_id, folder, true)?.files.len().to_i64() == s.n("files_in_folder")
-            let app = "Users/someone/Library/Application Support/com.example.app/"
-            assert folders_by_page(big_id, app)? == list_folder(big_id, app, true)?.folders
+            let from_table = list_folder(big_id, app, true)?.folders
+            assert folders_by_page(big_id, app)? == from_table && from_table.len() == 9973
             s.done("list_folder, folders")
             let found = search("item-${s.n("sample_file")}", 300)?
             assert found.len() == 1 && found[0].path == s.text_of("sample_path") && found[0].discs == "DISC-0001" && found[0].state == "verified"
@@ -145,6 +148,15 @@ test "a catalog of millions of files takes every change Spoon makes to it" {
             migrate()?
             s.done("start")
             let big_id = find_drive(big)?.get()?.id
+            // A catalog from before the folder table builds it, as the script did.
+            let app = "Users/someone/Library/Application Support/com.example.app/"
+            let scripted = list_folder(big_id, app, true)?.folders
+            let _ = sql"DELETE FROM folders_built".exec()?
+            assert folders_to_build()?.len() == 11
+            s.done("start")
+            for id in folders_to_build()? { build_folders(id)? }
+            assert folders_to_build()?.is_empty() && list_folder(big_id, app, true)?.folders == scripted
+            s.done("build_folders, every drive")
             assert close_done_drives()?.is_empty()
             s.done("close_done_drives")
 
@@ -190,6 +202,7 @@ test "a catalog of millions of files takes every change Spoon makes to it" {
             assert after.files == before.files - s.n("files_big_drive") && after.contents == before.contents - s.n("queued_big_drive")
             assert count_where("files", "drive_id = $big_id")? == 0
             assert known_files(big_id)?.is_empty()
+            assert folders_ready(big_id)? && list_folder(big_id, "", true)?.folders.is_empty()
             s.done("skip_unstaged")
 
             // Planning discs places queued files, each once.
@@ -210,6 +223,9 @@ test "a catalog of millions of files takes every change Spoon makes to it" {
             assert again.copied == 0 && again.already == 3
             assert totals()?.files == after.files + 3
             assert search("drive:HDD-SCALE", 10)?.len() == 3
+            let scale = find_drive("HDD-SCALE")?.get()?.id
+            let top = list_folder(scale, "", true)?
+            assert folders_ready(scale)? && top.folders == [FolderRow { name: "Photos", files: 2, bytes: 26 }] && top.files.len() == 1
             s.done("ingest")
 
             // Every empty file on every drive is one content, and a disc's inventory lists
