@@ -33,7 +33,8 @@ Layout (all `namespace spoon` except `src/gui/`):
   `scripts/scale-catalog.py` builds (4.2 GB by default). Skipped unless `SPOON_SCALE_HOME`
   names its folder. Run it after changing any statement on `files`, `contents` or `pieces`:
   the engine's limit depends on table size, so the other tests cannot catch a statement that
-  fails on a real catalog.
+  fails on a real catalog. CI skips it; the Scale workflow (`.github/workflows/scale.yml`) runs
+  it weekly and on request, off the release path.
 - `query.blood`: the typed search syntax (`parse_query`, `Query.text`), file types by extension,
   size and date ranges, and the advanced search's form (`SearchForm`, `form_of`). Pure; tested
   directly.

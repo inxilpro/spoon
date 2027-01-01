@@ -1,0 +1,50 @@
+# Scale: every catalog job against a catalog of millions of files (src/scale_tests.blood).
+#
+# `blood test src/` in ci.yml skips these tests: they need a 4.2 GB catalog, which
+# scripts/scale-catalog.py builds here. The catalog engine fails a statement that needs more
+# than 128 MiB, and whether one does depends on how big the tables are, so only this run can
+# catch a statement that works on a small catalog and fails on a real one.
+#
+# Runs weekly and on request, off the release path: a failure here holds back no release.
+# The last step of each test must be in its log, so a run that skipped the tests cannot pass.
+#
+# Runner image and Blood install: see the notes in ci.yml.
+
+name: Scale
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 9 * * 1"
+
+jobs:
+  scale:
+    name: Catalog jobs at scale
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Blood
+        run: |
+          BLOOD_VERSION=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' package.blood)
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Build the scale catalog
+        run: |
+          df -h "$RUNNER_TEMP"
+          python3 scripts/scale-catalog.py "$RUNNER_TEMP/scale"
+
+      - name: Run the scale tests
+        run: |
+          export SPOON_SCALE_HOME="$RUNNER_TEMP/scale"
+          blood test src/scale_tests.blood --release --timeout 6000
+          cat "$SPOON_SCALE_HOME/scale.log" "$SPOON_SCALE_HOME/scale-changes.log"
+          grep -q "^skip_unstaged, looking" "$SPOON_SCALE_HOME/scale.log"
+          grep -q "^occurrences, one content in 300,001 places" "$SPOON_SCALE_HOME/scale-changes.log"
