@@ -180,7 +180,9 @@ priv fn measure_home(h: Home) -> (u64, u64) needs { std.sys.Fs, std.sys.Process 
         args = ["-skHc"]
         let listed = try std.sys.Fs.list(h.root)
         match move listed {
-            .Ok(entries) => for e in entries { if e.name != "burned" { args.push(std.path.join(h.root, e.name)) } },
+            // A copy's list of unrecorded files (`copying_list`) comes and goes every batch,
+            // and du fails on a name that is gone.
+            .Ok(entries) => for e in entries { if e.name != "burned" && !e.name.starts_with(".copying-") { args.push(std.path.join(h.root, e.name)) } },
             .Err(e) => fail Stop { reason: "Cannot measure Spoon storage at ${h.root}: ${e.kind.message()}" },
         }
     }
