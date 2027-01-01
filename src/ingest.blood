@@ -932,17 +932,21 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
         let special: Set<str> = Set.new()
         for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'special'".query_as<SkipRow>()? { special.insert(r.path.clone()) }
         if !special.is_empty() {
-            for e in sc.files {
-                if known.contains(e.rel) { continue }
+            // What this scan found there: files to copy, and items it still cannot read,
+            // which are now copy problems to retry or accept.
+            let found: Vec<str> = []
+            for e in sc.files { if !known.contains(e.rel) { found.push(e.rel.clone()) } }
+            for k in sc.skipped { if k.kind == .Failed || k.kind == .Unreadable { found.push(k.rel.clone()) } }
+            for rel in found {
                 let at = ""
-                for part in e.rel.split("/") {
+                for part in rel.split("/") {
                     at = join_rel(at, part)
                     if special.contains(at) { misread += 1; break }
                 }
             }
         }
     }
-    if misread > 0 { say_err("$label was copied without ${count(misread.to_i64(), "file")} that an earlier version of Spoon took for special files; they can be read now, so they are copied") }
+    if misread > 0 { say_err("$label was copied without ${count(misread.to_i64(), "item")} that an earlier version of Spoon took for special files; they are copied now, or listed as copy problems if they cannot be read") }
     if record_only && lacks.is_empty() && misread == 0 {
         replace_left_out(drive.id, label, sc.left_out, known)?
         say_err("$label is already copied, so nothing was copied; its skipped files are recorded for searches")
@@ -974,7 +978,8 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     if reopen {
         let fresh: u64 = 0
         for e in sc.files { if !known.contains(e.rel) { fresh += 1 } }
-        if fresh == 0 {
+        // An item taken for a special file that still cannot be read is recorded as a problem.
+        if fresh == 0 && misread == 0 {
             replace_left_out(did, label, sc.left_out, known)?
             say_err("$label: nothing new to copy, so it stays as it was")
             return IngestReport { copied: 0, bytes: 0, duplicates: 0, already: sc.files.len(), skipped: 0, failed: 0 }
@@ -1802,13 +1807,60 @@ test "a copied drive archived again copies what an earlier version left out as s
         std.sys.write_text("/src/\u{e9}t\u{e9}/plage/mer.jpg", "the sea")?
         let again = ingest(h, "/src", "HDD-001")?
         assert again.copied == 2 && again.failed == 0
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("copied without 2 files that an earlier version of Spoon took for special files")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("copied without 2 items that an earlier version of Spoon took for special files")
         let now = find_drive("HDD-001")?.get()?
         assert now.state == "staged" && now.files == 5
         // Nothing is left to mend, so archiving it once more copies nothing.
         std.sys.write_text("/src/later.txt", "later")?
         assert ingest(h, "/src", "HDD-001")?.copied == 0
         assert find_drive("HDD-001")?.get()?.files == 5
+    }
+}
+
+/// A drive whose one item `bad` cannot be listed as a file or a folder, nor asked what it is.
+priv layer OneUnreadable: Source needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn list(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        let l = std.sys.Fs.list_lossless(dir)?
+        let entries: Vec<std.sys.DirEntry> = []
+        for e in l.entries { entries.push(if e.name == "bad" { std.sys.DirEntry { name: e.name.clone(), kind: std.sys.FileKind.Other } } else { e.clone() }) }
+        std.os.DirListing { entries, invalid: l.invalid }
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with("/bad") { fail std.sys.io(std.sys.IoKind.Denied, path) }
+        std.sys.Fs.stat(path)?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        into.clear()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn birth_ns(path: str) -> i64 { let _ = path; 0 }
+    fn xattrs(path: str) -> Vec<Xattr> { let _ = path; [] }
+    fn forks() -> bool { false }
+    fn volume(root: str) -> VolumeId { let _ = root; no_volume_id() }
+    fn items(root: str) -> u64 { let _ = root; 0 }
+}
+
+test "an item an earlier version left out as a special file, and that still cannot be read, becomes a copy problem" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.sys.Process.Test, FileMeta.None, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        sample_drive("/src")?
+        let h = Home { root: "/home" }
+        let _ = provide { Source.Local } { ingest(h, "/src", "HDD-001")? }
+        let d = find_drive("HDD-001")?.get()?
+        assert d.state == "staged"
+        record_skip(d.id, "Photos/bad", .Special, "not a regular file (device, socket or pipe)", 0, 0)?
+        std.sys.write_text("/src/Photos/bad", "cannot be read")?
+        let again = provide { OneUnreadable } { ingest(h, "/src", "HDD-001")? }
+        assert again.copied == 0 && again.failed == 1
+        assert find_drive("HDD-001")?.get()?.state == "ingesting"
+        let unread = unread_reports(d.id)?
+        assert unread.len() == 1 && unread[0].path == "Photos/bad" && unread[0].reason.contains("cannot read it")
+        assert sql"SELECT count(*) FROM skipped WHERE kind = 'special'".scalar<i64>()? == 0
+        assert accept_failures("HDD-001")? == 1
     }
 }
 
