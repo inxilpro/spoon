@@ -1,34 +1,189 @@
-# spoon
+# Spoon
 
-Spoon archives old hard drives to M-Disc Blu-rays on a Mac. It copies each drive to a staging
-folder, records every file with its SHA-256 and BLAKE3 hashes in a SQLite catalog, stores each
-unique file once, packs the files onto 100 GB discs, burns them with the `hdiutil` that ships
-with macOS, and then reads every file back from the disc and checks its hash. A disc that fails
-the check becomes a coaster, and its files go onto the next disc.
+Spoon is a Mac app that moves old hard drives onto 100 GB M-Disc Blu-rays, checks every disc
+after it burns, and keeps a searchable list of every file so you can find and restore anything
+later, years from now.
 
-Spoon is a Mac app and a command-line tool, both written in [Blood](https://blood-lang.org),
-which is early pre-alpha. Keep independent copies. See [Before you trust it](#before-you-trust-it).
+![Choosing what to skip before Spoon copies a drive](Documentation/images/pick.png)
 
-## The app
+Spoon is built in public by one person and is early software, written in
+[Blood](https://blood-lang.org), a new programming language that is still in pre-alpha. **Keep
+your original drives and a second copy** until you have checked your discs yourself; see
+[Before you trust it](#before-you-trust-it).
 
-You need a Mac with Apple silicon and macOS 15 or later. Download
-[Spoon.dmg](https://github.com/inxilpro/spoon/releases/latest/download/Spoon.dmg), open it, and
-drag Spoon to Applications. It is signed and notarized.
+## What Spoon does
+
+You plug in a drive, give it a label such as `HDD-001`, and tick anything you don't need.
+Spoon copies the rest to your Mac, fills 100 GB discs with files from as many drives as it
+takes, burns them, reads every file back from the disc, and only then deletes its copy. A
+file that is on several drives is stored once. A disc that fails the check is set aside and its
+files go onto the next one.
+
+Every disc is readable without Spoon. Each one holds the files in ordinary folders, a plain
+text list of every file with its checksum, a README explaining the layout, and a copy of the
+whole catalog, so any recent disc can rebuild the index of your archive.
+
+## Why M-Disc
+
+Hard drives fail with age, whether or not you use them, and ordinary recordable discs store
+data in a dye that fades. M-Discs record into a layer of rock-like material instead of dye,
+and their maker rates them to last for centuries. Nobody has kept one that long yet, which is
+why Spoon checks every disc after burning and lets you check any disc again later.
+
+## What you need
+
+- A Mac with Apple silicon (M1 or later) running macOS 15 or later.
+- A Blu-ray burner that writes 100 GB BDXL M-Discs. Spoon's tests use output from an ASUS
+  BW-16D1X-U connected over USB. Run **Check Burner** on the Burn page to see whether Spoon
+  can use yours.
+- Blank 100 GB M-Disc BD-R XL discs. A 25 GB BD-R is fine for a first trial.
+- Free space on the Mac for the files waiting for a disc. If you don't have room for a whole
+  drive, turn on the **1 TB storage budget** and Spoon copies in rounds, asking you to burn
+  when it runs out of room.
+- Optional: a NIIMBOT D11 label printer for drive and disc labels, a Linux computer on your
+  network for drives the Mac can't read, and a phone to follow along.
+
+## Install
+
+Download [Spoon.dmg](https://github.com/inxilpro/spoon/releases/latest/download/Spoon.dmg),
+open it and drag Spoon to Applications. It is signed and notarized by Apple, and it updates
+itself: choose **Check for Updates…** in the Spoon menu.
+
+## Back up your first drive
+
+**1. Try it in Practice mode first.** Open Settings › General and turn on **Practice Mode**.
+Spoon then uses a separate catalog and a pretend burner that builds and checks real disc
+images on your Mac without writing a disc. Run a whole drive through it, then turn it off.
+
+**2. Connect the drive and press Archive.** The Archive page lists every drive connected to
+the Mac. Press **Archive…** next to one, keep the label Spoon suggests (or type your own) and
+write it on the drive, or press **Print Label**. Press **Start Scanning**.
+
+![The Archive page listing four drives, with one being labelled](Documentation/images/archive.png)
+
+**3. Choose what to skip.** After the scan, Spoon shows the drive's folders biggest first.
+Tick anything you don't need, such as render files or caches, and see how much space that
+saves. Open a folder to keep just a few things from it. Nothing is skipped unless you tick it,
+and everything you skip stays listed in the catalog. Press **Start Copying**, or
+**Copy Everything** to skip nothing.
+
+**4. Let it copy.** Spoon copies and checks each file. When it finishes without errors, you
+can eject the drive and connect the next one, even while Spoon burns.
+
+![Copying a drive, with the scan and choose steps done](Documentation/images/copy-progress.png)
+
+**5. Burn.** The Burn page shows how much is waiting for a disc, gathered from as many drives
+as it takes. When a full disc's worth is waiting, press **Burn Full Discs**; to burn less,
+press **Burn Partial Disc Now**. Insert a blank disc when Spoon asks. After burning, Spoon
+reads every file back from the disc and checks it. Only a verified disc counts, and only then
+does Spoon delete its copy of those files. (The second picture below is a burn in Practice
+mode.)
+
+![The Burn page with files waiting for a disc and two verified discs](Documentation/images/burn.png)
+
+![A practice burn in progress](Documentation/images/burn-progress.png)
+
+**6. Label and store the disc.** Write the disc's label on its sleeve or case, or press
+**Print Label**. Never stick a label on the disc itself.
+
+Whenever Spoon needs you (a blank disc, a disc to check, what to skip), the window says what
+to do and macOS shows a notification. Quitting while Spoon copies is safe: it picks up where
+it left off. Quitting during a burn ruins that disc, so Spoon asks first.
+
+## Find and restore files
+
+The Catalog page lists every drive and searches all of them at once. Type a few words from a
+file or folder name (`tax 2019` finds `Taxes/2019 return.pdf`) and each result shows which
+disc holds it.
+
+![Searching the catalog for tax documents](Documentation/images/search.png)
+
+**Advanced Search** narrows a search by kind of file, drive, disc, size and dates, and shows the
+search typed out, so you can learn the shortcuts (see [Search](#search)).
+
+![Advanced search for videos from 2012 or earlier](Documentation/images/advanced.png)
+
+Open a drive to browse it folder by folder, the way it was.
+
+![Browsing a drive's Photos folder](Documentation/images/browse.png)
+
+To get files back, press **Restore…** next to a file, or **Restore Folder…** or
+**Restore Drive…** at the top, and choose where to put them. Spoon asks for each disc it needs,
+makes a new folder, and checks every restored file against the catalog. It also puts back
+dates, tags, permissions and other details the catalog recorded.
+
+![Spoon asking for DISC-0001 during a restore](Documentation/images/restore-ask.png)
+
+## Check a disc later
+
+Every so often, put a disc back in and press **Verify** next to it in Disc History (or
+**Verify Existing Disc** at the top of the Burn page). Spoon reads every file and compares it
+with the catalog. If a disc is lost or no longer reads, press **Lost or Damaged…**: files that
+are on no other verified disc are marked not archived, and Spoon asks you to connect their
+drives so it can copy them again.
+
+![Disc History after DISC-0001 was checked again](Documentation/images/verify.png)
+
+## Follow along from your phone
+
+Turn on **Share Progress** in Settings › Phone and scan the QR code. Your phone then shows what
+Spoon is doing, whether it needs you, how much space it uses, and the latest drives and discs.
+The page only answers phones on your home network, and its address includes a secret because
+it shows drive and file names.
+
+<p>
+<img src="Documentation/images/settings-phone.png" alt="Settings › Phone with the QR code" width="69%">
+<img src="Documentation/images/phone.png" alt="The progress page on a phone" width="24%">
+</p>
+
+## Drives your Mac can't read
+
+Drives from Linux computers, NAS boxes and RAID sets often use formats macOS can't open, such
+as ext4, XFS or Btrfs. Connect such a drive to a Linux computer on your network, and the
+**Linux companion** lets Spoon read it from there over the network without writing to it. Set
+it up in Settings › Companion: type the Linux computer's name, press **Set Up**, and Spoon
+shows the install command to run there once. For a
+drive that is already failing, see [Image a failing drive first](#image-a-failing-drive-first).
+
+## Settings
+
+Settings has four tabs. **General** holds Practice Mode, the 1 TB storage budget, and Keep
+Burned Files, which keeps a copy of what is already on discs. **Companion** sets up the Linux
+companion, **Phone** the progress page, and **Labels** the label printer and the length of its
+labels.
+
+<img src="Documentation/images/settings-general.png" alt="Settings › General" width="640">
+
+## Learn more
+
+The rest of this page is the full reference: every part of the app, the command-line tool,
+what is on each disc, and how checking and restoring work. To build Spoon yourself, see
+[Build from source](#build-from-source); [Documentation/RELEASING.md](Documentation/RELEASING.md)
+describes how releases are made.
+
+## The app in detail
+
+Under the hood, Spoon copies each drive to a staging folder, records every file with its
+SHA-256 and BLAKE3 hashes in a SQLite catalog, stores each unique file once, packs the files
+onto 100 GB discs, burns them with the `hdiutil` that ships with macOS, and then reads every
+file back from the disc and checks its hash. A disc that fails the check becomes a coaster, and
+its files go onto the next disc. Spoon is a Mac app and a command-line tool that share one
+catalog.
 
 - **Archive** lists the drives mounted under `/Volumes`. Pick one, give it a label (Spoon
-  suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start scanning. A drive
+  suggests `HDD-001`, `HDD-002`, …; write it on the drive), and press Start Scanning. A drive
   with several partitions shows each one as a volume; Spoon names them after one drive
-  (`HDD-007.1`, `HDD-007.2`, …), and Print label makes one label for the drive that lists them
+  (`HDD-007.1`, `HDD-007.2`, …), and Print Label makes one label for the drive that lists them
   all. The form shows the drive's name and the partition's number apart: type the name once,
   such as `Super_Duper_2008`, and each partition gets `.1`, `.2`, … after it. Each partition is
   archived and listed on its own. To rename a drive later, also after it is copied or burned,
   open it in the Catalog and press Rename, or run `spoon rename`. After the
   scan, Spoon shows the drive's folders and files biggest first, the way DaisyDisk does: open
   folders, tick anything you don't need (old video, render files), see how much that saves, and
-  press Start copying, or Copy everything to skip nothing. Nothing is skipped unless you tick it.
+  press Start Copying, or Copy Everything to skip nothing. Nothing is skipped unless you tick it.
   To keep a few things from a folder you skip, open it and untick them; only those are copied from it.
   Untick "let me choose" on the form to copy without stopping. Spoon copies and hashes the rest.
-  Burning starts only when you choose Burn full discs under Discs; a copy that runs out of
+  Burning starts only when you press Burn Full Discs on the Burn page; a copy that runs out of
   staging space waits, and macOS shows a notification asking for a burn. Copying and burning
   can run together. Once the copy
   finishes without errors, you can eject the source and connect another drive, even while
@@ -36,15 +191,15 @@ drag Spoon to Applications. It is signed and notarized.
   Archive again on a copied drive shows it still ticked, and copies whatever you untick. When a
   disc needs you, the window says what to do (insert a blank, put a disc back for checking)
   with Continue and Stop buttons, and macOS shows a notification. When less than a full disc is
-  waiting, Burn everything queued now burns it anyway. A disc that is planned but not burned
+  waiting, Burn Partial Disc Now burns it anyway. A disc that is planned but not burned
   yet can be put back in the queue: its image is deleted and its files wait for a full disc.
 - **Catalog** searches every drive by name, drive, disc, file type, size and date, and browses
   each drive folder by folder, showing where every file is (which disc, or waiting for one)
   and what was skipped. Advanced search builds a search with pickers and shows it typed out
   (see [Search](#search)); click a result to open its folder.
-- **Verify existing disc** on Archive checks a mounted disc without burning anything. You can
-  also click Verify next to a disc in Disc history to request it by label.
-- **Lost or damaged…** next to a verified disc in Disc history takes back what that disc
+- **Verify Existing Disc** on the Burn page checks a mounted disc without burning anything. You can
+  also click Verify next to a disc in Disc History to request it by label.
+- **Lost or Damaged…** next to a verified disc in Disc History takes back what that disc
   proved. Files that are on no other verified disc show as not archived, and their drives ask
   to be archived again: connect each one and Spoon copies those files for a new disc. For a
   drive you no longer have, archive it without them. Files on other verified discs stay
@@ -54,27 +209,27 @@ drag Spoon to Applications. It is signed and notarized.
   resource forks, links and empty folders. Insert the requested discs as prompted.
 - **Practice mode** uses a separate catalog in `~/Spoon/Practice` and the fake burner, which
   builds and checks real disc images but never writes a disc. Try a whole drive there first.
-- **Linux companion**, on Archive, reads drives the Mac cannot (ext4, XFS, Btrfs, RAID and
-  more) from a Linux computer on your network, over SSH, without writing to them. Spoon shows
-  the install command to run there once with sudo. When the companion's spoon-agent is older
-  than Spoon, Update companion downloads the matching release, checks it against the
+- **Linux companion**, set up in Settings › Companion, reads drives the Mac cannot (ext4,
+  XFS, Btrfs, RAID and more) from a Linux computer on your network, over SSH, without writing
+  to them. Spoon shows the install command to run there once with sudo. When the companion's spoon-agent is older
+  than Spoon, Update Companion downloads the matching release, checks it against the
   release's checksum and replaces it, keeping the trusted host key and Spoon's access as they
   are. Agents before 0.0.34 cannot update themselves, so run the install command once more on
   those. A drive Spoon left mounted there, such as after a dropped connection, has an Unmount
   button. Unmount waits for copies from that volume, and Update waits for all copies from
   that companion. Drives Spoon cannot archive
-  wait behind View unreadable drives at the bottom of the list.
-- **Phone progress page**, at the bottom of Archive, lets a phone on the same home network
+  wait behind View N unreadable drives at the bottom of the list.
+- **Phone progress page**, in Settings › Phone, lets a phone on the same home network
   follow along: each job's step, percent and time left, the file or disc it is on, whether
   Spoon is waiting for you (a blank disc, what to skip), stalls and errors, recent drives and
   discs, and how much space staging uses. It updates every few seconds and changes nothing.
   It is off until you turn it on; then scan the QR code or open the address shown, and
   bookmark it. The address names the Mac by its network name (such as
-  `http://Chris-Mac-mini.local:8642/…`), so it stays the same when you turn the page off and
+  `http://Studio-Mac-mini.local:8642/…`), so it stays the same when you turn the page off and
   on, restart or update Spoon, or the router gives the Mac a new address; Settings also
   shows the address itself, for a phone that cannot find the Mac by name. The page answers
   only phones on a private network (192.168.x, 172.16-31.x or 10.x), never the internet, and
-  its address carries a secret, since it shows drive and file names. New link changes the
+  its address carries a secret, since it shows drive and file names. New Link changes the
   secret, so old links stop working. While the page is on, Spoon keeps updating it with the
   display asleep and keeps the Mac awake during copies and burns. When the phone cannot
   reach the Mac, the page says so, and Settings says when the Mac's firewall blocks phones
@@ -159,16 +314,16 @@ Blood needs Clang 16 or later; the Xcode command-line tools provide it.
 Spoon keeps everything in `~/Spoon` (set `SPOON_HOME` to use another folder): the catalog,
 the staging copies, the disc images, and `skip-rules.txt`. To move the folder, quit Spoon and
 move all of it; the next copy or burn finds the staged files and images where they are now. For a drive larger than the Mac's
-available storage, turn on **1 TB storage budget** under Discs before starting in the app.
+available storage, turn on **1 TB Storage Budget** in Settings › General before starting in the app.
 Spoon measures its folder and available space, leaving 250 GB for image preparation and
 catalog growth. This is a working budget, not a filesystem quota. Practice images also use
 space and stay on disk. Restore destinations and separate catalog exports need their own space.
 
-Keep the source connected while the copy waits. Choose **Burn full discs** and insert blanks when asked. Verified files
+Keep the source connected while the copy waits. Press **Burn Full Discs** and insert blanks when asked. Verified files
 release space automatically, and the same pass resumes without rescanning. If a partial disc
-is blocking the next file, choose **Burn everything queued now**. A single file must fit in staging
+is blocking the next file, press **Burn Partial Disc Now**. A single file must fit in staging
 (less than 750 GB with the budget on), even if Spoon will split it across discs. Check
-**Show copy problems** before accepting omissions. The CLI honors the same budget but stops
+**Review Copy Problems** before accepting omissions. The CLI honors the same budget but stops
 at the limit: run `spoon burn` and repeat the same ingest command to resume.
 
 To keep a copy of what is already on discs, turn on **Keep Burned Files** in Settings ›
