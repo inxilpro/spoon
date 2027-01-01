@@ -211,11 +211,7 @@ priv fn check_staged_whole(label: str, p: PieceRow) -> str needs { std.sys.Fs, s
 /// SHA-256 of a whole file and of the `length` bytes from `offset`, in one read; returns the
 /// file's hash, its length and the range's hash.
 priv fn sha256_with_range(label: str, path: str, offset: u64, length: u64, m: CopyMeter) -> (str, u64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let p = Progress {
-        label: label.clone(), total: m.total, done: m.done, unit_bytes: true,
-        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
-        tty: std.sys.Stdio.is_tty(2), detail: path.clone(),
-    }
+    let p = m.progress(label, path)
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let whole = std.crypto.Sha256.new()
@@ -250,11 +246,7 @@ priv fn place_whole(stage: str, dst: str) needs { std.sys.Fs } fails { std.sys.I
 
 /// Writes `length` bytes of `stage` from `offset` to `dst`; returns the part's SHA-256.
 priv fn write_part(label: str, stage: str, dst: str, offset: u64, length: u64, m: CopyMeter) -> (str, CopyMeter) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let p = Progress {
-        label: label.clone(), total: m.total, done: m.done, unit_bytes: true,
-        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
-        tty: std.sys.Stdio.is_tty(2), detail: dst.clone(),
-    }
+    let p = m.progress(label, dst)
     let from = std.sys.Fs.open(stage, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move from)
     let to = std.sys.Fs.open(dst, std.sys.OpenHow.Truncate)?
@@ -273,7 +265,7 @@ priv fn write_part(label: str, stage: str, dst: str, offset: u64, length: u64, m
         at += n
         p.add(n)
     }
-    (std.enc.hex_32(sha.finish()), CopyMeter { done: p.done, total: p.total, started_ns: p.started_ns, drawn_ns: p.drawn_ns, moved_ns: p.moved_ns })
+    (std.enc.hex_32(sha.finish()), m.after(p))
 }
 
 /// `path` (`LABEL/folder/name`) as it can be stored on a disc. `hdiutil makehybrid` leaves

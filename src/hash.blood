@@ -36,11 +36,7 @@ priv fn sha256_file(path: str) -> (str, u64) needs { std.sys.Fs } fails { std.sy
 /// SHA-256 of `path` while drawing a byte meter; for reading discs back, which is slow enough
 /// that a long file needs a moving progress line.
 priv fn sha256_metered(label: str, path: str, m: CopyMeter) -> (str, u64, CopyMeter) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let p = Progress {
-        label: label.clone(), total: m.total, done: m.done, unit_bytes: true,
-        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
-        tty: std.sys.Stdio.is_tty(2), detail: path.clone(),
-    }
+    let p = m.progress(label, path)
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let h = std.crypto.Sha256.new()
@@ -54,7 +50,7 @@ priv fn sha256_metered(label: str, path: str, m: CopyMeter) -> (str, u64, CopyMe
         total += n
         p.add(n)
     }
-    (std.enc.hex_32(h.finish()), total, CopyMeter { done: p.done, total: p.total, started_ns: p.started_ns, drawn_ns: p.drawn_ns, moved_ns: p.moved_ns })
+    (std.enc.hex_32(h.finish()), total, m.after(p))
 }
 
 priv fn blake3_file(path: str) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {

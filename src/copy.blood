@@ -59,6 +59,26 @@ pub struct CopyMeter {
     pub mib_ns: u64 = 0,
 }
 
+/// The progress line this meter draws, with `label` in front and `detail` after.
+pub fn CopyMeter.progress(m: CopyMeter, label: str, detail: str) -> Progress needs { std.sys.Stdio } {
+    Progress {
+        label: label.clone(), total: m.total, done: m.done, unit_bytes: true,
+        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
+        tty: std.sys.Stdio.is_tty(2), detail: detail.clone(),
+        files_total: m.files_total, files_done: m.files_done, file_ns: m.file_ns, mib_ns: m.mib_ns,
+    }
+}
+
+/// This meter once `p`, its progress line, has moved: what is done, and when the line last
+/// drew and moved.
+pub fn CopyMeter.after(m: CopyMeter, p: Progress) -> CopyMeter {
+    let out = m
+    out.done = p.done
+    out.drawn_ns = p.drawn_ns
+    out.moved_ns = p.moved_ns
+    out
+}
+
 const COPY_CHUNK: u64 = 4_194_304
 
 /// How much a salvaging copy reads at a time, and so the most a bad spot costs.
@@ -76,12 +96,7 @@ const SALVAGE_BLOCK: u64 = 65_536
 /// the copy goes on. A staging error fails `Stop`, because every later file would fail the
 /// same way.
 priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, file_name: str, sync: bool) -> (Digest, CopyMeter, str) needs { Operator, Source, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Stop } {
-    let p = Progress {
-        label: "copy $label", total: m.total, done: m.done, unit_bytes: true,
-        started_ns: m.started_ns, drawn_ns: m.drawn_ns, moved_ns: m.moved_ns,
-        tty: std.sys.Stdio.is_tty(2), detail: file_name.clone(),
-        files_total: m.files_total, files_done: m.files_done, file_ns: m.file_ns, mib_ns: m.mib_ns,
-    }
+    let p = m.progress("copy $label", file_name)
     let to = try { std.sys.Fs.open(dst, std.sys.OpenHow.Truncate)? } catch { e => fail staging_error(dst, e) }
     defer std.sys.Fs.close_quiet(move to)
     let sha = std.crypto.Sha256.new()
@@ -152,11 +167,7 @@ priv fn copy_and_hash(label: str, src: str, dst: str, size: u64, m: CopyMeter, f
     p.tick()
     let d = Digest { sha256: std.enc.hex_32(sha.finish()), blake3: std.enc.hex_32(b3.finish()), len: copied }
     let note = if lost == 0 { "" } else { "partly unreadable: ${fmt_bytes(lost)} in $holes places could not be read and are zeros in the copy; the other ${fmt_bytes(copied - lost)} are archived" }
-    let out = m
-    out.done = p.done
-    out.drawn_ns = p.drawn_ns
-    out.moved_ns = p.moved_ns
-    (d, out, note)
+    (d, m.after(p), note)
 }
 
 /// How many times a file that changes while it is copied is copied before it counts as unreadable.

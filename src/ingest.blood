@@ -438,15 +438,11 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
                 // A failed file is movement too: redraw the line, so neither it nor the window
                 // reports a stall while files fail one after another.
                 meter.files_done = seen
-                let p = Progress {
-                    label: "copy $label", total: meter.total, done: meter.done, unit_bytes: true,
-                    started_ns: meter.started_ns, drawn_ns: 0, moved_ns: std.sys.Clock.now(),
-                    tty: std.sys.Stdio.is_tty(2), detail: "could not read ${e.rel}",
-                    files_total: meter.files_total, files_done: seen, file_ns: meter.file_ns, mib_ns: meter.mib_ns,
-                }
+                let p = meter.progress("copy $label", "could not read ${e.rel}")
+                p.drawn_ns = 0
+                p.moved_ns = std.sys.Clock.now()
                 p.tick()
-                meter.drawn_ns = p.drawn_ns
-                meter.moved_ns = p.moved_ns
+                meter = meter.after(p)
                 .None
             },
         }
