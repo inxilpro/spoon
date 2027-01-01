@@ -155,7 +155,12 @@ priv fn restore_complete(rows: [RestoreRow]) -> bool fails { Stop } {
 
 /// Copy and check one range, or read a finished file back without copying.
 /// Positional writes let the operator load each disc just once, in disc order.
-priv fn restore_stream(src: str, target: RestoreTarget, offset: u64, length: u64, sha: str, mut p: Progress, mut buf: std.bytes.Bytes) needs { std.sys.Fs, Operator, std.sys.Clock, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+///
+/// Returns the target's identity now. FAT and exFAT number a file by where its bytes start,
+/// so an empty file made for the restore gets another number with its first bytes: the
+/// caller keeps the new one for the next check. It is read from the descriptor that was
+/// checked against the old one before anything was written.
+priv fn restore_stream(src: str, target: RestoreTarget, offset: u64, length: u64, sha: str, mut p: Progress, mut buf: std.bytes.Bytes) -> std.sys.FileId needs { std.sys.Fs, Operator, std.sys.Clock, std.sys.Stdio } fails { Stop, std.sys.IoError } {
     restore_dir(std.path.parent(src) ?? "/")?
     let input = std.sys.Fs.open(src, std.sys.OpenHow.ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move input)
@@ -166,12 +171,14 @@ priv fn restore_stream(src: str, target: RestoreTarget, offset: u64, length: u64
         if st.file_id() != .Some(target.id) { fail Stop { reason: "Restore file replaced: $src" } }
         restore_bytes(input, input, false, offset, length, sha, mut p, mut buf)?
         std.sys.Fs.set_times_fd(input, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: target.mtime_ns } })?
+        target.id
     } else {
         restore_dir(std.path.parent(target.path) ?? "/")?
         let output = std.sys.Fs.open(target.path, std.sys.OpenHow.WriteOnlyNoFollow)?
         defer std.sys.Fs.close_quiet(move output)
         if std.sys.Fs.stat_fd(output)?.file_id() != .Some(target.id) { fail Stop { reason: "Restore file replaced: ${target.path}" } }
         restore_bytes(input, output, true, offset, length, sha, mut p, mut buf)?
+        std.sys.Fs.stat_fd(output)?.file_id() ?? target.id
     }
 }
 
@@ -283,20 +290,20 @@ ORDER BY id LIMIT $PAGE_ROWS
                 Operator.wait_for("Insert $disc and continue when it appears at $mount.")?
             }
         }
-        restore_stream(std.path.join(mount, piece.disc_path), targets[piece.target], piece.offset, piece.length, piece.sha256, mut p, mut buf)?
+        targets[piece.target].id = restore_stream(std.path.join(mount, piece.disc_path), targets[piece.target], piece.offset, piece.length, piece.sha256, mut p, mut buf)?
     }
     for i in 0..targets.len() {
         let t = targets[i]
         if t.first == i { continue }
         Operator.check_pause()?
-        restore_stream(targets[t.first].path, t, 0, t.size, t.sha256, mut p, mut buf)?
+        targets[i].id = restore_stream(targets[t.first].path, t, 0, t.size, t.sha256, mut p, mut buf)?
     }
     p.finish("${targets.len()} files copied")
     let check = Progress.start("verify restore", total, true)
     check.files_total = targets.len()
     for t in targets {
         Operator.check_pause()?
-        restore_stream(t.path, t, 0, t.size, t.sha256, mut check, mut buf)?
+        let _ = restore_stream(t.path, t, 0, t.size, t.sha256, mut check, mut buf)?
         check.files_done += 1
     }
     check.finish("${targets.len()} files checked against the catalog")
