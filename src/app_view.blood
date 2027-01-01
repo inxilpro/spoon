@@ -218,8 +218,8 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
     if a.tab == TAB_BURN {
         spoon.kit.page_header(mut v, k, "head", "Burn", "") { mut v =>
             spoon.kit.toolbar(mut v, "tools") { mut v =>
-                spoon.kit.toolbar_item(mut v, "doctor", "Check Burner", true, locked, Msg.Doctor)
-                spoon.kit.toolbar_item(mut v, "verify", "Verify Existing Disc", false, locked, Msg.CheckDisc(""))
+                spoon.kit.toolbar_item(mut v, "doctor", "Check Burner", "", locked, Msg.Doctor)
+                spoon.kit.toolbar_item(mut v, "verify", "Verify Existing Disc", "doctor", locked, Msg.CheckDisc(""))
             }
         }
         return
@@ -244,9 +244,9 @@ priv fn draw_header(a: App, mut v: ui.View<Msg>, lk: Looks) {
             v.col("tools-col", ui.Box { w: .Hug, h: .Fixed { pt: spoon.kit.TOOLBAR_H }, gap: 4.0, align: .End }) { mut v =>
                 let open = a.dropdown == "drive-menu"
                 spoon.kit.toolbar(mut v, "tools") { mut v =>
-                    spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, true, locked || a.drive_busy(a.drive_label), Msg.Restore(a.drive_label.clone(), a.folder.clone()))
-                    spoon.kit.toolbar_item(mut v, "print", "Print Label", false, a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
-                    spoon.kit.toolbar_menu(mut v, "more", "More", open, Msg.Dropdown("drive-menu"))
+                    spoon.kit.toolbar_item(mut v, "restore", if a.folder.is_empty() { "Restore Drive…" } else { "Restore Folder…" }, "", locked || a.drive_busy(a.drive_label), Msg.Restore(a.drive_label.clone(), a.folder.clone()))
+                    spoon.kit.toolbar_item(mut v, "print", "Print Label", "restore", a.print_state == LABEL_WORKING, Msg.PrintLabel(a.drive_label.clone()))
+                    spoon.kit.toolbar_menu(mut v, "more", "More", "print", open, Msg.Dropdown("drive-menu"))
                 }
                 if open {
                     let labels: Vec<str> = []

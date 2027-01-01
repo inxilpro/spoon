@@ -57,54 +57,94 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, b: Button, move ms
     v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
 }
 
-/// The capsule of related actions at the right of a page header, like a Mac toolbar group.
-/// Each item says whether it is the first, which draws no divider before it.
+/// The capsule of related actions at the right of a page header, like a Mac toolbar group or a
+/// segmented control. Each segment lights up as a pill inset evenly from the capsule, so its
+/// label keeps the same room on both sides. A divider sits in a slot of its own between two
+/// segments, and hides while either of them is lit, as NSSegmentedControl's do.
 pub fn toolbar<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2C2C2F)), border_w: 1.0, border: .Some(rgb(0x3A3A3D)), pad: ui.Insets.xy(TOOLBAR_INSET, 3.0) })
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(TOOLBAR_BG)), border_w: 1.0, border: .Some(rgb(0x3A3A3D)), pad: ui.Insets.all(TOOLBAR_INSET) })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: TOOLBAR_H }, align: .Center, gap: 0.0, style: st }) { mut v => body(mut v) }
 }
 
 /// The toolbar's height, for a header that keeps it in place while its menu is open.
 pub const TOOLBAR_H: f32 = 34.0
-priv const TOOLBAR_INSET: f32 = 5.0
-// Room between an item's label and its pill, so a label at either end clears the capsule's curve.
-priv const TOOLBAR_ITEM_PAD: f32 = 16.0
+priv const TOOLBAR_BG: u32 = 0x2C2C2F
+priv const TOOLBAR_HOVER: u32 = 0x3A3A3E
+priv const TOOLBAR_PRESSED: u32 = 0x47474B
+// The same gap between a lit segment and the capsule's edge on every side, so the two curves
+// stay concentric: (34 - 2 × 3) leaves 28 for a segment.
+priv const TOOLBAR_INSET: f32 = 3.0
+priv const TOOLBAR_ITEM_H: f32 = 28.0
+priv const TOOLBAR_ITEM_PAD: f32 = 14.0
+// Each side of a divider, so a lit segment stops short of it.
+priv const TOOLBAR_SEP_GAP: f32 = 2.0
 
-priv fn toolbar_sep<Msg>(mut v: ui.View<Msg>, key: str) {
-    let line = v.style(ui.Style { bg: .Some(rgb(0x48484C)) })
-    v.rect("$key-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: line })
+/// The divider before segment `key`, when there is a segment `after` before it. It hides while
+/// either segment is lit, so a highlight never runs into a line.
+priv fn toolbar_sep<Msg>(mut v: ui.View<Msg>, key: str, after: str, lit: bool) {
+    if after.is_empty() { return }
+    let scope = v.scope_id()
+    let hide = lit || v.is_hovered(scope.child(after).child("b")) || v.is_hovered(scope.child(key).child("b"))
+    let slot = v.style(ui.Style { pad: ui.Insets.xy(TOOLBAR_SEP_GAP, 0.0) })
+    v.row("$key-sep", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, style: slot }) { mut v =>
+        v.decorative()
+        let line = v.style(ui.Style { bg: .Some(if hide { rgb(TOOLBAR_BG) } else { rgb(0x48484C) }) })
+        v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+    }
 }
 
-pub fn toolbar_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, first: bool, disabled: bool, move msg: Msg) {
-    if !first { toolbar_sep(mut v, key) }
+/// One segment. `after` is the key of the segment before it, or "" for the first.
+pub fn toolbar_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, after: str, disabled: bool, move msg: Msg) {
+    toolbar_sep(mut v, key, after, false)
     let font = ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
+    let pad = ui.Insets.xy(TOOLBAR_ITEM_PAD, 4.0)
     if disabled {
         let _ = move msg
-        let st = v.style(ui.Style { pad: ui.Insets.xy(TOOLBAR_ITEM_PAD, 4.0) })
+        let st = v.style(ui.Style { pad })
         let text = v.style(ui.Style { font, color: .Some(rgb(TERTIARY)) })
-        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: st }) { mut v =>
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: TOOLBAR_ITEM_H }, align: .Center, style: st }) { mut v =>
             v.describe(ui.DISABLED, "")
             v.text_box("label", label, .Hug, .Hug, text)
         }
         return
     }
-    let id = v.scope_id().child(key)
-    let st = v.style(ui.Style { font, color: .Some(rgb(TEXT)), bg: .Some(rgb(0x2C2C2F)), corners: .Capsule, pad: ui.Insets.xy(TOOLBAR_ITEM_PAD, 4.0), hover_bg: .Some(rgb(0x3A3A3E)), pressed_bg: .Some(rgb(0x444448)), focus_for: id })
-    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, st, move msg)
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: TOOLBAR_ITEM_H } }) { mut v =>
+        let st = v.style(ui.Style { font, color: .Some(rgb(TEXT)), bg: .Some(rgb(TOOLBAR_BG)), corners: .Capsule, pad, hover_bg: .Some(rgb(TOOLBAR_HOVER)), pressed_bg: .Some(rgb(TOOLBAR_PRESSED)) })
+        v.button_box("b", label, .Hug, .Fill, st, move msg)
+        toolbar_focus_ring(mut v)
+    }
 }
 
-/// The toolbar's last item, which opens a menu: its label and a chevron that points up while
-/// the menu is open. The chevron keeps one width, so the item does not change size.
-pub fn toolbar_menu<Msg>(mut v: ui.View<Msg>, key: str, label: str, open: bool, move msg: Msg) {
-    toolbar_sep(mut v, key)
-    let fill = if open { rgb(0x3A3A3E) } else { rgb(0x2C2C2F) }
-    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(fill), pad: ui.Insets { left: TOOLBAR_ITEM_PAD, top: 4.0, right: TOOLBAR_ITEM_PAD - 3.0, bottom: 4.0 }, hover_bg: .Some(rgb(0x3A3A3E)), pressed_bg: .Some(rgb(0x444448)) })
+/// The focus ring of the segment `b` in this scope. The library draws a ring 3.5 pt outside the
+/// node it is bound to, which would cross the capsule's edge and the dividers; bound to a node
+/// that much inside the segment, the ring traces the segment's own edge.
+priv fn toolbar_focus_ring<Msg>(mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("b")
+    let slot = v.style(ui.Style { pad: ui.Insets.all(3.5) })
+    v.row("ring", ui.Box { w: .Fill, h: .Fill, style: slot }) { mut v =>
+        v.decorative()
+        let ring = v.style(ui.Style { corners: .Capsule, focus_for: id })
+        v.rect("at", ui.Box { w: .Fill, h: .Fill, style: ring })
+    }
+}
+
+/// The toolbar's last segment, which opens a menu: its label and a chevron that points up while
+/// the menu is open. While open it stays lit, as a pressed segment does, and the chevron keeps
+/// one width, so the segment does not change size.
+pub fn toolbar_menu<Msg>(mut v: ui.View<Msg>, key: str, label: str, after: str, open: bool, move msg: Msg) {
+    toolbar_sep(mut v, key, after, open)
+    let fill = if open { rgb(TOOLBAR_PRESSED) } else { rgb(TOOLBAR_BG) }
+    // The chevron's glyph carries its own side bearing, so the right side takes 2 pt less.
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(fill), pad: ui.Insets { left: TOOLBAR_ITEM_PAD, top: 4.0, right: TOOLBAR_ITEM_PAD - 2.0, bottom: 4.0 }, hover_bg: .Some(if open { rgb(TOOLBAR_PRESSED) } else { rgb(TOOLBAR_HOVER) }), pressed_bg: .Some(rgb(TOOLBAR_PRESSED)) })
     let text = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(rgb(TEXT)) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
-        v.on_click(move msg)
-        v.describe(if open { ui.EXPANDED } else { 0u8 }, label)
-        v.text("label", label, text)
-        v.system_symbol("chev", if open { "chevron.up" } else { "chevron.down" }, 12.0, 10.0, 2u8, .Color { color: rgb(TEXT) })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: TOOLBAR_ITEM_H } }) { mut v =>
+        v.row("b", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center, style: st }) { mut v =>
+            v.on_click(move msg)
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, label)
+            v.text("label", label, text)
+            v.system_symbol("chev", if open { "chevron.up" } else { "chevron.down" }, 12.0, 10.0, 2u8, .Color { color: rgb(TEXT) })
+        }
+        toolbar_focus_ring(mut v)
     }
 }
 
