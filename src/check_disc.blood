@@ -20,7 +20,7 @@ pub fn check_existing(h: Home, requested: str) -> str needs { sql.Db, Operator, 
     while !std.sys.Fs.exists(mount)? { Operator.wait_for("Insert $label and wait for it to appear in Finder.")? }
     let id = sql"SELECT COALESCE((SELECT id FROM discs WHERE label = $label AND state = 'verified'), 0)".scalar<i64>()?
     let meta = if id == 0 { "" } else { disc_meta(id)? }
-    let n = try { check_mounted(label, mount, meta)? } catch {
+    let (n, note) = try { check_mounted(label, mount, meta)? } catch {
         e => {
             if id != 0 { log_event("check-failed", label)? }
             fail e
@@ -28,14 +28,16 @@ pub fn check_existing(h: Home, requested: str) -> str needs { sql.Db, Operator, 
     }
     if id != 0 { log_event("checked", label)? }
     let source = if meta.is_empty() { "the disc's own catalog and inventory only (no independent local record)" } else { "the local record and the disc's catalog and inventory" }
-    "$label: verified $n files or parts against $source."
+    "$label: verified $n files or parts against $source.$note"
 }
 
 priv fn discard_snapshot(dir: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(dir)
 }
 
-priv fn check_mounted(label: str, mount: str, meta: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
+/// Returns how many files or parts were checked, and a note (empty, or a sentence after a
+/// space) when the inventory's original paths are not the catalog's.
+priv fn check_mounted(label: str, mount: str, meta: str) -> (u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, Stop, ToolError, std.sys.IoError, std.Malformed } {
     say_err("Checking $label's catalog and inventory")
     let readme = std.sys.Fs.read_text("$mount/README.txt")?
     if !readme.starts_with("$label ") { fail Stop { reason: "This disc's README does not identify $label." } }
@@ -49,17 +51,81 @@ priv fn check_mounted(label: str, mount: str, meta: str) -> u64 needs { std.sys.
     // SQLite creates WAL sidecars even for integrity_check on these snapshots.
     let check = run_ok("/usr/bin/sqlite3", [file.clone(), "PRAGMA integrity_check"])?
     if check.trim() != "ok" { fail Stop { reason: "$label: the catalog failed SQLite's integrity check." } }
-    let pieces = provide { sql.sqlite.Open(file, .{}) } {
+    let inventory = std.sys.Fs.read_text("$mount/INVENTORY.tsv")?
+    let (pieces, originals) = provide { sql.sqlite.Open(file, .{}) } {
         let did = sql"SELECT id FROM discs WHERE label = $label".scalar<i64>()?
-        pieces_of(did)?
+        let pieces = pieces_of(did)?
+        (pieces, check_originals(inventory, pieces)?)
     }
-    check_inventory(std.sys.Fs.read_text("$mount/INVENTORY.tsv")?, pieces)?
+    check_inventory(inventory, pieces)?
+    let note = originals.note(label)
+    if !note.is_empty() { say_err(note.trim()) }
     let problems = verify_disc("verify $label", mount, pieces, meta)
     if !problems.is_empty() {
         for p in problems { say_err(p) }
         fail Stop { reason: "$label: ${problems.len()} problems. First: ${problems[0]}" }
     }
-    pieces.len()
+    (pieces.len(), note)
+}
+
+/// Where INVENTORY.tsv and the disc's catalog name different places for the disc's files.
+priv struct Originals {
+    /// Lines of the inventory whose drive, original path or dates the catalog does not hold.
+    unknown: u64 = 0,
+    first_unknown: str = "",
+    /// Places the catalog holds that the inventory does not list.
+    unlisted: u64 = 0,
+    first_unlisted: str = "",
+}
+
+/// Compares each inventory line's drive, original path and dates with the places the disc's
+/// catalog (`sql.Db`) holds for that file. `check_inventory` covers the other columns.
+///
+/// A difference is reported, and does not fail the check: the inventory is written before
+/// the catalog copy is taken, so a copy running beside the build can give the catalog a
+/// place the inventory lacks. Nothing else on a disc without a local record says that a
+/// line of the inventory was changed or lost; the catalog copy has checksums of its own.
+priv fn check_originals(text: str, pieces: [PieceRow]) -> Originals needs { sql.Db } fails { sql.Error } {
+    let out = Originals {}
+    if !text.starts_with(INVENTORY_HEADER) { return out }
+    // Each place the catalog holds, and whether the inventory lists it.
+    let held: Map<str, bool> = Map.new()
+    let drives = drive_labels()?
+    for p in pieces {
+        for o in occurrences(p.content_id, drives)? {
+            let when = std.time.format_rfc3339(std.time.Timestamp { ns: o.mtime_ns })
+            let born = if o.birth_ns == 0 { "-" } else { std.time.format_rfc3339(std.time.Timestamp { ns: o.birth_ns }) }
+            let _ = held.insert("${tsv(p.disc_path)}\t${o.drive}\t${tsv(o.path)}\t$when\t$born", false)
+        }
+    }
+    for line in text[INVENTORY_HEADER.len()..].lines() {
+        let c = line.split("\t")
+        if c.len() != 11 { continue }
+        let place = "${c[0]}\t${c[7]}\t${c[8]}\t${c[9]}\t${c[10]}"
+        if held.contains(place) {
+            let _ = held.insert(place, true)
+        } else {
+            if out.unknown == 0 { out.first_unknown = "${c[7]}/${c[8]}" }
+            out.unknown += 1
+        }
+    }
+    for place in held.keys_view() {
+        if held.lookup(place) == .Some(true) { continue }
+        let c = place.split("\t")
+        // Maps keep no order, so the first is the least, for the same answer every time.
+        let name = "${c[1]}/${c[2]}"
+        if out.unlisted == 0 || name < out.first_unlisted { out.first_unlisted = name }
+        out.unlisted += 1
+    }
+    out
+}
+
+priv fn Originals.note(o: Originals, label: str) -> str {
+    let parts: Vec<str> = []
+    if o.unknown > 0 { parts.push("lists ${count(o.unknown.to_i64(), "original path")} or dates that the disc's catalog does not hold (first: ${o.first_unknown})") }
+    if o.unlisted > 0 { parts.push("lacks ${count(o.unlisted.to_i64(), "original path")} that the disc's catalog holds (first: ${o.first_unlisted})") }
+    if parts.is_empty() { return "" }
+    " Note: $label's INVENTORY.tsv ${std.text.join(parts, ", and ")}. The files themselves matched; trust the catalog on the disc for where they came from.${if o.unknown == 0 { " A copy that ran while the disc was made can add such paths." } else { "" }}"
 }
 
 /// Rows for duplicate originals share a piece. Check the complete set in both directions.
@@ -87,4 +153,39 @@ priv fn check_inventory(text: str, pieces: [PieceRow]) fails { Stop } {
         let _ = seen.insert(i)
     }
     if seen.len() != pieces.len() { fail bad }
+}
+
+test "an inventory whose original paths are not the disc catalog's is reported, and its files still check" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql"INSERT INTO drives(id, label, source, state, added_at) VALUES(1, 'HDD-001', '/a', 'staged', ''), (2, 'HDD-002', '/b', 'staged', '')".exec()?
+        let _ = sql"INSERT INTO contents(id, sha256, blake3, size, disc_path, state) VALUES(7, 'sha7', 'b7', 5, 'HDD-001/Docs/a.txt', 'packed'), (8, 'sha8', 'b8', 9, 'HDD-001/Docs/b.txt', 'packed')".exec()?
+        let _ = sql"INSERT INTO files(drive_id, path, size, mtime_ns, birth_ns, content_id) VALUES(1, 'Docs/a.txt', 5, 1000000000, 0, 7), (2, 'Copy of a.txt', 5, 2000000000, 0, 7), (1, 'Docs/b.txt', 9, 3000000000, 0, 8)".exec()?
+        let _ = sql"INSERT INTO discs(id, label, state, capacity, created_at) VALUES(1, 'DISC-0001', 'planned', 100, '')".exec()?
+        let _ = sql"INSERT INTO pieces(disc_id, content_id, part, parts, offset, length, disc_path) VALUES(1, 7, 0, 1, 0, 5, 'HDD-001/Docs/a.txt'), (1, 8, 0, 1, 0, 9, 'HDD-001/Docs/b.txt')".exec()?
+        write_inventory("/INVENTORY.tsv", "DISC-0001")?
+        let text = std.sys.Fs.read_text("/INVENTORY.tsv")?
+        let pieces = pieces_of(1)?
+        // As written, the inventory and the catalog name the same three places.
+        let same = check_originals(text, pieces)?
+        assert same.unknown == 0 && same.unlisted == 0 && same.note("DISC-0001") == ""
+        // A changed name and a changed date are each a line the catalog does not hold, and
+        // a place the inventory lacks. The other columns still pass.
+        let renamed = text.replace("\tHDD-001\tDocs/b.txt\t", "\tHDD-001\tDocs/c.txt\t")
+        assert renamed != text
+        check_inventory(renamed, pieces)?
+        let r = check_originals(renamed, pieces)?
+        assert r.unknown == 1 && r.first_unknown == "HDD-001/Docs/c.txt" && r.unlisted == 1 && r.first_unlisted == "HDD-001/Docs/b.txt"
+        assert r.note("DISC-0001").contains("lists 1 original path or dates that the disc's catalog does not hold (first: HDD-001/Docs/c.txt)")
+        let redated = text.replace("1970-01-01T00:00:02Z", "1970-01-01T00:00:04Z")
+        assert redated != text && check_originals(redated, pieces)?.unknown == 1
+        // A duplicate's line that went missing: every piece still has a line.
+        let lines: Vec<str> = []
+        for line in text.lines() { if !line.contains("\tCopy of a.txt\t") { lines.push(line.clone()) } }
+        let shorter = "${std.text.join(lines, "\n")}\n"
+        check_inventory(shorter, pieces)?
+        let m = check_originals(shorter, pieces)?
+        assert m.unknown == 0 && m.unlisted == 1 && m.first_unlisted == "HDD-002/Copy of a.txt"
+        assert m.note("DISC-0001").contains("A copy that ran while the disc was made can add such paths.")
+    }
 }
