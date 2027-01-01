@@ -124,13 +124,27 @@ const LOG_KEEP: u64 = 400
 /// the same moment fail with Busy, so the burner joins the group too. Between groups of jobs,
 /// board 0 fills in older files' types.
 pub fn copy_workers(boards: [std.sync.Shared<std.sync.Mutex<Board>>], burner: std.sync.Shared<std.sync.Mutex<Board>>, ledger: std.sync.Shared<std.sync.Mutex<Ledger>>) needs { FileMeta, Keychain, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    // The home of the last group of jobs, and when it was last measured while idle (0: not
+    // since its jobs ended). Copies keep a running total of what the home uses (see `Ledger`);
+    // measuring here, after each group and now and then, sets it right at no copy's cost.
+    let last: Option<Home> = .None
+    let measured_ns: u64 = 0
     loop {
         if std.sync.Shared.with_mutex<Board, bool>(boards[0], |mut b: Board| -> bool { b.quit }) { break }
         let .Some(h) = pending_home(boards, burner) else {
             fill_types_idle(boards, burner)
+            if last is .Some(home) && pending_home(boards, burner) is .None {
+                let now = std.num.max(std.sys.Clock.now(), 1u64)
+                if measured_ns == 0 || now - measured_ns >= IDLE_MEASURE_NS {
+                    let _ = measure_idle(ledger, home)
+                    measured_ns = std.num.max(std.sys.Clock.now(), 1u64)
+                }
+            }
             let _ = try std.tasks.sleep(std.time.millis(150))
             continue
         }
+        last = .Some(h.clone())
+        measured_ns = 0
         let why = try {
             std.sys.Fs.make_dir_all(h.images())?
             provide { sql.sqlite.Open(h.catalog(), busy_ms: CATALOG_WAIT_MS) } {
@@ -208,6 +222,10 @@ priv fn waiting_home(board: std.sync.Shared<std.sync.Mutex<Board>>) -> Option<Ho
 /// How long a group of jobs stays open with nothing running, so the next drive started soon
 /// after joins it.
 const GROUP_LINGER_NS: u64 = 2_000_000_000
+
+/// How often the home is measured while nothing runs: now and then, since each measurement
+/// reads every staged file's size. Something else may fill or empty the folder meanwhile.
+const IDLE_MEASURE_NS: u64 = 3_600_000_000_000
 
 /// Runs `board`'s jobs for home `h` on the group's catalog connection, until no board has a
 /// job running for a moment, or a job waits for another home, or the window closes.

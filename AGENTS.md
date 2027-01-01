@@ -89,6 +89,12 @@ Layout (all `namespace spoon` except `src/gui/`):
   After `settle` commits, `retire_staged` deletes the disc's staged copies, or with Keep Burned
   Files (`keep-burned` in the home) renames them into `burned/`; nothing in the catalog points
   there, and the 1 TB budget (`measure_home`) leaves it out.
+- `storage.blood`: the 1 TB staging budget, one `Ledger` shared by the copies running at once.
+  It keeps a running total of what the home uses: measured with `du` once, then raised by
+  every grant. Every 8 GB a copy asks only the disk's free space (`df`), so the 250 GB burn
+  reserve holds whatever the total says. The home is measured again only when the total says
+  room is short, before a copy waits, and by the worker while nothing runs (`measure_idle`).
+  Keep `du` out of a running copy's path: it takes minutes with millions of staged files.
 - `label.blood`: what drive and disc labels say, for the NIIMBOT D11 label printer, and partition
   names: volumes on one physical disk are `HDD-007.1`, `HDD-007.2`, … with one label for the
   disk, and `drive:HDD-007` finds them all (`partition_of`). `mac/native_mac.m`

@@ -13,6 +13,16 @@ pub fn Home.limit_file(h: Home) -> str { std.path.join(h.root, "limit-1tb") }
 /// including old images and files outside the catalog, so it already holds every finished
 /// copy, and only files still being copied need counting on top of it.
 ///
+/// Measuring walks every staged file, which takes seconds to minutes with millions of them,
+/// so the ledger keeps a running total (`used`): the last measurement plus everything granted
+/// since. Every `RECOUNT_BYTES` a copy asks only how much the disk has free, which is quick,
+/// and takes its room from the total and that. Copies only ever run the total high (a
+/// duplicate is granted room it never uses, and a verified disc's files go without the total
+/// knowing), so the home is measured again when the total says room is short, before any copy
+/// waits, and while no copy runs (`measure_idle`). What the total cannot see growing, such as
+/// a disc image, is what the burn reserve is for, and the free space asked every
+/// `RECOUNT_BYTES` keeps that reserve on the disk whatever the total says.
+///
 /// Copies running at once must never count the same free room twice, so they share one
 /// ledger: one copy measures at a time, and while one waits for room the others queue behind
 /// it, first come, first served. Otherwise one drive's small files could take every byte a
@@ -22,8 +32,12 @@ pub linear struct Ledger {
     room: u64 = 0,
     /// Whether `room` holds a measurement; false until a copy runs.
     measured: bool = false,
-    /// Granted since the last measurement (see `RECOUNT_BYTES`).
+    /// Granted since room was last worked out (see `RECOUNT_BYTES`).
     charged: u64 = 0,
+    /// What the home `of` uses toward the 1 TB: its last measurement, plus the files then
+    /// being copied, plus everything granted since.
+    used: u64 = 0,
+    of: str = "",
     /// Granted to files still being copied, as (copy, bytes); a copy's next file or its end
     /// releases it.
     held: Vec<(u64, u64)> = [],
@@ -75,6 +89,11 @@ pub fn CopySpace.join(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: H
     let path = std.path.join(h.root, "ingest")
     let got = std.sync.Shared.with_mutex<Ledger, Result<u64, std.sys.IoError>>(ledger, |mut l: Ledger| -> Result<u64, std.sys.IoError> {
         if l.members == 0 {
+            // A measurement of another home (Practice mode has its own) says nothing of this one.
+            if l.of != h.root {
+                l.measured = false
+                l.of = h.root.clone()
+            }
             match try std.sys.Fs.try_lock_path(path) {
                 .Ok(.Some(k)) => {
                     let old = std.mem.replace(mut l.lock, .Some(move k))
@@ -93,7 +112,8 @@ pub fn CopySpace.join(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: H
     CopySpace { limited, ticket }
 }
 
-/// Ends a copy: its room for a file in progress goes back, and the next copy measures afresh.
+/// Ends a copy: its room for a file in progress goes back, and after the last one the total
+/// is no longer trusted: the next copy measures afresh unless `measure_idle` has by then.
 pub fn CopySpace.leave(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>) needs { std.sys.Fs } {
     let me = s.ticket
     let lock = std.sync.Shared.with_mutex<Ledger, Option<std.sys.Fs.Lock>>(ledger, |mut l: Ledger| -> Option<std.sys.Fs.Lock> {
@@ -133,16 +153,33 @@ priv fn Ledger.inflight(l: Ledger) -> u64 {
 }
 
 /// Grants `size` to copy `me` from the room left, allowing for block rounding and small-file
-/// overhead. False means a measurement must come first: none yet, 8 GB granted since the
-/// last one (it recovers duplicates and files removed after verification), or too little room.
+/// overhead. False means room must be worked out first (`wait_turn`): no measurement yet,
+/// 8 GB granted since free space was last asked, or too little room.
 priv fn Ledger.grant(mut l: Ledger, me: u64, size: u64) -> bool {
     if !l.measured { return false }
     if l.charged > 0 && (l.charged >= RECOUNT_BYTES || size >= RECOUNT_BYTES) { return false }
     if size > l.room || l.room - size < FILE_ALLOWANCE { return false }
     l.room -= size + FILE_ALLOWANCE
     l.charged += size + FILE_ALLOWANCE
+    l.used += size + FILE_ALLOWANCE
     l.held.push((me, size + FILE_ALLOWANCE))
     true
+}
+
+/// Works out the room left from the running total and the bytes the disk has free now.
+/// Files still being copied may be only partly on disk, so their whole grant comes off the
+/// free space; the total already holds it.
+priv fn Ledger.recount(mut l: Ledger, free: u64) {
+    let busy = l.inflight()
+    l.room = copy_room(l.used, if free > busy { free - busy } else { 0 })
+    l.charged = 0
+}
+
+/// Takes a measurement of the home as the running total.
+priv fn Ledger.measure(mut l: Ledger, used: u64, free: u64) {
+    l.used = used + l.inflight()
+    l.measured = true
+    l.recount(free)
 }
 
 /// Takes room for the next file of `size`, which also ends the room held for this copy's
@@ -195,10 +232,35 @@ priv fn measure_home(h: Home) -> (u64, u64) needs { std.sys.Fs, std.sys.Process 
         let .Some(n) = du_bytes(out) else { fail Stop { reason: "Cannot read disk usage for ${h.root}." } }
         n
     }
-    let free = try { free_space(h.root)? } catch {
+    (used, free_home(h)?)
+}
+
+/// Bytes free on the home's volume.
+priv fn free_home(h: Home) -> u64 needs { std.sys.Process } fails { Stop } {
+    try { free_space(h.root)? } catch {
         ToolError { detail, .. } => fail Stop { reason: "Cannot check free space at ${h.root}: $detail" },
     }
-    (used, free)
+}
+
+/// Measures the home while no copy runs, so the next copy starts from a fresh total without
+/// measuring first. False when there was nothing to do (no 1 TB limit), the measurement
+/// failed, or a copy joined meanwhile: its grants are not in what was measured, so it
+/// measures for itself. The room is left at nothing, so a copy's first file still asks how
+/// much the disk has free.
+pub fn measure_idle(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(h.limit_file()) ?? false) { return false }
+    if std.sync.Shared.with_mutex<Ledger, bool>(ledger, |mut l: Ledger| -> bool { l.members > 0 }) { return false }
+    let measured: Option<(u64, u64)> = try measure_home(h)
+    let .Some((used, _)) = measured else { return false }
+    std.sync.Shared.with_mutex<Ledger, bool>(ledger, |mut l: Ledger| -> bool {
+        if l.members > 0 { return false }
+        l.of = h.root.clone()
+        l.used = used
+        l.measured = true
+        l.room = 0
+        l.charged = 0
+        true
+    })
 }
 
 /// Waits for room for `e`, in turn with the other copies. False means this file cannot fit,
@@ -238,15 +300,21 @@ priv fn CopySpace.wait_turn(s: CopySpace, ledger: view std.sync.Shared<std.sync.
             }
             continue
         }
-        // Files still being copied may be only partly on disk, so their whole grant counts
-        // on top of the measurement. No other copy gets room while this one is first.
+        // With a total to go by, ask only how much the disk has free. No other copy gets
+        // room while this one is first.
+        if std.sync.Shared.with_mutex<Ledger, bool>(ledger, |mut l: Ledger| -> bool { l.measured }) {
+            let now = free_home(h)?
+            let fits = std.sync.Shared.with_mutex<Ledger, bool>(ledger, |mut l: Ledger| -> bool {
+                l.recount(now)
+                l.grant(me, e.size)
+            })
+            if fits { return true }
+        }
+        // No total yet, or by the total the file does not fit: a verified disc may have
+        // freed room it does not know of. Measure before making anyone wait.
         let (used, free) = measure_home(h)?
         let got = std.sync.Shared.with_mutex<Ledger, bool>(ledger, |mut l: Ledger| -> bool {
-            let busy = l.inflight()
-            let room = copy_room(used, free)
-            l.room = if room > busy { room - busy } else { 0 }
-            l.charged = 0
-            l.measured = true
+            l.measure(used, free)
             l.grant(me, e.size)
         })
         if got { return true }
@@ -504,5 +572,131 @@ test "two copies never spend the same room, and a waiting copy is served before 
         // The last copy to leave released the home's ingest lock.
         let again = take_lock(h, "ingest")?
         std.sys.Fs.Lock.release(move again)
+    }
+}
+
+/// A volume read from files, so a test can change it: `/du` holds the KiB the home uses and
+/// `/df` the KiB its disk has free. Each measurement of the home adds a line to `/du-runs`.
+priv layer FileVolume: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let out = ""
+        if cmd.program == "/usr/bin/du" {
+            let runs = (try std.sys.Fs.read_text("/du-runs")).ok() ?? ""
+            std.sys.write_text("/du-runs", "${runs}run\n")?
+            out = "${((try std.sys.Fs.read_text("/du")).ok() ?? "0").trim()}\t/home\n"
+        } else if cmd.program == "/bin/df" {
+            out = "Filesystem blocks used available\n/dev/test 0 0 ${((try std.sys.Fs.read_text("/df")).ok() ?? "0").trim()}\n"
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+priv fn du_runs() -> u64 needs { std.sys.Fs } {
+    ((try std.sys.Fs.read_text("/du-runs")).ok() ?? "").lines().len()
+}
+
+/// Takes room for a file of `gb` decimal GB as a copy does: from the room left, or by asking.
+priv fn take_gb(s: CopySpace, ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, h: Home, gb: u64) -> bool needs { Operator, sql.Db, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Stop, sql.Error } {
+    let e = Entry { rel: "file", store: "file", src: "/file", size: gb * 1_000_000_000, mtime_ns: 0, mode: 0 }
+    if s.take(ledger, e.size) { return true }
+    s.reserve(ledger, h, e)?
+}
+
+test "a copy measures the home once, then keeps a total and asks only how much the disk has free" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, FileVolume, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let ledger = new_ledger()
+        defer release_ledger(move ledger)
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.limit_file(), "")?
+        // An empty home on a 2 TB disk: 750 GB of room under the 1 TB limit.
+        std.sys.write_text("/du", "0")?
+        std.sys.write_text("/df", "2000000000")?
+        let copy = CopySpace.join(ledger, h)?
+        // 730 GB in files of 3 GB and of 100 GB: many times the 8 GB after which room is
+        // worked out again, and one measurement.
+        for _ in 0..10 { assert take_gb(copy, ledger, h, 3)? }
+        for _ in 0..7 { assert take_gb(copy, ledger, h, 100)? }
+        assert du_runs() == 1
+        // By the total the next 100 GB does not fit. A disc was verified meanwhile and its
+        // files are gone, which only a measurement shows: the copy measures before it waits.
+        std.sys.write_text("/du", "100000000")?
+        assert take_gb(copy, ledger, h, 100)?
+        assert du_runs() == 2
+        // The total is now the measurement (in KiB) and this grant. The file before it was
+        // on disk and in the measurement by then.
+        let used = std.sync.Shared.with_mutex<Ledger, u64>(ledger, |mut l: Ledger| -> u64 { l.used })
+        assert used == 100_000_000 * 1024 + 100_000_000_000 + FILE_ALLOWANCE
+        copy.leave(ledger)
+    }
+}
+
+test "room the disk does not have is not granted, however much the total leaves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, FileVolume, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let ledger = new_ledger()
+        defer release_ledger(move ledger)
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text(h.limit_file(), "")?
+        // An empty home, and a disc with 500 GB free: 250 GB of room after the burn reserve.
+        std.sys.write_text("/du", "0")?
+        std.sys.write_text("/df", "${500_000_000_000u64 / 1024}")?
+        let copy = CopySpace.join(ledger, h)?
+        assert take_gb(copy, ledger, h, 3)?
+        // Something else fills the disk down to the reserve. The total still has 747 GB to
+        // give, but within 8 GB the copy asks the disk again and stops.
+        std.sys.write_text("/df", "${BURN_RESERVE / 1024}")?
+        let granted: u64 = 0
+        let stopped = false
+        while !stopped && granted < 100 {
+            let got = try { take_gb(copy, ledger, h, 3)? } catch { Stop { reason } => { stopped = reason.contains("Waiting for space") || reason.contains("No staging room"); false }, _ => ? }
+            if got { granted += 3 }
+        }
+        assert stopped && granted <= RECOUNT_BYTES / 1_000_000_000
+        copy.leave(ledger)
+    }
+}
+
+test "a measurement taken while idle starts the next copy, which still asks the disk first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, FileVolume, Operator.Auto, sql.sqlite.Memory } {
+        migrate()?
+        let ledger = new_ledger()
+        defer release_ledger(move ledger)
+        let h = Home { root: "/home" }
+        std.sys.Fs.make_dir_all(h.root)?
+        std.sys.write_text("/du", "700000000")?
+        std.sys.write_text("/df", "2000000000")?
+        // Without the 1 TB limit there is nothing to measure for.
+        assert !measure_idle(ledger, h) && du_runs() == 0
+        std.sys.write_text(h.limit_file(), "")?
+        assert measure_idle(ledger, h) && du_runs() == 1
+        // The disk filled up since. The copy starts from the idle total without measuring,
+        // but takes its room from the free space as it is now: 5 GB, not the 33 GB the total leaves.
+        std.sys.write_text("/df", "${(BURN_RESERVE + 5_000_000_000) / 1024}")?
+        let copy = CopySpace.join(ledger, h)?
+        assert !copy.take(ledger, 1)
+        assert take_gb(copy, ledger, h, 3)?
+        assert du_runs() == 1
+        assert std.sync.Shared.with_mutex<Ledger, u64>(ledger, |mut l: Ledger| -> u64 { l.room }) < 2_000_000_000
+        // While a copy runs, an idle measurement would miss what the copy holds: none is taken.
+        assert !measure_idle(ledger, h) && du_runs() == 1
+        copy.leave(ledger)
+        // After the last copy the total is not trusted again until something measures, and a
+        // measurement of one home is not used for another.
+        assert measure_idle(ledger, h) && du_runs() == 2
+        let practice = Home { root: "/practice" }
+        std.sys.Fs.make_dir_all(practice.root)?
+        std.sys.write_text(practice.limit_file(), "")?
+        let other = CopySpace.join(ledger, practice)?
+        assert take_gb(other, ledger, practice, 3)?
+        assert du_runs() == 3
+        other.leave(ledger)
     }
 }
