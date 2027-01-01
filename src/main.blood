@@ -3,7 +3,7 @@ namespace spoon
 /// spoon: copy old drives to M-Disc Blu-rays, with a SQLite catalog of every file. Keep
 /// `version` here equal to `version` in package.blood; the release workflow checks both.
 @derive(cli.Command)
-@cli.Command(name: "spoon", version: "0.0.62", about: "Archive drives to verified Blu-ray discs, with a searchable catalog.")
+@cli.Command(name: "spoon", version: "0.0.63", about: "Archive drives to verified Blu-ray discs, with a searchable catalog.")
 pub enum Cmd {
     @cli.Command(help: "Check the burner, the disc in it, the tools, and free space.")
     Doctor,
