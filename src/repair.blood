@@ -216,13 +216,7 @@ priv fn rescue_from_drive(label: str, e: Entry, k: Known, m: CopyMeter) -> CopyM
     if got is .Some(g) {
         // A copy with holes has other bytes, so it never matches.
         if g.0.sha256 == k.sha256 {
-            let tx = sql.Db.begin(sql.TxMode.Immediate)?
-            let done = try { provide { sql.InTx(tx) } { rescue_lost(k.content_id, k.stage_path, disc_safe("$label/${e.store}"))? } }
-            if done is .Err(err) {
-                let _ = try sql.Db.rollback(tx)
-                fail err
-            }
-            sql.Db.commit(tx)?
+            in_tx(|tx| provide { sql.InTx(tx) } { rescue_lost(k.content_id, k.stage_path, disc_safe("$label/${e.store}"))? })?
             say_err("\n$label: copied ${e.rel} again; the archive had lost its copy")
             return g.1
         }

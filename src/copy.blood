@@ -14,31 +14,23 @@ priv struct Pending {
 /// Writes a batch of files in one transaction. Returns staged copies that turned out to be
 /// duplicates, which the caller deletes after the commit.
 priv fn write_batch(drive_id: i64, label: str, pending: [Pending]) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let id = sql.Db.begin(sql.TxMode.Immediate)?
     let dups: Vec<str> = []
-    let wrote = try {
-        provide { sql.InTx(id) } {
-            for p in pending {
-                let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.info, p.digest, p.stage, disc_safe("$label/${p.store}"))?
-                // A hard link has no staged copy of its own.
-                if r is .Duplicate { id: cid, queued_path } && !p.stage.is_empty() {
-                    // Skip Deleted may be scanning the old folder. Never discard the only
-                    // remaining copy just because the missing file is still in the catalog.
-                    if !queued_path.is_empty() && !(std.sys.Fs.exists(queued_path) ?? true) {
-                        let stage = p.stage.clone()
-                        let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid".exec()?
-                    } else {
-                        dups.push(p.stage.clone())
-                    }
+    in_tx(|tx| provide { sql.InTx(tx) } {
+        for p in pending {
+            let r = record_file(drive_id, p.rel, p.size, p.mtime_ns, p.info, p.digest, p.stage, disc_safe("$label/${p.store}"))?
+            // A hard link has no staged copy of its own.
+            if r is .Duplicate { id: cid, queued_path } && !p.stage.is_empty() {
+                // Skip Deleted may be scanning the old folder. Never discard the only
+                // remaining copy just because the missing file is still in the catalog.
+                if !queued_path.is_empty() && !(std.sys.Fs.exists(queued_path) ?? true) {
+                    let stage = p.stage.clone()
+                    let _ = sql"UPDATE contents SET stage_path = $stage WHERE id = $cid".exec()?
+                } else {
+                    dups.push(p.stage.clone())
                 }
             }
         }
-    }
-    if wrote is .Err(e) {
-        let _ = try sql.Db.rollback(id)
-        fail e
-    }
-    sql.Db.commit(id)?
+    })?
     dups
 }
 

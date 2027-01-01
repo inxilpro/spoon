@@ -103,18 +103,10 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
             fail Stop { reason: "files from a drive called $label before it was renamed are still waiting for a disc in a folder called $label; pick another label until they are on discs" }
         }
         // Check partition conflicts and claim the name in the same write as one another.
-        let tx = sql.Db.begin(sql.TxMode.Immediate)?
-        let began = try {
-            provide { sql.InTx(tx) } {
-                check_drive_name("", label)?
-                begin_drive(label, source, vol, rules_text)?
-            }
-        } catch {
-            Stop { reason } => { sql.Db.rollback(tx)?; fail Stop { reason } },
-            e => { let _ = try sql.Db.rollback(tx); fail e },
-        }
-        sql.Db.commit(tx)?
-        began
+        in_tx(|tx| provide { sql.InTx(tx) } {
+            check_drive_name("", label)?
+            begin_drive(label, source, vol, rules_text)?
+        })?
     }
     let earlier = pick_marks(drive.id)?
     let left_before = false
@@ -299,19 +291,14 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     // and a commit each would wait on the disk once a note.
     let damaged_before: Set<str> = Set.new()
     let previous: i64 = 0
-    let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let noted = try {
-        provide { sql.InTx(tx) } {
-            // Seeing a name again does not mean we copied it. Keep earlier failures until the
-            // entire retry is durable, even if staging fills up or Spoon quits mid-copy.
-            let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable', 'damaged')".exec()?
-            for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'damaged'".query_as<SkipRow>()? { damaged_before.insert(r.path.clone()) }
-            previous = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $did AND reason NOT LIKE 'not archived:%'".scalar<i64>()?
-            for s in sc.skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
-        }
-    }
-    if noted is .Err(e) { let _ = try sql.Db.rollback(tx); fail e }
-    sql.Db.commit(tx)?
+    in_tx(|tx| provide { sql.InTx(tx) } {
+        // Seeing a name again does not mean we copied it. Keep earlier failures until the
+        // entire retry is durable, even if staging fills up or Spoon quits mid-copy.
+        let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND kind NOT IN ('failed', 'unreadable', 'damaged')".exec()?
+        for r in sql"SELECT path, kind, reason, files, bytes FROM skipped WHERE drive_id = $did AND kind = 'damaged'".query_as<SkipRow>()? { damaged_before.insert(r.path.clone()) }
+        previous = sql"SELECT COALESCE(max(id), 0) FROM skipped WHERE drive_id = $did AND reason NOT LIKE 'not archived:%'".scalar<i64>()?
+        for s in sc.skipped { record_skip(did, s.rel, s.kind, s.reason, s.files, s.bytes)? }
+    })?
     replace_left_out(did, label, sc.left_out, known)?
     let stage_root = std.path.join(h.staging(), label)
     std.sys.Fs.make_dir_all(stage_root)?
@@ -485,15 +472,10 @@ priv fn ingest_locked(ledger: view std.sync.Shared<std.sync.Mutex<Ledger>>, spac
     // A damaged file's note stays with the archived copy; only a clean copy clears it.
     let _ = sql"DELETE FROM skipped WHERE drive_id = $did AND id <= $previous AND kind <> 'damaged' AND reason NOT LIKE 'not archived:%'".exec()?
     // A disc loss either counts against this pass or reopens the staged drive afterwards.
-    let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let finished = try {
-        provide { sql.InTx(tx) } {
-            report.failed = problem_count(did)?.to_u64()
-            finish_pass(did, report.failed)?
-        }
-    }
-    if finished is .Err(e) { let _ = try sql.Db.rollback(tx); fail e }
-    sql.Db.commit(tx)?
+    in_tx(|tx| provide { sql.InTx(tx) } {
+        report.failed = problem_count(did)?.to_u64()
+        finish_pass(did, report.failed)?
+    })?
     let fin = Progress { label: "copy $label", total: meter.total, done: meter.done, unit_bytes: true, started_ns: meter.started_ns, drawn_ns: 0, moved_ns: 0, tty: std.sys.Stdio.is_tty(2), detail: "" }
     fin.finish("${report.copied} files, ${fmt_bytes(report.bytes)} copied; ${report.duplicates} duplicates; ${report.already} already copied; ${report.failed} copy problems")
     if report.failed > 0 {

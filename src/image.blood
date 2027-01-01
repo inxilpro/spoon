@@ -575,18 +575,10 @@ Resource forks and renamed files
 
 /// One commit that changes the first and the last row of `pair`.
 priv fn bump_pair(rows: i64) needs { sql.Db } fails { sql.Error } {
-    let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let done = try {
-        provide { sql.InTx(tx) } {
-            let _ = sql"UPDATE pair SET n = n + 1 WHERE id = 1".exec()?
-            let _ = sql"UPDATE pair SET n = n + 1 WHERE id = $rows".exec()?
-        }
-    }
-    if done is .Err(e) {
-        let _ = try sql.Db.rollback(tx)
-        fail e
-    }
-    sql.Db.commit(tx)?
+    in_tx(|tx| provide { sql.InTx(tx) } {
+        let _ = sql"UPDATE pair SET n = n + 1 WHERE id = 1".exec()?
+        let _ = sql"UPDATE pair SET n = n + 1 WHERE id = $rows".exec()?
+    })?
 }
 
 test "the catalog copy for a disc is one moment's catalog, even while a copy commits beside it" {
@@ -602,11 +594,9 @@ test "the catalog copy for a disc is one moment's catalog, even while a copy com
         provide { sql.sqlite.Open(file, .{}) } {
             // Two counters a whole file apart, always changed in one commit.
             sql.exec_script("CREATE TABLE pair(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad TEXT NOT NULL)")?
-            let tx = sql.Db.begin(sql.TxMode.Immediate)?
-            provide { sql.InTx(tx) } {
+            in_tx(|tx| provide { sql.InTx(tx) } {
                 for id in 1..rows + 1 { let _ = sql"INSERT INTO pair(id, n, pad) VALUES($id, 0, $pad)".exec()? }
-            }
-            sql.Db.commit(tx)?
+            })?
             // Every commit folds into the file at once, as a batch of a few hundred files does.
             sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 1")?
             let stop = std.sync.Atomic.new<bool>(false)

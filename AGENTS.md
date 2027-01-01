@@ -25,6 +25,9 @@ Layout (all `namespace spoon` except `src/gui/`):
   and counts as an unreadable folder if they go on; a drive already copied is not touched until
   all of them mount.
 - `catalog.blood`: the SQLite schema, drives, files, contents (one row per unique SHA-256), search.
+  Write transactions go through `in_tx(|tx| provide { sql.InTx(tx) } { ... })?`, which commits
+  when the block returns and rolls back when it fails. Begin one by hand only where it must
+  stay open past the block, as the repair that swaps a staged file before its commit does.
   bsqlite holds all a statement reads in memory and fails it (`Error.Internal`) past 128 MiB,
   so read big tables in pages (`PAGE_ROWS`) and never join, group or sort them in SQL (see
   `lookup.blood`). An FTS5 word matching about a million paths fails the same way, so search

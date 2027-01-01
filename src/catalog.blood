@@ -189,6 +189,22 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
 }
 
+/// Runs `body` as one write transaction, committed when `body` returns and rolled back when it
+/// fails, so nothing of a failed `body` stays in the catalog. A block reads `sql.Db` where it is
+/// written, so `body` gets the transaction and must put its statements in it:
+/// `in_tx(|tx| provide { sql.InTx(tx) } { ... })?`. A statement outside that `provide` fails
+/// with `Busy`.
+@inline
+pub fn in_tx<T>(body: (u64) -> T from { body } fails E) -> T needs { sql.Db } fails { sql.Error, E } {
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let open = true
+    defer { if open { let _ = try sql.Db.rollback(tx) } }
+    let out = body(tx)?
+    sql.Db.commit(tx)?
+    open = false
+    out
+}
+
 /// What went wrong with the catalog, in words. `sql.Error` carries no detail, and the engine
 /// reports several failures as `Internal`.
 pub fn catalog_error_text(e: sql.Error) -> str {
@@ -459,13 +475,7 @@ priv struct PathSize { path: str, size: i64 }
 /// page at a time in path order, and sets the drive's file count and size to what it read.
 /// About four seconds for a drive of a million files.
 pub fn build_folders(drive_id: i64) needs { sql.Db } fails { sql.Error } {
-    let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let built = try { provide { sql.InTx(tx) } { build_folders_in(drive_id)? } }
-    if built is .Err(e) {
-        let _ = try sql.Db.rollback(tx)
-        fail e
-    }
-    sql.Db.commit(tx)?
+    in_tx(|tx| provide { sql.InTx(tx) } { build_folders_in(drive_id)? })?
 }
 
 priv fn build_folders_in(drive_id: i64) needs { sql.Db } fails { sql.Error } {
@@ -562,20 +572,12 @@ ORDER BY id LIMIT $PAGE_ROWS
             if moved_to(r.stage_path, "/staging/", staging) is .Some(there) { found.push((r.id, r.stage_path.clone(), there)) }
         }
         if found.is_empty() { continue }
-        let tx = sql.Db.begin(sql.TxMode.Immediate)?
-        let done = try {
-            provide { sql.InTx(tx) } {
-                for f in found {
-                    let (id, old, there) = f
-                    let _ = sql"UPDATE contents SET stage_path = $there WHERE id = $id AND stage_path = $old".exec()?
-                }
+        in_tx(|tx| provide { sql.InTx(tx) } {
+            for f in found {
+                let (id, old, there) = f
+                let _ = sql"UPDATE contents SET stage_path = $there WHERE id = $id AND stage_path = $old".exec()?
             }
-        }
-        if done is .Err(e) {
-            let _ = try sql.Db.rollback(tx)
-            fail e
-        }
-        sql.Db.commit(tx)?
+        })?
         changed += found.len()
     }
     for d in sql"SELECT id, image_path AS stage_path FROM discs WHERE state IN ('built', 'burning', 'burned') AND image_path <> ''".query_as<StageRow>()? {
@@ -649,32 +651,16 @@ pub fn SkipKind.text(k: SkipKind) -> str {
 /// leaving out files the catalog already holds as copied. A pass writes them before it copies.
 pub fn replace_left_out(drive_id: i64, label: str, rows: [LeftOut], known: Map<str, Known>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let meter = Progress.start("record what $label leaves out", rows.len(), false)
-    let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    let cleared = try {
-        provide { sql.InTx(tx) } { clear_left_out(drive_id, false)? }
-    }
-    if cleared is .Err(e) {
-        let _ = try sql.Db.rollback(tx)
-        fail e
-    }
-    sql.Db.commit(tx)?
+    in_tx(|tx| provide { sql.InTx(tx) } { clear_left_out(drive_id, false)? })?
     let at: u64 = 0
     while at < rows.len() {
         let end = std.num.min(at + LEFT_OUT_BATCH, rows.len())
-        let id = sql.Db.begin(sql.TxMode.Immediate)?
-        let wrote = try {
-            provide { sql.InTx(id) } {
-                for r in rows[at..end] {
-                    if known.contains(r.rel) { continue }
-                    add_left_out(drive_id, r.rel, r.size.to_i64(), r.mtime_ns, r.kind.text())?
-                }
+        in_tx(|tx| provide { sql.InTx(tx) } {
+            for r in rows[at..end] {
+                if known.contains(r.rel) { continue }
+                add_left_out(drive_id, r.rel, r.size.to_i64(), r.mtime_ns, r.kind.text())?
             }
-        }
-        if wrote is .Err(e) {
-            let _ = try sql.Db.rollback(id)
-            fail e
-        }
-        sql.Db.commit(id)?
+        })?
         at = end
         meter.set(at)
     }
@@ -1486,6 +1472,39 @@ test "begin_drive resumes a drive with the same label" {
         let again = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
         assert first.id == again.id
         assert totals()?.drives == 1
+    }
+}
+
+test "in_tx keeps all of a body that returns and none of one that fails" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let kept = in_tx(|tx| provide { sql.InTx(tx) } { begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?.id })?
+        assert totals()?.drives == 1
+        let failed: Option<i64> = try {
+            in_tx(|tx| provide { sql.InTx(tx) } {
+                let d = begin_drive("HDD-002", "/Volumes/B", no_volume_id(), "")?
+                let _ = sql"UPDATE drives SET source = '/Volumes/Z' WHERE id = $kept".exec()?
+                if d.id > 0 { fail Stop { reason: "stopped" } }
+                d.id
+            })?
+        }
+        assert failed is .None
+        assert totals()?.drives == 1
+        let again = begin_drive("HDD-001", "/Volumes/A", no_volume_id(), "")?
+        assert again.id == kept
+        assert again.source == "/Volumes/A"
+        // A failed statement rolls back as well, and the catalog takes writes after both.
+        let clash: Option<i64> = try {
+            in_tx(|tx| provide { sql.InTx(tx) } {
+                let d = begin_drive("HDD-003", "/Volumes/C", no_volume_id(), "")?
+                let _ = sql"INSERT INTO drives(label, source, state, added_at) VALUES('HDD-001', '/V', 'staged', 'x')".exec()?
+                d.id
+            })?
+        }
+        assert clash is .None
+        assert totals()?.drives == 1
+        let _ = in_tx(|tx| provide { sql.InTx(tx) } { begin_drive("HDD-004", "/Volumes/D", no_volume_id(), "")?.id })?
+        assert totals()?.drives == 2
     }
 }
 

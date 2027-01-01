@@ -67,50 +67,43 @@ pub fn rename_drive(h: Home, from: str, to: str) -> Renamed needs { sql.Db, std.
     let old_root = "$old_dir/"
     let new_root = "$new_dir/"
     let old_folder = "$old/"
-    let tx = sql.Db.begin(sql.TxMode.Immediate)?
-    try {
-        provide { sql.InTx(tx) } {
-            // A copy may just have claimed the base name of a partition, or vice versa.
-            check_drive_name(old, to)?
-            let _ = sql"UPDATE drives SET label = $to WHERE id = $id".exec()?
-            // Staged copies of this drive's files, which other drives' duplicates share too.
-            let _ = sql"""
+    in_tx(|tx| provide { sql.InTx(tx) } {
+        // A copy may just have claimed the base name of a partition, or vice versa.
+        check_drive_name(old, to)?
+        let _ = sql"UPDATE drives SET label = $to WHERE id = $id".exec()?
+        // Staged copies of this drive's files, which other drives' duplicates share too.
+        let _ = sql"""
 UPDATE contents SET stage_path = $new_root || substr(stage_path, length($old_root) + 1)
 WHERE stage_path IS NOT NULL AND substr(stage_path, 1, length($old_root)) = $old_root
 """.exec()?
-            // Files not yet placed on any disc go in a folder with the new name. A file on a
-            // disc being made, or split with parts already on discs, keeps its folder, so its
-            // parts stay together.
-            let waiting: Set<i64> = Set.new()
-            for r in sql"SELECT id, content_id FROM requeued".query_as<FileContent>()? { let _ = waiting.insert(r.content_id) }
-            let discs = disc_names()?
-            let after: i64 = 0
-            loop {
-                let page = sql"SELECT id, disc_path FROM contents WHERE state = 'queued' AND id > $after AND substr(disc_path, 1, length($old_folder)) = $old_folder ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
-                if page.is_empty() { break }
-                after = page[page.len() - 1].id
-                let ids: Vec<i64> = []
-                for c in page { ids.push(c.id) }
-                let pieces = pieces_by_content(ids)?
-                for c in page {
-                    if waiting.contains(c.id) { continue }
-                    let placed = false
-                    for p in pieces.lookup(c.id) ?? [] {
-                        if discs.lookup(p.disc_id) is .Some(d) && d.state != "coaster" { placed = true }
-                    }
-                    if placed { continue }
-                    let (cid, path) = (c.id, "$to/${c.disc_path[old_folder.len()..]}")
-                    let _ = sql"UPDATE contents SET disc_path = $path WHERE id = $cid".exec()?
+        // Files not yet placed on any disc go in a folder with the new name. A file on a
+        // disc being made, or split with parts already on discs, keeps its folder, so its
+        // parts stay together.
+        let waiting: Set<i64> = Set.new()
+        for r in sql"SELECT id, content_id FROM requeued".query_as<FileContent>()? { let _ = waiting.insert(r.content_id) }
+        let discs = disc_names()?
+        let after: i64 = 0
+        loop {
+            let page = sql"SELECT id, disc_path FROM contents WHERE state = 'queued' AND id > $after AND substr(disc_path, 1, length($old_folder)) = $old_folder ORDER BY id LIMIT $PAGE_ROWS".query_as<PathRow>()?
+            if page.is_empty() { break }
+            after = page[page.len() - 1].id
+            let ids: Vec<i64> = []
+            for c in page { ids.push(c.id) }
+            let pieces = pieces_by_content(ids)?
+            for c in page {
+                if waiting.contains(c.id) { continue }
+                let placed = false
+                for p in pieces.lookup(c.id) ?? [] {
+                    if discs.lookup(p.disc_id) is .Some(d) && d.state != "coaster" { placed = true }
                 }
+                if placed { continue }
+                let (cid, path) = (c.id, "$to/${c.disc_path[old_folder.len()..]}")
+                let _ = sql"UPDATE contents SET disc_path = $path WHERE id = $cid".exec()?
             }
-            // `finish_renames` reads this back if Spoon stops before the folder moves.
-            log_event("rename", "$old\t$to")?
         }
-    } catch {
-        Stop { reason } => { sql.Db.rollback(tx)?; fail Stop { reason } },
-        e => { let _ = try sql.Db.rollback(tx); fail e },
-    }
-    sql.Db.commit(tx)?
+        // `finish_renames` reads this back if Spoon stops before the folder moves.
+        log_event("rename", "$old\t$to")?
+    })?
     if std.sys.Fs.exists(old_dir)? { move_staging(old_dir, new_dir)? }
     // Kept burned files follow the drive, unless a folder of that name is there already.
     let old_burned = std.path.join(h.burned(), old)
